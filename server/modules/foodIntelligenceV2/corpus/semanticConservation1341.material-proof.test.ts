@@ -841,3 +841,62 @@ describe("indefinite evidence cannot borrow authority from quoted or alternative
       .toMatchObject({ abstained: 1, missing: 0, mismatch: 0 });
   });
 });
+
+describe("synthetic R3 projection-to-score rehearsal (#1341)", () => {
+  const text = "Café com 1 colher de chá de açúcar e leite com mais um pouco e mais um pouco.";
+  const prefix = "Café com 1 colher de chá de açúcar";
+  const first = at(text, "mais"), second = at(text, "mais", first.end);
+  const rows = [input(1, text), input(2, text, "audio_transcript")]
+    .map(row => ({ ...row, split: "calibration" }));
+  const facts = [
+    { kind: "ingredient-measured", scope: at(text, prefix),
+      owner: { name: at(text, "Café"), nameHint: "cafe", whole: { status: "absent" } },
+      ingredient: at(text, "açúcar"), amount: { value: 1, unit: "colher de chá", measure: at(text, "1 colher de chá") } },
+    { kind: "pending-increment", scope: at(text, "leite com mais um pouco"), operator: first, amount: null },
+    { kind: "pending-increment", scope: at(text, "mais um pouco.", second.start), operator: second, amount: null },
+  ];
+  const labels = rows.map(({ id }) => ({ id, facts }));
+  const version = { profile: "r3-material-proof-v2" };
+  // This fixture models the commitments that a separate authority would supply.
+  // No production authority, reserved cases, or access control are under test.
+  const expectedProjection = json({ lexiconRevision: ref.lexiconRevision,
+    inputs: rows.map(({ id, text, modality }) => ({ id, rawText: text, modality, sourceRef: "c1b:" + id })) });
+
+  it("carries the confirmed public calibration projection through the real parser and sealed score", async () => {
+    const prepared = seal(rows, [], labels, version, []);
+    const labelBytes = json({ nonce: "1".repeat(64), rows: labels });
+    const { outputs: _outputs, receipt: _receipt, pinnedReceiptSha256: _receiptPin,
+      expectedRunId: _run, readLabels: _reader, ...custodianPins } = prepared;
+    const reference = preflightUnquantifiedMaterialProofReference({ ...custodianPins, labels: labelBytes });
+    expect(reference).toMatchObject({ caseCount: 2, families: { calibration: 1, holdout: 0 },
+      facts: { "calibration/text/pending-increment": 2, "calibration/audio_transcript/pending-increment": 2 } });
+
+    const projected = prepareUnquantifiedMaterialProofInputs(custodianPins);
+    const projectedBytes = json(projected);
+    expect(projectedBytes).toEqual(expectedProjection);
+    const captured = await Promise.all(projected.inputs.map(async ({ id, ...req }) => ({ id,
+      result: await diagnoseFoodMaterialUnquantifiedIncrements({
+        ...req, lexiconRevision: projected.lexiconRevision, ownerUserId: null, locale: "pt-BR",
+        now: new Date("2026-11-25T00:00:00Z"),
+      }, { load: async () => [] }) })));
+    const { receipt, outputs } = seal(rows, captured, labels, version, []);
+    const readLabels = vi.fn(() => labelBytes);
+    const packet = { ...custodianPins, expectedRunId: runId,
+      pinnedReceiptSha256: digest(receipt), receipt, outputs, readLabels };
+
+    expect(() => compareSealedUnquantifiedMaterialProof({ ...packet, expectedRunId: "8".repeat(32) }))
+      .toThrow("receipt-identity");
+    expect(() => compareSealedUnquantifiedMaterialProof({ ...packet, outputs: Buffer.concat([outputs, Buffer.from(" ")]) }))
+      .toThrow("outputs-digest");
+    expect(readLabels).not.toHaveBeenCalled();
+
+    const report = compareSealedUnquantifiedMaterialProof(packet);
+    expect(readLabels).toHaveBeenCalledTimes(1);
+    expect(report).toMatchObject({ authority: "diagnostic-only",
+      totals: { verified: 2, abstained: 4, missing: 0, mismatch: 0, duplicate: 0, extra: 0 },
+      strata: {
+        "calibration/text/pending-increment": { abstained: 2 },
+        "calibration/audio_transcript/pending-increment": { abstained: 2 },
+      } });
+  });
+});
