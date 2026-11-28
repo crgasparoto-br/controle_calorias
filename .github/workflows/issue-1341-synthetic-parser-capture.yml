@@ -1,7 +1,7 @@
-name: 1341 product-parser synthetic capture
+name: 1341 R3 exact parser synthetic capture
 on:
   push:
-    branches: [test/1341-hosted-parser-v1]
+    branches: [test/1341-hosted-r3-70433651]
     paths: ['.github/workflows/issue-1341-synthetic-parser-capture.yml']
 permissions:
   contents: read
@@ -10,13 +10,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:
-      PARSER_SHA: 3027bda2cd5e22f008d0a7d27242f204f5ade444
-      PARSER_TREE: 99d1f730b7806e6571eaa138eb09da7edde283d0
+      PARSER_SHA: 70433651bbb9e9bd6b55727dcbe4dfcf5902818f
+      PARSER_TREE: b99ba3b30bd2ba4a373a1968af066a3f980a58ae
     steps:
       - name: Checkout the protected parser commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: 3027bda2cd5e22f008d0a7d27242f204f5ade444
+          ref: 70433651bbb9e9bd6b55727dcbe4dfcf5902818f
           persist-credentials: false
       - name: Confirm capture credential cannot read custody fixture
         env:
@@ -24,7 +24,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REPOSITORY" == 'crgasparoto-br/controle_calorias' && "$GITHUB_REF" == 'refs/heads/test/1341-hosted-parser-v1' && "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          [[ "$GITHUB_REPOSITORY" == 'crgasparoto-br/controle_calorias' && "$GITHUB_REF" == 'refs/heads/test/1341-hosted-r3-70433651' && "$GITHUB_RUN_ATTEMPT" == 1 ]]
           [[ "$(git rev-parse HEAD)" == "$PARSER_SHA" && "$(git rev-parse HEAD^{tree})" == "$PARSER_TREE" ]]
           test -z "$(git config --local --get-regexp '^http\..*\.extraheader$' || true)"
           get() {
@@ -54,45 +54,46 @@ jobs:
           src="$(mktemp -d "$PWD/.capture1341-XXXXXX")"
           trap 'rm -rf "$src"' EXIT
           mkdir "$RUNNER_TEMP/cal1341-result"
-          cat > "$src/capture.ts" <<'TYPESCRIPT'
+          cat > "$src/capture.mts" <<'TYPESCRIPT'
+          import assert from "node:assert/strict";
           import { createHash } from "node:crypto";
           import { readFileSync, writeFileSync } from "node:fs";
           import { join } from "node:path";
-          import { diagnoseFoodMaterialPendingIncrements } from "../server/modules/foodIntelligenceV2/linguisticComprehension";
-          
-          const [out, checkout, tree, workflowCommit, run, attempt] = process.argv.slice(2);
-          const sha = (v: Uint8Array) => createHash("sha256").update(v).digest("hex");
-          const inputs = [
-            { id: "synthetic-text", modality: "text", rawText: "Mamão com 2 colheres de aveia e mais um pouco." },
-            { id: "synthetic-transcript", modality: "audio_transcript", rawText: "Comi 75 g de carambola." },
-          ] as const;
-          const bytes = (x: unknown) => Buffer.from(JSON.stringify(x) + "\n");
-          async function main() {
-            if (!out || ![checkout, tree, workflowCommit].every(x => /^[0-9a-f]{40}$/.test(x)) ||
-                !/^[1-9][0-9]*$/.test(run) || attempt !== "1") throw new Error("invalid synthetic run identity");
-            const encodedInputs = bytes(inputs);
-            const results = [];
-            for (const { id, ...request } of inputs) {
-              const result = await diagnoseFoodMaterialPendingIncrements({
-                ...request, sourceRef: "fixture-" + id, ownerUserId: null, locale: "pt-BR",
-                lexiconRevision: "empty-synthetic-v1", now: new Date("2026-11-27T00:00:00Z"),
-              }, { load: async () => [] });
-              results.push({ id, result });
-            }
-            const output = bytes(results);
-            if (!output.length || output.length > 65536 || results.length !== inputs.length) throw new Error("invalid output size");
-            const receipt = bytes({
-              kind: "cal-1341-hosted-parser-synthetic-v1", scope: "diagnostic-only", repository: "crgasparoto-br/controle_calorias",
-              checkout, tree, workflowCommit, run, attempt: 1,
-              node: process.version, caseCount: results.length, inputsSha256: sha(encodedInputs), outputSha256: sha(output),
-              lockSha256: sha(readFileSync("pnpm-lock.yaml")), parserFileSha256: sha(readFileSync("server/modules/foodIntelligenceV2/linguisticComprehension.ts")),
-            });
-            writeFileSync(join(out, "inputs.json"), encodedInputs, { flag: "wx" });
-            writeFileSync(join(out, "outputs.json"), output, { flag: "wx" });
-            writeFileSync(join(out, "receipt.json"), receipt, { flag: "wx" });
+          import { diagnoseFoodMaterialUnquantifiedIncrements } from "../server/modules/foodIntelligenceV2/linguisticComprehension";
+
+          type CaptureProjection = {
+            lexiconRevision: string;
+            inputs: Array<{id: string; rawText: string; modality: "text" | "audio_transcript"; sourceRef: string}>;
+          };
+
+          const [inputPath, outputDir] = process.argv.slice(2);
+          const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+          const projectionBytes = readFileSync(inputPath);
+          assert.equal(digest(projectionBytes), "fdd4219b4782f4e31e1ac475318c7902499957458bd112838e67f9929ffbe2c7");
+          const projection: CaptureProjection = JSON.parse(projectionBytes.toString("utf8"));
+          assert.equal(projection.inputs.length, 2);
+          const rows = [];
+          for (const { id, ...request } of projection.inputs) {
+            rows.push({id, result: await diagnoseFoodMaterialUnquantifiedIncrements({
+              ...request, lexiconRevision: projection.lexiconRevision, ownerUserId: null,
+              locale: "pt-BR", now: new Date("2026-11-25T00:00:00Z"),
+            }, {load: async () => []})});
           }
-          void main().catch(() => { process.stderr.write("synthetic capture failed\n"); process.exitCode = 1; });
+          const output = Buffer.from(JSON.stringify(rows));
+          assert.ok(output.length > 0 && output.length <= 65536);
+          const receipt = {
+            profile: "r3-material-proof-v2", schemaVersion: 1,
+            studyId: "53140000000000000000000000000001",
+            runId: "53140000000000000000000000000002",
+            parserSha: "70433651bbb9e9bd6b55727dcbe4dfcf5902818f",
+            manifestSha256: "16d4524c7a9f470319ffb8ef9083558cedbc5c51c7c791478669b4d0e648bbb9",
+            outputsSha256: digest(output),
+          };
+          for (const [name, bytes] of [["projection", projectionBytes], ["outputs", output], ["receipt", Buffer.from(JSON.stringify(receipt))]] as const) {
+            writeFileSync(join(outputDir, name + ".json"), bytes, {flag: "wx", mode: 0o600});
+          }
           TYPESCRIPT
+          printf %s 'eyJsZXhpY29uUmV2aXNpb24iOiJwdWJsaWMtYXV0aG9yZWQiLCJpbnB1dHMiOlt7ImlkIjoiMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTEiLCJyYXdUZXh0IjoiQ2Fmw6kgY29tIDEgY29saGVyIGRlIGNow6EgZGUgYcOnw7pjYXIgZSBsZWl0ZSBjb20gbWFpcyB1bSBwb3VjbyBlIG1haXMgdW0gcG91Y28uIiwibW9kYWxpdHkiOiJ0ZXh0Iiwic291cmNlUmVmIjoiYzFiOjExMTExMTExMTExMTExMTExMTExMTExMTExMTExMTExIn0seyJpZCI6IjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyIiwicmF3VGV4dCI6IkNhZsOpIGNvbSAxIGNvbGhlciBkZSBjaMOhIGRlIGHDp8O6Y2FyIGUgbGVpdGUgY29tIG1haXMgdW0gcG91Y28gZSBtYWlzIHVtIHBvdWNvLiIsIm1vZGFsaXR5IjoiYXVkaW9fdHJhbnNjcmlwdCIsInNvdXJjZVJlZiI6ImMxYjoyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMiJ9XX0=' | base64 --decode > "$src/projection.json"
           outer="$(readlink /proc/self/ns/net)"
           sudo --non-interactive unshare --net -- setpriv --reuid "$(id -u)" --regid "$(id -g)" --clear-groups \
             --no-new-privs env -i PATH="$PATH" HOME="$src" TMPDIR="$src" TZ=UTC NODE_ENV=test \
@@ -101,12 +102,11 @@ jobs:
               grep -qE "^ *lo:" /proc/net/dev
               if grep -qE "^[^[:space:]]+[[:space:]]+[0-9A-Fa-f]{8}[[:space:]]" /proc/net/route; then exit 1; fi
               shift
-              exec node --import tsx "$@"' sandbox "$outer" "$src/capture.ts" "$RUNNER_TEMP/cal1341-result" "$PARSER_SHA" "$PARSER_TREE" "$GITHUB_SHA" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT"
-          (cd "$RUNNER_TEMP/cal1341-result"; sha256sum inputs.json outputs.json receipt.json > SHA256SUMS)
+              exec node --import tsx "$@"' sandbox "$outer" "$src/capture.mts" "$src/projection.json" "$RUNNER_TEMP/cal1341-result"
       - name: Upload one immutable diagnostic artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: 1341-parser-capture-${{ github.run_id }}-${{ github.run_attempt }}
+          name: 1341-r3-capture-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/cal1341-result/
           if-no-files-found: error
           retention-days: 1
