@@ -1,0 +1,216 @@
+name: Issue 1097 isolated CI A-B
+
+on:
+  push:
+    branches: [bench/ci1097-dedup-20261129]
+    paths:
+      - .github/workflows/bench-ci1097-dedup.yml
+      - .github/benchmarks/ci1097-dedup.patch
+
+permissions:
+  contents: read
+
+env:
+  SOURCE_SHA: "70433651bbb9e9bd6b55727dcbe4dfcf5902818f"
+  BASE_VALIDATOR_SHA256: "80fbc046146cb7c828e8ef07e6ac851a2463c0fbbeb3561e20005eee1cd0c255"
+  CANDIDATE_VALIDATOR_SHA256: "cd5d417f5d6e7dc97aa35c459ddaddd1e37ae610c001b32c38ed8c30f81134a2"
+  PATCH_SHA256: "fd2a466539cc8e5c402f2c3e104e7d968f65e3d82a5b5bc2f349f585561606e9"
+
+jobs:
+  measure:
+    name: Offline comparison (${{ matrix.variant }})
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [baseline, candidate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          path: driver
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_SHA }}
+          fetch-depth: 0
+          path: source
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: source/package.json
+          run_install: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+          cache-dependency-path: source/pnpm-lock.yaml
+
+      - name: Install exact dependencies before isolating network
+        working-directory: source
+        run: pnpm install --frozen-lockfile
+
+      - name: Measure exact clean source with loopback only
+        working-directory: source
+        env:
+          VARIANT: ${{ matrix.variant }}
+        run: |
+          set -euo pipefail
+          unset DATABASE_URL CI_SHARDED_TESTS_COMPLETE
+          test "$(git rev-parse HEAD)" = "$SOURCE_SHA"
+          test -z "$(git status --porcelain --untracked-files=all)"
+          test ! -e .env
+          test ! -e .env.local
+          patch_file="$GITHUB_WORKSPACE/driver/.github/benchmarks/ci1097-dedup.patch"
+          validator="$RUNNER_TEMP/issue-1097-final-validation.ts"
+          out="$RUNNER_TEMP/bench-ci1097"
+          mkdir -p "$out"
+          printf '%s  %s\n' "$PATCH_SHA256" "$patch_file" | sha256sum --check
+          cp scripts/issue-1097-final-validation.ts "$validator"
+          printf '%s  %s\n' "$BASE_VALIDATOR_SHA256" "$validator" | sha256sum --check
+          if [[ "$VARIANT" == candidate ]]; then
+            patch --batch --forward --fuzz=0 "$validator" < "$patch_file"
+            printf '%s  %s\n' "$CANDIDATE_VALIDATOR_SHA256" "$validator" | sha256sum --check
+          fi
+          cat > "$RUNNER_TEMP/trace-vitest.cjs" <<'JS'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const entry = process.argv[1];
+          if (entry && ["vitest", "vitest.mjs", "vitest.js"].includes(path.basename(entry)) &&
+              process.argv.length === 3 && process.argv[2] === "run") {
+            fs.appendFileSync(process.env.FULL_TEST_TRACE, "full-vitest-run\n");
+          }
+          JS
+          uid="$(id -u)"
+          gid="$(id -g)"
+          node="$(command -v node)"
+          pnpm="$(command -v pnpm)"
+          tsx="$PWD/node_modules/tsx/dist/cli.mjs"
+          test -f "$tsx"
+          # Only the launcher configures a loopback-only namespace as root.
+          # Run repository code as the original non-root user with an allowlisted env.
+          offline() {
+            local report="$1" trace="$2" child_path="$3" inherited_flag="$4"
+            touch "$trace"
+            sudo unshare --net --fork -- /bin/bash -ceu '
+              ip link set lo up
+              exec setpriv --reuid "$1" --regid "$2" --init-groups -- /usr/bin/env -i \
+                "HOME=$3" "PATH=$4" "GITHUB_SHA=$5" CI=true GITHUB_ACTIONS=true \
+                LANG=C.UTF-8 TZ=UTC PROFESSIONAL_ACCESS_RECEIPT_STORAGE=memory \
+                "ISSUE_1097_REPORT_PATH=$6" "FULL_TEST_TRACE=$7" \
+                "NODE_OPTIONS=--max-old-space-size=4096 --require=$8" \
+                "CI_SHARDED_TESTS_COMPLETE=$9" \
+                "${10}" "${11}" "${12}"
+            ' _ "$uid" "$gid" "$HOME" "$child_path" "$SOURCE_SHA" "$report" "$trace" \
+              "$RUNNER_TEMP/trace-vitest.cjs" "$inherited_flag" "$node" "$tsx" "$validator"
+          }
+          status=0
+          offline "$out/report.json" "$out/full-vitest.trace" "$PATH" 0 > "$out/console.log" 2>&1 || status=$?
+          printf '%s\n' "$status" > "$out/status"
+          if [[ "$status" != 1 || ! -s "$out/report.json" ]]; then
+            printf '%s\n' 'Offline runner failed before producing the expected validation report.'
+            exit 1
+          fi
+          rm "$out/console.log"
+
+          # The failing full suite must still block, even with a preexisting
+          # completion flag. The elapsed measurements above use no shim.
+          if [[ "$VARIANT" == candidate ]]; then
+            shim="$RUNNER_TEMP/fail-test-bin"
+            mkdir -p "$shim"
+            {
+              printf '#!/usr/bin/env bash\n'
+              printf '%s\n' 'if [[ "$#" -eq 1 && "$1" == test ]]; then exit 79; fi'
+              printf 'exec %q "$@"\n' "$pnpm"
+            } > "$shim/pnpm"
+            chmod +x "$shim/pnpm"
+            status=0
+            offline "$out/negative.json" "$out/negative-vitest.trace" "$shim:$PATH" 1 > "$out/negative.log" 2>&1 || status=$?
+            printf '%s\n' "$status" > "$out/negative-status"
+            test "$status" -eq 1
+            test -s "$out/negative.json"
+            rm "$out/negative.log"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ci1097-ab-${{ matrix.variant }}
+          path: ${{ runner.temp }}/bench-ci1097
+          if-no-files-found: error
+          retention-days: 7
+
+  compare:
+    name: Verify coverage parity and actual timing
+    needs: measure
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ci1097-ab-*
+          path: evidence
+
+      - name: Verify evidence, redundancy and rejection
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          expected = [
+              "golden-flows-1094", "phase-regressions", "check", "test",
+              "architecture", "docs", "agent", "build",
+          ]
+          source = os.environ["SOURCE_SHA"]
+          db_refusal = "Database integrity gate not approved: DATABASE_URL is unavailable"
+          paths = {v: Path(f"evidence/ci1097-ab-{v}") for v in ("baseline", "candidate")}
+
+          def get_report(path, filename="report.json"):
+              result = json.loads((path / filename).read_text())
+              assert result["candidateSha"] == source and result["workingTreeClean"] is True
+              assert set(result["phaseCommitsContained"]) == {"issue1094", "issue1095", "issue1096"}
+              assert all(result["phaseCommitsContained"].values())
+              assert result["golden"] and result["databaseUrlAvailable"] is False
+              assert result["databaseIntegrity"] == "skipped-no-database-url"
+              assert result["ok"] is False  # Not an official approval.
+              return result
+
+          def successful(path, full_count):
+              result = get_report(path)
+              assert (path / "status").read_text().strip() == "1"
+              assert result["failure"] == db_refusal
+              for check in result["checks"]:
+                  assert check["exitCode"] == 0
+                  assert isinstance(check["durationMs"], int) and check["durationMs"] > 0
+              assert [c["name"] for c in result["checks"]] == expected
+              assert (path / "full-vitest.trace").read_text().splitlines() == ["full-vitest-run"] * full_count
+              return result
+
+          base = successful(paths["baseline"], 2)
+          new = successful(paths["candidate"], 1)
+          assert [c["command"] for c in base["checks"]] == [c["command"] for c in new["checks"]]
+          assert base["golden"] == new["golden"]
+          negative = get_report(paths["candidate"], "negative.json")
+          assert (paths["candidate"] / "negative-status").read_text().strip() == "1"
+          assert negative["failure"] == "test gate failed"
+          assert [c["name"] for c in negative["checks"]] == expected[:4]
+          assert [c["exitCode"] for c in negative["checks"]] == [0, 0, 0, 79]
+          assert not (paths["candidate"] / "negative-vitest.trace").read_text()
+
+          duration = lambda result: sum(c["durationMs"] for c in result["checks"])
+          base_ms, new_ms = duration(base), duration(new)
+          with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as summary:
+              print("## Offline, exact-source comparison", file=summary)
+              print(f"- Same SHA: {source}", file=summary)
+              print("- Identical non-DB check inventory and golden evidence", file=summary)
+              print("- Full Vitest invocations: 2 → 1", file=summary)
+              print("- Failed full suite still blocks before agent/build", file=summary)
+              print(f"- Sum of timed checks: {base_ms / 1000:.1f}s → {new_ms / 1000:.1f}s "
+                    f"({(base_ms - new_ms) / 1000:.1f}s saved in this pair)", file=summary)
+              print("- No credentials, live services, deployment or production gate approval.", file=summary)
+          assert new_ms < base_ms, "The candidate did not improve the measured paired duration"
+          PY
