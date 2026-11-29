@@ -1,4 +1,4 @@
-name: Issue 1097 isolated agent-subcheck diagnostic
+name: Issue 1097 offline pinned-pnpm and browser proof
 
 on:
   push:
@@ -15,7 +15,7 @@ env:
 
 jobs:
   probe:
-    name: Locate agent:check first failure without running the application suite
+    name: Prove the nested pinned manager and original offline billing visual
     runs-on: ubuntu-latest
     timeout-minutes: 12
     steps:
@@ -47,7 +47,7 @@ jobs:
         working-directory: source
         run: pnpm install --frozen-lockfile
 
-      - name: Trace exact pnpm lifecycle and real ancillary checks offline
+      - name: Verify pinned pnpm bridge, baseline suite boundary, and offline Chrome
         working-directory: source
         run: |
           set -euo pipefail
@@ -182,6 +182,17 @@ jobs:
             sleep 0.05
           done
           test -s "$raw/fixture.ready"
+          test -x node_modules/.bin/pnpm
+          test "$(timeout 12s "$pnpm" --version)" = "10.4.1"
+          declared="$("$node" -p 'require("./package.json").packageManager.split("+")[0]')"
+          project="$("$node" -p 'require("./node_modules/pnpm/package.json").version')"
+          test "$declared" = "pnpm@10.4.1"
+          test "$project" = "10.18.0"
+          timeout 12s "$PWD/node_modules/.bin/pnpm" exec node -e 'process.exit(0)' > "$raw/manager-bridge.raw" 2>&1
+          grep -Fxq "used-pinned-pnpm-10.4.1" "$BENCH_PNPM_BRIDGE_TRACE"
+          chrome="$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)"
+          test -n "$chrome" && test -x "$chrome"
+          printf '%s\n' '{"expected":"10.4.1","projectDependency":"10.18.0","offlineNestedExecUsedPinnedBridge":true,"browserPreinstalled":true}' > "$out/manager.json"
           export npm_config_script_shell="$temp/probe-shell.cjs"
           export pnpm_config_script_shell="$npm_config_script_shell"
           test "$("$pnpm" config get script-shell)" = "$npm_config_script_shell"
@@ -198,6 +209,7 @@ jobs:
           "$pnpm" agent:check > "$raw/agent-chain.log" 2>&1 || status=$?
           printf '%s\n' "$status" > "$out/agent-chain-status"
           python3 - "$pnpm" "$out" "$raw" <<'PY'
+          import hashlib
           import json
           import os
           import re
@@ -207,13 +219,7 @@ jobs:
           from pathlib import Path
 
           pnpm, out, raw = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
-          checks = [
-              "architecture:check", "food-architecture:triage:test",
-              "professional-retirement:check", "docs:check", "smoke:issue-927",
-              "benchmark:ai:multi-provider:verify", "issue-927:policy-controls",
-              "issue-927:policy-controls:verify", "issue-927:pricing-provenance",
-              "billing-admin:visual",
-          ]
+          checks = ["billing-admin:visual"]
           signatures = {
               "typecheck-error": r"error TS\d{4}",
               "origin-develop-unavailable": r"Cannot compare debt renewals with origin/",
@@ -267,14 +273,45 @@ jobs:
           print(json.dumps(result))
           assert trace and trace[0]["stage"] == "agent:check"
           assert all(event.get("flag", "0") == "0" for event in trace)
+          assert result["chainExit"] == 79
+          assert any(event == {"stage": "test", "event": "deliberate-probe-stop", "exit": 79}
+                     for event in trace)
+          assert len(components) == 1 and components[0]["exit"] == 0, "Original billing visual remains blocked"
+
+          evidence = Path("artifacts/billing-admin")
+          screenshots = ("desktop-1440x900.png", "desktop-1366x768.png", "tablet-1024x768.png", "mobile-390x844.png")
+          for name in screenshots:
+              png = (evidence / name).read_bytes()
+              assert png.startswith(b"\x89PNG\r\n\x1a\n")
+          browser = json.loads((evidence / "browser-evidence.json").read_text())
+          assert browser["schemaVersion"] == 3 and browser["route"] == "/admin/billing"
+          assert sorted(v["name"] for v in browser["viewports"]) == ["desktop-low", "desktop-wide", "mobile"]
+          assert browser["keyboardTabs"]["accessSelected"] and browser["accessibility"]["pageHeadingObserved"]
+          assert not browser["zoom200"]["overflow"]
+          names = (*screenshots, "browser-evidence.json", "manifest.txt")
+          receipts = {name: hashlib.sha256((evidence / name).read_bytes()).hexdigest() for name in names}
+          (out / "visual-digests.json").write_text(json.dumps(receipts, indent=2) + "\n")
           PY
           SH
 
           uid="$(id -u)"
           gid="$(id -g)"
           node="$(command -v node)"
-          pnpm="$(command -v pnpm)"
-          touch "$out/full-vitest.trace"
+          # Reuse the lockfile-selected manager already installed by the
+          # action. Populate the exact self-updater cache slot before isolation
+          # without fetching any additional package manager or modifying Git.
+          pnpm="${PNPM_HOME%/}/pnpm"
+          test -x "$pnpm"
+          bench_pnpm_home="$RUNNER_TEMP/bench-ci1097-pnpm-home"
+          bridge="$bench_pnpm_home/.tools/pnpm/10.4.1/bin/pnpm"
+          mkdir -p "$(dirname "$bridge")"
+          {
+            printf '#!/usr/bin/env bash\n'
+            printf '%s\n' 'printf "%s\n" "used-pinned-pnpm-10.4.1" >> "$BENCH_PNPM_BRIDGE_TRACE"'
+            printf 'exec %q "$@"\n' "$pnpm"
+          } > "$bridge"
+          chmod +x "$bridge"
+          touch "$out/full-vitest.trace" "$out/offline-manager-bridge.trace"
           sudo unshare --net --fork -- /bin/bash -ceu '
             ip link set lo up
             test -z "$(ip route show default)"
@@ -285,17 +322,19 @@ jobs:
               "FULL_TEST_TRACE=$6" "VITEST_RAW_DIR=$7" \
               "NODE_OPTIONS=--max-old-space-size=4096 --require=$8" CI_SHARDED_TESTS_COMPLETE=0 \
               "GITHUB_RUN_ID=$9" "GITHUB_WORKFLOW=${10}" "SDK_FIXTURE_LOADER=${11}" \
+              "PNPM_HOME=${17}" "BENCH_PNPM_BRIDGE_TRACE=${18}" \
               /bin/bash "${12}" "${13}" "${14}" "${15}" "${16}" "$7"
           ' _ "$uid" "$gid" "$HOME" "$PATH" "$SOURCE_SHA" "$out/full-vitest.trace" "$raw_dir" \
             "$RUNNER_TEMP/trace-vitest.cjs" "$GITHUB_RUN_ID" "$GITHUB_WORKFLOW" \
             "$RUNNER_TEMP/fixture-openai-loader.mjs" "$RUNNER_TEMP/probe-agent.bash" \
-            "$node" "$pnpm" "$RUNNER_TEMP" "$out"
+            "$node" "$pnpm" "$RUNNER_TEMP" "$out" \
+            "$bench_pnpm_home" "$out/offline-manager-bridge.trace"
           test ! -s "$out/full-vitest.trace"
 
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: ci1097-agent-diagnostic
+          name: ci1097-pinned-manager-and-billing-proof
           path: ${{ runner.temp }}/bench-ci1097
           if-no-files-found: error
           retention-days: 7
