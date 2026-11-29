@@ -82,6 +82,23 @@ describe("E1 revogação do alias pessoal: fronteira inativa", () => {
   });
 });
 
+describe("E1 primeira confirmação: fronteira de transporte", () => {
+  it.each(["\u0000", "\u0085", "\u202e", "\ud800", "\u{e0020}"])(
+    "recusa código de controle ou formatação sem autenticar nem gravar",
+    async character => {
+      const authenticateHolder = vi.fn(async () => 17);
+      const transact = vi.fn();
+      const create = createFirstPrivateAlias({ authenticateHolder, transact, normalizeAlias: normalizeFoodName, nowMs: Date.now });
+      await expect(create({
+        alias: "maçã" + character + " inteira", variantId: 2,
+        variantRevision: "a".repeat(64), requestKey: "fixture_request_001",
+      })).resolves.toEqual(denied);
+      expect(authenticateHolder).not.toHaveBeenCalled();
+      expect(transact).not.toHaveBeenCalled();
+    },
+  );
+});
+
 const rawUrl = process.env.FOOD_V2_REVOCATION_TEST_DB;
 function isolatedUrl() {
   if (!rawUrl) return undefined;
