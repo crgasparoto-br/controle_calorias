@@ -341,10 +341,16 @@ describe.runIf(Boolean(databaseUrl))("TiDB descartável: revogação explícita,
   it("reentrega antiga nunca alcança o sucessor nem reativa a linha anterior", async () => {
     const f = await seed("redefinition");
     const receipt = await f.revoke()(f.input);
+    // TIMESTAMP(0) may round a fractional second up in TiDB. Seed a confirmed
+    // successor at whole-second precision, not in the reader's future.
+    const confirmedAt = new Date(Math.floor(Date.now() / 1000) * 1000);
     const [newRow] = await db.insert(userFoodAliases).values({
       alias: f.normalizedAlias, normalizedAlias: f.normalizedAlias, userId: owner,
-      foodVariantId: f.input.variantId, source: "user_confirmed", confirmedAt: new Date(),
+      foodVariantId: f.input.variantId, source: "user_confirmed", confirmedAt,
     });
+    const [stored] = await db.select({ confirmedAt: userFoodAliases.confirmedAt })
+      .from(userFoodAliases).where(eq(userFoodAliases.id, newRow.insertId));
+    expect(stored?.confirmedAt).toEqual(confirmedAt);
     expect(await f.revoke()(f.input)).toEqual(receipt);
     expect(await f.revoke()({ ...f.input, aliasId: newRow.insertId })).toEqual(denied);
     expect((await f.observe(owner)).kind).toBe("match");
