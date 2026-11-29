@@ -69,6 +69,10 @@ jobs:
           validator="$RUNNER_TEMP/issue-1097-final-validation.ts"
           out="$RUNNER_TEMP/bench-ci1097"
           mkdir -p "$out"
+          raw_dir="$(mktemp -d "$RUNNER_TEMP/vitest-raw.XXXXXX")"
+          trap 'rm -rf "$raw_dir"' EXIT
+          [[ "$GITHUB_RUN_ID" =~ ^[0-9]+$ ]]
+          [[ -n "$GITHUB_WORKFLOW" ]]
           printf '%s  %s\n' "$PATCH_SHA256" "$patch_file" | sha256sum --check
           cp scripts/issue-1097-final-validation.ts "$validator"
           printf '%s  %s\n' "$BASE_VALIDATOR_SHA256" "$validator" | sha256sum --check
@@ -83,6 +87,10 @@ jobs:
           if (entry && ["vitest", "vitest.mjs", "vitest.js"].includes(path.basename(entry)) &&
               process.argv.length === 3 && process.argv[2] === "run") {
             fs.appendFileSync(process.env.FULL_TEST_TRACE, "full-vitest-run\n");
+            // Add a structured reporter only to this benchmark's full suite.
+            // Raw diagnostics never leave the private runner temporary dir.
+            const json = path.join(process.env.VITEST_RAW_DIR, process.pid + ".json");
+            process.argv.push("--reporter=json", "--outputFile=" + json);
           }
           JS
           uid="$(id -u)"
@@ -104,9 +112,11 @@ jobs:
                 "ISSUE_1097_REPORT_PATH=$6" "FULL_TEST_TRACE=$7" \
                 "NODE_OPTIONS=--max-old-space-size=4096 --require=$8" \
                 "CI_SHARDED_TESTS_COMPLETE=$9" \
-                "${10}" "${11}" "${12}"
+                "GITHUB_RUN_ID=${10}" "GITHUB_WORKFLOW=${11}" "VITEST_RAW_DIR=${12}" \
+                "${13}" "${14}" "${15}"
             ' _ "$uid" "$gid" "$HOME" "$child_path" "$SOURCE_SHA" "$report" "$trace" \
-              "$RUNNER_TEMP/trace-vitest.cjs" "$inherited_flag" "$node" "$tsx" "$validator"
+              "$RUNNER_TEMP/trace-vitest.cjs" "$inherited_flag" \
+              "$GITHUB_RUN_ID" "$GITHUB_WORKFLOW" "$raw_dir" "$node" "$tsx" "$validator"
           }
           status=0
           offline "$out/report.json" "$out/full-vitest.trace" "$PATH" 0 > "$out/console.log" 2>&1 || status=$?
@@ -116,6 +126,69 @@ jobs:
             exit 1
           fi
           rm "$out/console.log"
+          python3 - "$raw_dir" "$out/vitest-diagnostics.json" <<'PY'
+          import hashlib
+          import json
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          root = Path.cwd().resolve()
+          raw = Path(sys.argv[1])
+          dst = Path(sys.argv[2])
+          tracked = set(subprocess.check_output(
+              ["git", "ls-files", "-z"], cwd=root
+          ).decode("utf-8").split("\0"))
+          code_signature = re.compile(
+              r"\b(?:EAI_AGAIN|ENETUNREACH|ECONNREFUSED|ENOTFOUND|ETIMEDOUT|"
+              r"ERR_MODULE_NOT_FOUND|ERR_WORKER_OUT_OF_MEMORY|AssertionError|TypeError|"
+              r"ReferenceError|SyntaxError|Test timed out)\b", re.IGNORECASE
+          )
+          known_codes = {value.casefold(): value for value in (
+              "EAI_AGAIN", "ENETUNREACH", "ECONNREFUSED", "ENOTFOUND", "ETIMEDOUT",
+              "ERR_MODULE_NOT_FOUND", "ERR_WORKER_OUT_OF_MEMORY", "AssertionError",
+              "TypeError", "ReferenceError", "SyntaxError", "Test timed out",
+          )}
+
+          def kinds(value):
+              text = value if isinstance(value, str) else " ".join(
+                  item for item in (value or []) if isinstance(item, str)
+              )
+              return sorted({known_codes[code.casefold()] for code in code_signature.findall(text)})
+
+          records = []
+          for raw_file in sorted(raw.glob("*.json")):
+              data = json.loads(raw_file.read_text(encoding="utf-8"))
+              errors = []
+              for case in data["testResults"]:
+                  if case.get("status") != "failed":
+                      continue
+                  path = Path(case["name"]).resolve()
+                  try:
+                      rel = path.relative_to(root).as_posix()
+                  except ValueError:
+                      rel = ""
+                  filename = rel if rel in tracked and re.fullmatch(r"[A-Za-z0-9_./-]+", rel) else None
+                  failures = []
+                  for ordinal, assertion in enumerate(case.get("assertionResults", []), 1):
+                      if assertion.get("status") != "failed":
+                          continue
+                      full_name = assertion.get("fullName") or ""
+                      failures.append({
+                          "ordinal": ordinal,
+                          "titleSha256": hashlib.sha256(full_name.encode("utf-8")).hexdigest(),
+                          "kinds": kinds(assertion.get("failureMessages")),
+                      })
+                  errors.append({"file": filename, "kinds": kinds(case.get("message")), "failedCases": failures})
+              counts = {key: int(data[key]) for key in (
+                  "numTotalTestSuites", "numPassedTestSuites", "numFailedTestSuites",
+                  "numTotalTests", "numPassedTests", "numFailedTests", "numPendingTests",
+              )}
+              records.append({"passed": data.get("success") is True, "counts": counts, "failures": errors})
+          # Deliberately omit raw titles, stdout/stderr, errors, stacks and env.
+          dst.write_text(json.dumps(records, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+          PY
 
           # The failing full suite must still block, even with a preexisting
           # completion flag. The elapsed measurements above use no shim.
@@ -188,10 +261,13 @@ jobs:
                   assert isinstance(check["durationMs"], int) and check["durationMs"] > 0
               assert [c["name"] for c in result["checks"]] == expected
               assert (path / "full-vitest.trace").read_text().splitlines() == ["full-vitest-run"] * full_count
-              return result
+              diagnostics = json.loads((path / "vitest-diagnostics.json").read_text())
+              assert len(diagnostics) == full_count and all(r["passed"] and not r["failures"] for r in diagnostics)
+              return result, diagnostics
 
-          base = successful(paths["baseline"], 2)
-          new = successful(paths["candidate"], 1)
+          base, base_vitest = successful(paths["baseline"], 2)
+          new, new_vitest = successful(paths["candidate"], 1)
+          assert all(record["counts"] == new_vitest[0]["counts"] for record in base_vitest)
           assert [c["command"] for c in base["checks"]] == [c["command"] for c in new["checks"]]
           assert base["golden"] == new["golden"]
           negative = get_report(paths["candidate"], "negative.json")
