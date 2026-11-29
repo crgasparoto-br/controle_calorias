@@ -534,7 +534,22 @@ try {
     ["agent", ["agent:check"]],
     ["build", ["build"]],
   ] as const) {
-    const step = runStep(name, [...args], { DATABASE_URL: "" });
+    const envOverrides: Record<string, string> = { DATABASE_URL: "" };
+    if (name === "agent") {
+      // The same validation process has already run the full suite on this
+      // checkout. Do not trust an externally supplied completion flag.
+      assertCondition(
+        steps.some(
+          step =>
+            step.name === "test" &&
+            step.command === "pnpm test" &&
+            step.exitCode === 0
+        ),
+        "Agent gate requires a successful full test suite in this validation"
+      );
+      envOverrides.CI_SHARDED_TESTS_COMPLETE = "1";
+    }
+    const step = runStep(name, [...args], envOverrides);
     steps.push(step);
     assertCondition(step.exitCode === 0, `${name} gate failed`);
   }
