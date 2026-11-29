@@ -5,6 +5,8 @@ import type { ResultSetHeader, RowDataPacket } from "mysql2";
 import { createPool } from "mysql2/promise";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { foodEvidence, userFoodAliases } from "../../../drizzle/food-intelligence-v2-schema";
+import { normalizeFoodName } from "../../../scripts/import-foods/normalize_food_name";
+import { createFirstPrivateAlias, type CreationReceipt, type PersonalAliasCreationTx } from "./personalAliasAcquisition";
 import { getDb } from "../../db";
 import { buildFoodObservationFixture } from "./fixtures";
 import {
@@ -353,4 +355,173 @@ describe.runIf(Boolean(databaseUrl))("TiDB descartável: revogação explícita,
     expect((await f.observe(owner)).kind).toBe("match");
     expect(await f.revoke()(f.input)).toMatchObject({ kind: "revoked" });
   });
+  // Test-only adapter: the operation relation and authority below are fixtures,
+  // not a migration, a product issuer, or an approved data-retention policy.
+  const fixtureOperationTable = "ci_first_private_alias_operation";
+  async function firstAliasFixture(label: string) {
+    const f = await seed("acquisition-target-" + label);
+    await pool.query(`CREATE TABLE IF NOT EXISTS ${fixtureOperationTable} (
+      holder INT NOT NULL, request_key VARBINARY(128) NOT NULL, fingerprint CHAR(64) NOT NULL,
+      alias_id INT NOT NULL, receipt_json TEXT NOT NULL, PRIMARY KEY(holder, request_key)
+    )`);
+    const variantId = f.input.variantId;
+    const variantRevision = digest("ci:known-eligible:" + variantId);
+    const command = {
+      alias: "Apelido inaugural " + label, variantId, variantRevision,
+      requestKey: "ci_first_alias_" + label + "_01",
+    } as const;
+    const normalizedAlias = normalizeFoodName(command.alias);
+    const failure = new Error("fixture: fail between alias and evidence write");
+
+    function service(options: { holder?: number; approved?: Omit<typeof command, "requestKey"> & { requestKey: string }; fail?: boolean } = {}) {
+      const holder = options.holder ?? owner;
+      const approved = options.approved ?? command;
+      return createFirstPrivateAlias({
+        authenticateHolder: async () => holder,
+        normalizeAlias: normalizeFoodName,
+        nowMs: Date.now,
+        transact: async work => {
+          const c = await pool.getConnection();
+          try {
+            await c.query("BEGIN PESSIMISTIC");
+            const [[actor]] = await c.execute<RowDataPacket[]>(
+              "SELECT id FROM users WHERE id=? FOR UPDATE", [holder]);
+            if (actor?.id !== holder) throw new Error("fixture: missing holder");
+            const tx: PersonalAliasCreationTx = {
+              async readRequest(user, key) {
+                const [[r]] = await c.execute<RowDataPacket[]>(`SELECT o.fingerprint, o.receipt_json, a.status
+                  FROM ${fixtureOperationTable} o JOIN user_food_aliases a ON a.id=o.alias_id AND a.user_id=o.holder
+                  WHERE o.holder=? AND o.request_key=? FOR UPDATE`, [user, key]);
+                return r ? { fingerprint: r.fingerprint, state: r.status, receipt: JSON.parse(r.receipt_json) } : null;
+              },
+              async readExistingAlias(user, normalized) {
+                const [[r]] = await c.execute<RowDataPacket[]>(`SELECT id FROM user_food_aliases
+                  WHERE user_id=? AND normalized_alias=? LIMIT 1 FOR UPDATE`, [user, normalized]);
+                return !!r;
+              },
+              async readProof(target) {
+                if (holder !== owner || target.holderId !== owner || target.normalizedAlias !== normalizedAlias ||
+                    target.alias !== approved.alias || target.requestKey !== approved.requestKey ||
+                    target.variantId !== approved.variantId || target.variantRevision !== approved.variantRevision) return null;
+                const now = Date.now();
+                return { ...target, purpose: "first_private_alias", confirmedAtMs: now - 1000,
+                  validUntilMs: now + 60_000, evidenceUntilMs: now + 120_000 };
+              },
+              async isEligibleVariant(id, revision) {
+                if (id !== variantId || revision !== variantRevision) return false;
+                const [[r]] = await c.execute<RowDataPacket[]>(`SELECT id FROM food_variants
+                  WHERE id=? AND status='active' AND governance_status='verified' FOR UPDATE`, [id]);
+                return r?.id === id;
+              },
+              async insertAndReadAlias(t, at) {
+                const [w] = await c.execute<ResultSetHeader>(`INSERT INTO user_food_aliases
+                  (user_id,food_variant_id,alias,normalized_alias,source,confirmed_at)
+                  VALUES(?,?,?,?,'user_confirmed',?)`,
+                [t.holderId,t.variantId,t.alias,t.normalizedAlias,new Date(Math.floor(at / 1000) * 1000)]);
+                const [[r]] = await c.execute<RowDataPacket[]>(`SELECT id,user_id,food_variant_id,alias,normalized_alias,
+                  source,confidence,status,current_slot,created_at,confirmed_at FROM user_food_aliases WHERE id=? FOR UPDATE`, [w.insertId]);
+                if (!r || r.status !== "active" || r.current_slot !== 1) throw new Error("fixture: invalid alias readback");
+                return { id:r.id, holderId:r.user_id, variantId:r.food_variant_id, alias:r.alias,
+                  normalizedAlias:r.normalized_alias, source:r.source, confidence:r.confidence,
+                  confirmedAtMs:r.confirmed_at.valueOf(), createdAtMs:r.created_at.valueOf() };
+              },
+              async insertEvidence(e) {
+                if (options.fail) throw failure;
+                const [w] = await c.execute<ResultSetHeader>(`INSERT INTO food_evidence
+                  (subject_key,food_variant_id,evidence_type,owner_user_id,content_hash,payload_json,captured_at,retention_until)
+                  VALUES(?,?,'user_correction',?,?,?,?,?)`,
+                [e.subjectKey,e.variantId,e.holderId,e.contentHash,e.payloadJson,
+                  new Date(e.capturedAtMs),new Date(e.retentionUntilMs)]);
+                return w.insertId;
+              },
+              async recordRequest(user,key,fingerprint,receipt) {
+                await c.execute(`INSERT INTO ${fixtureOperationTable}
+                  (holder,request_key,fingerprint,alias_id,receipt_json) VALUES(?,?,?,?,?)`,
+                [user,key,fingerprint,receipt.aliasId,JSON.stringify(receipt)]);
+              },
+            };
+            const result = await work(tx);
+            await c.commit();
+            return result;
+          } catch (error) {
+            await c.rollback();
+            throw error;
+          } finally { c.release(); }
+        },
+      });
+    }
+
+    function revoker(receipt: CreationReceipt, txDb: Dependencies["db"]) {
+      return createPersonalAliasRevocation({
+        db: txDb, authenticateHolder: async () => owner,
+        lockConfirmationAuthority: async (_read, scope) => {
+          const known = receipt;
+          return known && scope.userId === owner && ([
+            "aliasId", "aliasRevision", "variantId", "confirmationId", "confirmationHash",
+          ] as const).every(key => known[key] === scope[key])
+            ? { ...scope, authority: "personal_alias_confirmation" } : null;
+        },
+      });
+    }
+
+    async function rows() {
+      const [aliases] = await pool.execute<RowDataPacket[]>(`SELECT id,status,current_slot FROM user_food_aliases
+        WHERE user_id=? AND normalized_alias=? ORDER BY id`, [owner, normalizedAlias]);
+      const [[e]] = await pool.execute<RowDataPacket[]>(`SELECT count(*) AS total FROM food_evidence
+        WHERE owner_user_id=? AND food_variant_id=?`, [owner, variantId]);
+      const [[o]] = await pool.execute<RowDataPacket[]>(`SELECT count(*) AS total FROM ${fixtureOperationTable}
+        WHERE holder=? AND request_key=?`, [owner,command.requestKey]);
+      return { aliases, evidence:Number(e.total), operations:Number(o.total) };
+    }
+    return { command, failure, normalizedAlias, revoker, rows, service };
+  }
+
+  it("primeira confirmação deixa recibo legível; retry após revogação não ressuscita", async () => {
+    const f = await firstAliasFixture("lifecycle");
+    const baseline = await f.rows();
+    expect((await onFreshDatabaseSession(() => observeAlias(f.normalizedAlias, owner))).result.kind).toBe("miss");
+    const created = await f.service()(f.command);
+    expect(created.kind).toBe("created");
+    if (created.kind !== "created") throw new Error("fixture: missing receipt");
+    const { receipt } = created;
+    const actual = await onFreshDatabaseSession(async () => ({
+      own: await observeAlias(f.normalizedAlias, owner),
+      foreign: await observeAlias(f.normalizedAlias, other),
+    }));
+    expect(actual.result.own).toMatchObject({kind:"match", variantId:receipt.variantId});
+    expect(actual.result.foreign.kind).toBe("miss");
+    expect(await f.service()(f.command)).toEqual({kind:"replayed",receipt});
+    expect(await f.service({holder:other})(f.command)).toEqual(denied);
+    expect(await f.service()({...f.command,variantId:f.command.variantId+1})).toEqual({kind:"conflict"});
+    const [row] = await db.select().from(userFoodAliases).where(eq(userFoodAliases.id, receipt.aliasId));
+    expect(personalAliasRevision(row)).toBe(receipt.aliasRevision);
+    const cold = createPool({ uri: databaseUrl!, connectionLimit: 1, timezone: "Z" });
+    try {
+      expect(await f.revoker(receipt,drizzle(cold))({...receipt,requestKey:"ci_exact_create_revoke"}))
+        .toMatchObject({kind:"revoked"});
+    } finally { await cold.end(); }
+    expect((await onFreshDatabaseSession(() => observeAlias(f.normalizedAlias, owner))).result.kind).toBe("miss");
+    const revoked = await f.rows();
+    expect(revoked).toEqual({aliases:[{id:receipt.aliasId,status:"revoked",current_slot:null}],
+      evidence:baseline.evidence+1,operations:1});
+    expect(await f.service()(f.command)).toEqual({kind:"previously_revoked"});
+    const freshKey = {...f.command,requestKey:"ci_first_alias_lifecycle_02"};
+    expect(await f.service({approved:freshKey})(freshKey)).toEqual({kind:"conflict"});
+    expect(await f.rows()).toEqual(revoked);
+  });
+
+  it("primeira confirmação serializa dois escritores e desfaz falha entre gravações", async () => {
+    const f = await firstAliasFixture("race");
+    const baseline = await f.rows();
+    await expect(f.service({fail:true})(f.command)).rejects.toThrow(f.failure.message);
+    expect(await f.rows()).toEqual(baseline);
+    const second = {...f.command,requestKey:"ci_first_alias_race_02"};
+    const outcome = await Promise.all([f.service()(f.command), f.service({approved:second})(second)]);
+    expect(outcome.map(r=>r.kind).sort()).toEqual(["conflict","created"]);
+    const written = await f.rows();
+    expect(written.aliases).toHaveLength(1);
+    expect(written.aliases[0]).toMatchObject({status:"active",current_slot:1});
+    expect(written.evidence).toBe(baseline.evidence+1);
+  });
+
 });
