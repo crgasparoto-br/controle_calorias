@@ -30,23 +30,22 @@ function word(x: unknown): x is string {
   return typeof x === "string" && x.length <= 80 && token.test(x);
 }
 
-// Comparison is deliberately conservative. It does not rewrite stored bytes,
-// install a resolver, or grant authority to punctuation or diacritic variants.
-function lexicalKey(value: string) {
-  return value.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase()
-    .replace(/[^\p{L}]+/gu, " ").trim();
+// Compare tokens from fields whose syntax is already validated, without
+// introducing another food lexicon or changing the supplied bytes.
+const tokenComparison = new Intl.Collator("pt-BR", { sensitivity: "base" });
+const words = (phrase: string) => phrase.replaceAll("'", " ").split(" ").filter(Boolean);
+const sameTokens = (a: readonly string[], b: readonly string[]) =>
+  a.length === b.length && a.every((word, i) => tokenComparison.compare(word, b[i]) === 0);
+
+function containsPhrase(haystack: readonly string[], needle: readonly string[]) {
+  return haystack.some((_, index) => sameTokens(haystack.slice(index, index + needle.length), needle));
 }
 
-function containsPhrase(haystack: string, needle: string) {
-  return ` ${haystack} `.includes(` ${needle} `);
-}
-
-function overlappingPhrases(a: string, b: string) {
+function overlappingPhrases(a: readonly string[], b: readonly string[]) {
   if (containsPhrase(a, b) || containsPhrase(b, a)) return true;
-  const aw = a.split(" "), bw = b.split(" ");
-  for (let n = 1; n < Math.min(aw.length, bw.length); n++) {
-    if (aw.slice(-n).join(" ") === bw.slice(0, n).join(" ") ||
-        bw.slice(-n).join(" ") === aw.slice(0, n).join(" ")) return true;
+  for (let n = 1; n < Math.min(a.length, b.length); n++) {
+    if (sameTokens(a.slice(-n), b.slice(0, n)) ||
+        sameTokens(b.slice(-n), a.slice(0, n))) return true;
   }
   return false;
 }
@@ -84,7 +83,7 @@ export function readWhatsappV1CompatibilitySnapshot(
       value.schema !== 1 || value.locale !== "pt-BR" || value.revision !== pin.revision ||
       !Array.isArray(value.rules) || value.rules.length < 1 || value.rules.length > 16 ||
       !Array.isArray(value.uncertain) || value.uncertain.length < 1 || value.uncertain.length > 12) return null;
-  const inputs: string[][] = [];
+  const inputs: string[][][] = [];
   const rules: Rule[] = [];
   for (const row of value.rules) {
     if (!record(row) || !keys(row, ["raw", "forms", "output", "kind", "score", "transform"]) ||
@@ -93,10 +92,9 @@ export function readWhatsappV1CompatibilitySnapshot(
         !row.output.trim() || typeof row.score !== "number" || !Number.isFinite(row.score) ||
         row.score < 0 || row.score > 1 || !Array.isArray(row.forms) ||
         row.forms.length < 1 || row.forms.length > 3 || !row.forms.every(word)) return null;
-    const forms = row.forms.map(lexicalKey);
-    if (new Set(forms).size !== forms.length ||
-        forms.some((form, index) => forms.slice(0, index).some(other => overlappingPhrases(form, other)))) return null;
-    const keysForRule = [...new Set([lexicalKey(row.raw), ...forms])];
+    const forms = row.forms.map(words);
+    if (forms.some((form, index) => forms.slice(0, index).some(other => overlappingPhrases(form, other)))) return null;
+    const keysForRule = [words(row.raw), ...forms];
     if (inputs.some(other => other.some(a => keysForRule.some(b => overlappingPhrases(a, b))))) return null;
     inputs.push(keysForRule);
     rules.push(Object.freeze({
@@ -105,11 +103,11 @@ export function readWhatsappV1CompatibilitySnapshot(
     }));
   }
   if (!value.uncertain.every(x => word(x) && !x.includes(" "))) return null;
-  const uncertain = value.uncertain.map(lexicalKey);
-  if (new Set(uncertain).size !== uncertain.length) return null;
+  const uncertain = value.uncertain.map(words);
+  if (uncertain.some((term, i) => uncertain.slice(0, i).some(previous => sameTokens(term, previous)))) return null;
   for (const [index, rule] of rules.entries()) {
-    const replacement = lexicalKey(rule.output);
-    if (!replacement || uncertain.some(term => containsPhrase(replacement, term) ||
+    const replacement = words(rule.output);
+    if (replacement.length === 0 || uncertain.some(term => containsPhrase(replacement, term) ||
         inputs[index].some(phrase => containsPhrase(phrase, term))) ||
         inputs.some((other, owner) => owner !== index &&
           other.some(phrase => overlappingPhrases(replacement, phrase)))) return null;
