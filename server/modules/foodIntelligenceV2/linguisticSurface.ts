@@ -895,8 +895,22 @@ export function splitFoodSurface(
         const nested = readQuantity(remainder.text, governedUnits, true);
         if (nested.value === null || nested.unit === null || nested.uncertain) break bindMeasure;
       }
+      // R4-only: a letter before '.' alone cannot prove a nominal role.
+      // Reuse the existing supported clarification nominal forms;
+      // do not cut a protected terminal spelling or expression.
+      let terminalPeriod = false;
+      if (pendingIncrementMode?.retainWrittenMeasure && !second &&
+          suffix.text.endsWith(".") && /^\s*$/u.test(text.slice(suffix.end)) &&
+          isWrittenClarificationNominal(parsed.name.slice(0, -1))) {
+        const terminalScope = foldFoodSurface(part.text);
+        terminalPeriod = !protectedTerms.some(term => {
+          const protectedSurface = foldFoodSurface(term);
+          return protectedSurface.endsWith(".") &&
+            (terminalScope === protectedSurface || terminalScope.endsWith(" " + protectedSurface));
+        });
+      }
       const ingredient = trimSpan(text, ingredientStart, second
-        ? ingredientStart + second.index : suffix.end);
+        ? ingredientStart + second.index : suffix.end - (terminalPeriod ? 1 : 0));
       if (!ingredient || ingredient.text.length > FOOD_CONTRACT_LIMITS.nameText ||
           !lexicalName.test(ingredient.text) ||
           // An unpunctuated second amount only leaves an unambiguous boundary
