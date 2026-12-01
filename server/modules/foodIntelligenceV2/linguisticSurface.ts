@@ -445,6 +445,14 @@ const clarificationNominalForms: ReadonlySet<string> = new Set([
 function isWrittenClarificationNominal(literal: string): boolean {
   return clarificationNominalForms.has(literal.normalize("NFC").toLocaleLowerCase("pt-BR"));
 }
+
+// Terminal material parsing and the written-clarification nominal inventory
+// are different contracts. The baseline already binds bare açúcar in this
+// single material slot. Do not expand the set used for a written projection.
+function isTerminalMaterialIngredient(literal: string): boolean {
+  return isWrittenClarificationNominal(literal) ||
+    literal.normalize("NFC").toLocaleLowerCase("pt-BR") === "açúcar";
+}
 // Units here describe a literal shape, never food knowledge or a conversion.
 export const WRITTEN_MEASURE_UNITS = ["ml", "g", "kg"] as const;
 const metricDecimal = new RegExp("^([0-9]+(?:[,.][0-9]+)?)[ \t]+(" +
@@ -924,7 +932,7 @@ export function splitFoodSurface(
       let terminalPeriod = false;
       if (pendingIncrementMode?.retainWrittenMeasure && !second &&
           suffix.text.endsWith(".") && /^\s*$/u.test(text.slice(suffix.end)) &&
-          isWrittenClarificationNominal(parsed.name.slice(0, -1))) {
+          isTerminalMaterialIngredient(parsed.name.slice(0, -1))) {
         const terminalScope = foldFoodSurface(part.text);
         terminalPeriod = !protectedTerms.some(term => {
           const protectedSurface = foldFoodSurface(term);
