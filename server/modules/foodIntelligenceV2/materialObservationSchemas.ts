@@ -15,7 +15,7 @@ import {
   nonEmptyText,
   opaqueId,
 } from "./schemaShared";
-import { hasWrittenClarificationContext, readWrittenClarificationPrefix, WRITTEN_MEASURE_UNITS } from "./linguisticSurface";
+import { hasWrittenClarificationContext, readWrittenClarificationPrefix, readWrittenMetricPhrase, WRITTEN_MEASURE_UNITS } from "./linguisticSurface";
 import type { Segment } from "./linguisticSurface";
 
 // Schema-owned wire discriminants. Decoding/validation and cross-reference
@@ -603,13 +603,20 @@ const writtenLiteralShape = {
   literal: z.string().min(1).max(FOOD_CONTRACT_LIMITS.shortText),
   anchor: foodAnchorSchema,
 };
+const writtenMeasureSchema = z.strictObject({
+  ...writtenLiteralShape,
+  value: z.number().finite().positive(),
+  unit: z.enum(WRITTEN_MEASURE_UNITS),
+});
+const affectedWrittenMeasureSchema = z.strictObject({
+  measure: writtenMeasureSchema,
+  writtenNominal: z.strictObject(writtenLiteralShape),
+});
+export type WrittenAffectedMeasure = z.infer<typeof affectedWrittenMeasureSchema>;
+
 const clarificationEvidenceSchema = z.strictObject({
   operatorEvidenceId: opaqueId(),
-  measure: z.strictObject({
-    ...writtenLiteralShape,
-    value: z.number().finite().positive(),
-    unit: z.enum(WRITTEN_MEASURE_UNITS),
-  }),
+  measure: writtenMeasureSchema,
   writtenNominal: z.strictObject(writtenLiteralShape).nullable(),
 });
 export type FoodClarificationEvidence = z.infer<typeof clarificationEvidenceSchema>;
@@ -631,6 +638,22 @@ function sameWrittenSlot(
   return anchor.sourceRef === sourceRef && anchor.region === null &&
     anchor.span?.start === projected.start && anchor.span.end === projected.end &&
     literal === projected.text;
+}
+
+/** Validate the affected-only projection without adding any claim or identity. */
+export function parseWrittenAffectedMeasure(
+  input: unknown, rawInput: string, affected: FoodMaterialClarificationObservation["surfaceSpan"],
+): WrittenAffectedMeasure | null {
+  const parsed = affectedWrittenMeasureSchema.safeParse(input);
+  const { span, sourceRef, region } = affected;
+  if (!parsed.success || region !== null || !span || span.end > rawInput.length) return null;
+  const projected = readWrittenMetricPhrase({ ...span, text: rawInput.slice(span.start, span.end) }, []);
+  if (!projected?.writtenNominal ||
+      !sameWrittenSlot(sourceRef, projected.measure, parsed.data.measure) ||
+      !sameWrittenSlot(sourceRef, projected.writtenNominal, parsed.data.writtenNominal) ||
+      projected.measure.value !== parsed.data.measure.value ||
+      projected.measure.unit !== parsed.data.measure.unit) return null;
+  return parsed.data;
 }
 
 function isOnlyPendingIncrement(row: FoodMaterialClarificationObservation, evidenceId: string) {

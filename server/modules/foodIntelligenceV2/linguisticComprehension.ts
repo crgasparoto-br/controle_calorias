@@ -13,6 +13,7 @@ import {
   parseFoodMaterialClarificationObservationBatch, parseFoodMaterialObservationBatch, parseFoodObservation,
   type FoodClarificationEvidence, type FoodMaterialClarificationObservation, type FoodMaterialObservation, type FoodObservation,
 } from "./schemas";
+import { parseWrittenAffectedMeasure, type WrittenAffectedMeasure } from "./materialObservationSchemas";
 import { isLinguisticLexiconEntryValidAt } from "./linguisticLexiconValidity";
 
 export type LinguisticModality = "text" | "audio_transcript" | "image";
@@ -242,6 +243,7 @@ type MaterialProjection = {
   withheld: Map<number, AffectedMaterial>;
   pendingIncrements?: Map<string, PendingIncrementCue>;
   pendingIncrementMode?: PendingIncrementMode;
+  affectedWritten?: Map<string, WrittenAffectedMeasure>;
 };
 
 function stagePendingIncrement(
@@ -696,6 +698,28 @@ export async function comprehendFoodLanguage(
       if (!material.facts.has(observation.observationId) &&
           (ambiguousSibling || segmentSyntax.materialOperator)) {
         material.facts.set(observation.observationId, null);
+        const commaWritten = segmentSyntax.ambiguousCommaWritten;
+        if (ambiguousSibling && material.affectedWritten && commaWritten?.writtenNominal &&
+            !exactChoice.selected && exactChoice.competing.length === 0 &&
+            span?.start === part.start && span.end === part.end) {
+          const writtenNominal = commaWritten.writtenNominal;
+          const slots = [commaWritten.measure.unit, writtenNominal.text, part.text];
+          const conflicts = slots.some(slot => {
+            const choice = selectLexicon(entries, slot, request.ownerUserId, now);
+            return choice.competing.length > 0 || choice.selected?.requiresClarification === true ||
+              units.some(unit => unit.term === foldFoodSurface(slot));
+          });
+          if (!conflicts) {
+            const writtenSlot = ({ start, end, text }: Segment) => ({
+              literal: text, anchor: anchor(request.sourceRef, { start, end }),
+            });
+            material.affectedWritten.set(observation.observationId, {
+              measure: { ...writtenSlot(commaWritten.measure),
+                value: commaWritten.measure.value, unit: commaWritten.measure.unit },
+              writtenNominal: writtenSlot(writtenNominal),
+            });
+          }
+        }
         if (segmentSyntax.pendingIncrement && !exactChoice.selected && exactChoice.competing.length === 0 &&
             span?.start === part.start && span.end === part.end) {
           material.pendingIncrements?.set(observation.observationId,
@@ -798,7 +822,10 @@ export type FoodMaterialClarificationLanguageResult =
   | { ok: true; observations: FoodMaterialClarificationObservation[] }
   | { ok: false; reason: "unsupported-input" | "invalid-material-observations" }
   | { ok: false; reason: "unproven-material";
-      affected: (AffectedMaterial & { pendingObservation?: FoodMaterialClarificationObservation })[];
+      affected: (AffectedMaterial & {
+        pendingObservation?: FoodMaterialClarificationObservation;
+        writtenMeasureForClarification?: WrittenAffectedMeasure;
+      })[];
       observations: FoodMaterialClarificationObservation[] };
 
 /** Explicit R4 diagnostic: reuses the existing splitter and pending projection.
@@ -812,9 +839,10 @@ export async function diagnoseFoodMaterialClarificationEvidence(
   const snapshot = { ...request, now: new Date(request.now.getTime()) };
   const pending = new Map<string, FoodMaterialObservation>();
   const written = new Map<string, FoodClarificationEvidence>();
+  const affectedWritten = new Map<string, WrittenAffectedMeasure>();
   const result = await collectFoodMaterialLanguage(snapshot, lexicon, pending, {
     allowUnquantified: true, retainWrittenMeasure: true,
-  }, written);
+  }, written, affectedWritten);
   if (!("observations" in result)) return result;
   const revision4 = (row: FoodMaterialObservation): FoodMaterialClarificationObservation => ({
     ...row, schemaVersion: FOOD_MATERIAL_CLARIFICATION_OBSERVATION_SCHEMA_VERSION,
@@ -830,7 +858,11 @@ export async function diagnoseFoodMaterialClarificationEvidence(
   return { ok: false, reason: "unproven-material", observations,
     affected: result.affected.map(row => {
       const pendingObservation = checkedPending.get(row.observationId);
-      return pendingObservation ? { ...row, pendingObservation } : row;
+      if (pendingObservation) return { ...row, pendingObservation };
+      const evidence = affectedWritten.get(row.observationId);
+      const writtenMeasureForClarification = evidence
+        ? parseWrittenAffectedMeasure(evidence, snapshot.rawText, row.surfaceSpan) : null;
+      return writtenMeasureForClarification ? { ...row, writtenMeasureForClarification } : row;
     }),
   };
 }
@@ -856,6 +888,7 @@ async function collectFoodMaterialLanguage(
   pending?: Map<string, FoodMaterialObservation>,
   pendingIncrementMode?: PendingIncrementMode,
   written?: Map<string, FoodClarificationEvidence>,
+  affectedWritten?: Map<string, WrittenAffectedMeasure>,
 ): Promise<FoodMaterialLanguageResult> {
   const [textModality, transcriptModality] = FOOD_INPUT_TYPES;
   const modality = request.modality;
@@ -865,7 +898,7 @@ async function collectFoodMaterialLanguage(
   }
   const material: MaterialProjection = {
     facts: new Map(), withheld: new Map(),
-    pendingIncrements: pending ? new Map() : undefined, pendingIncrementMode,
+    pendingIncrements: pending ? new Map() : undefined, pendingIncrementMode, affectedWritten,
   };
   const base = await comprehendFoodLanguage({
     ...request, shouldInterpretResidual: undefined, interpreterVersion: undefined,

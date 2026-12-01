@@ -373,6 +373,25 @@ export function trimSpan(text: string, start: number, end: number): Segment | nu
   return end > start ? { text: text.slice(start, end), start, end } : null;
 }
 
+const protectedWords = (text: string) =>
+  [...text.matchAll(/[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu)].map(match => ({
+    start: match.index, folded: foldFoodSurface(match[0]),
+  }));
+
+function *matchingPhraseStarts(words: ReturnType<typeof protectedWords>, phrase: readonly string[]) {
+  if (!phrase.length) return;
+  for (let start = 0; start <= words.length - phrase.length; start++) {
+    if (phrase.every((word, offset) => words[start + offset].folded === word)) yield start;
+  }
+}
+
+function hasProtectedPhrase(surface: string, terms: readonly string[]): boolean {
+  if (!terms.length) return false;
+  const words = protectedWords(surface);
+  return terms.some(term => !matchingPhraseStarts(words,
+    protectedWords(term).map(word => word.folded)).next().done);
+}
+
 /** Find conjunction tokens INSIDE an authorized protected phrase. Match complete
  * Unicode words, not folded-string offsets: folding can change UTF-16 lengths.
  * The returned offsets always refer to the original, untouched segment.
@@ -380,16 +399,12 @@ export function trimSpan(text: string, start: number, end: number): Segment | nu
 function protectedConjunctions(
   segment: Segment, protectedTerms: readonly string[], connector = "e", includePhraseEdges = false,
 ): Set<number> {
-  const tokenPattern = /[\p{L}\p{N}][\p{L}\p{M}\p{N}]*/gu;
-  const words = [...segment.text.matchAll(tokenPattern)].map(match => ({
-    start: match.index, folded: foldFoodSurface(match[0]),
-  }));
+  const words = protectedWords(segment.text);
   const protectedOffsets = new Set<number>();
   for (const term of protectedTerms) {
-    const phrase = [...term.matchAll(tokenPattern)].map(match => foldFoodSurface(match[0]));
-    if (phrase.length < (includePhraseEdges ? 1 : 3) || !phrase.includes(connector) || phrase.length > words.length) continue;
-    for (let start = 0; start <= words.length - phrase.length; start++) {
-      if (!phrase.every((word, offset) => words[start + offset].folded === word)) continue;
+    const phrase = protectedWords(term).map(word => word.folded);
+    if (phrase.length < (includePhraseEdges ? 1 : 3) || !phrase.includes(connector)) continue;
+    for (const start of matchingPhraseStarts(words, phrase)) {
       const edge = includePhraseEdges ? 0 : 1;
       for (let offset = edge; offset < phrase.length - edge; offset++) {
         if (phrase[offset] === connector) protectedOffsets.add(words[start + offset].start);
@@ -468,6 +483,13 @@ export function readWrittenClarificationPrefix(
   const connector = /[ \t]+[Cc][Oo][Mm][ \t]+$/u.exec(before);
   if (!connector) return null;
   const prefix = before.slice(0, connector.index);
+  return readWrittenMetricPhrase({ ...surface, end: surface.start + prefix.length, text: prefix }, governedUnits);
+}
+
+export function readWrittenMetricPhrase(
+  surface: Segment, governedUnits: readonly GovernedUnitAlias[],
+): WrittenClarificationPrefix | null {
+  const prefix = surface.text;
   const slots: FoodQuantitySourceSpans = { checkWrittenNominal: true };
   const amount = readQuantity(prefix, governedUnits, true, slots);
   if (amount.value === null || !Number.isFinite(amount.value) || amount.value <= 0 ||
@@ -549,6 +571,7 @@ export type MaterialSegmentSyntax = {
   continuation: boolean;
   withheldScope?: Span;
   pendingIncrement?: PendingIncrementCue;
+  ambiguousCommaWritten?: WrittenClarificationPrefix;
 };
 
 /** Segmentação por offsets UTF-16 do ORIGINAL, sem split sobre vírgula decimal.
@@ -1001,6 +1024,15 @@ export function splitFoodSurface(
         }
       }
     }
+    // This cue preserves original written slots; it cannot settle their owner.
+    const scope = block?.text ?? part.text;
+    const ambiguousCommaWritten = pendingIncrementMode?.retainWrittenMeasure &&
+      /^[ \t]*,[ \t]*$/u.test(gap) && /^[ \t]*(?:;|$)/u.test(text.slice(part.end)) &&
+      [...scope.matchAll(/(?<![0-9]),|,(?![0-9])/gu)].length === 1 &&
+      operators.length === 0 && !withheldScope && !found && !blockHasNegation &&
+      !indefiniteBlockedBlocks.has(stopIndex) && !groupingDepthDelta[part.start] &&
+      deContinuationAfter(stopIndex) === null &&
+      !hasProtectedPhrase(scope, protectedTerms) ? readWrittenMetricPhrase(part, governedUnits) : null;
     const remainder = found?.remainder;
     const initial = remainder && found
       ? trimSpan(text, part.start, found.measure.ingredient.end) : part;
@@ -1009,7 +1041,8 @@ export function splitFoodSurface(
     // Until the soft-scope case has typed candidates, don't present another
     // unproved fragment in the same negation block as an independent food.
     material.push({ measure: found?.measure ?? null, negation,
-      materialOperator: operators.length > 0 || blockHasNegation, continuation, withheldScope, pendingIncrement });
+      materialOperator: operators.length > 0 || blockHasNegation, continuation, withheldScope, pendingIncrement,
+      ...(ambiguousCommaWritten?.writtenNominal ? { ambiguousCommaWritten } : {}) });
     if (remainder) {
       parts.push(remainder);
       material.push({ measure: null, negation: null, materialOperator: true, continuation: true, withheldScope });
