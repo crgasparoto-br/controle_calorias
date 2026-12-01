@@ -30,12 +30,39 @@ function word(x: unknown): x is string {
   return typeof x === "string" && x.length <= 80 && token.test(x);
 }
 
+// Comparison is deliberately conservative. It does not rewrite stored bytes,
+// install a resolver, or grant authority to punctuation or diacritic variants.
+function lexicalKey(value: string) {
+  return value.normalize("NFD").replace(/\p{M}/gu, "").toLowerCase()
+    .replace(/[^\p{L}]+/gu, " ").trim();
+}
+
+function containsPhrase(haystack: string, needle: string) {
+  return ` ${haystack} `.includes(` ${needle} `);
+}
+
+function overlappingPhrases(a: string, b: string) {
+  if (containsPhrase(a, b) || containsPhrase(b, a)) return true;
+  const aw = a.split(" "), bw = b.split(" ");
+  for (let n = 1; n < Math.min(aw.length, bw.length); n++) {
+    if (aw.slice(-n).join(" ") === bw.slice(0, n).join(" ") ||
+        bw.slice(-n).join(" ") === aw.slice(0, n).join(" ")) return true;
+  }
+  return false;
+}
+
 /**
  * Dormant contract only. The pin must come from independently governed
  * configuration, never from the same payload or a caller's message. Neither a
  * trusted pin source nor a production consumer is introduced here.
  * Snapshot bytes are compact JSON; rejecting non-round-trip bytes also
  * rejects duplicate members and lossy UTF-8 rather than silently normalizing.
+ * No precedence is inferred: separate rules may not share a match span, an
+ * output may not trigger another rule, and uncertainty may not overlap rule
+ * vocabulary. A rule may list its own raw spelling as a form and may emit a
+ * spelling equivalent to its own input; any future consumer must apply a
+ * match once, not rescan its own output. Intentional legacy precedence is
+ * not expressible by this version, which is not a drop-in V1 replacement.
  */
 export function readWhatsappV1CompatibilitySnapshot(
   bytes: Uint8Array | null, pin: WhatsappV1CompatibilityPin | null,
@@ -57,29 +84,36 @@ export function readWhatsappV1CompatibilitySnapshot(
       value.schema !== 1 || value.locale !== "pt-BR" || value.revision !== pin.revision ||
       !Array.isArray(value.rules) || value.rules.length < 1 || value.rules.length > 16 ||
       !Array.isArray(value.uncertain) || value.uncertain.length < 1 || value.uncertain.length > 12) return null;
-  const seen = new Set<string>();
-  const forms = new Set<string>();
+  const inputs: string[][] = [];
   const rules: Rule[] = [];
   for (const row of value.rules) {
     if (!record(row) || !keys(row, ["raw", "forms", "output", "kind", "score", "transform"]) ||
-        !word(row.raw) || seen.has(row.raw.toLowerCase()) || !kinds.has(row.kind) ||
+        !word(row.raw) || !kinds.has(row.kind) ||
         !transforms.has(row.transform) || typeof row.output !== "string" || !output.test(row.output) ||
         !row.output.trim() || typeof row.score !== "number" || !Number.isFinite(row.score) ||
         row.score < 0 || row.score > 1 || !Array.isArray(row.forms) ||
         row.forms.length < 1 || row.forms.length > 3 || !row.forms.every(word)) return null;
-    for (const form of row.forms) {
-      const key = form.toLowerCase();
-      if (forms.has(key)) return null;
-      forms.add(key);
-    }
-    seen.add(row.raw.toLowerCase());
+    const forms = row.forms.map(lexicalKey);
+    if (new Set(forms).size !== forms.length ||
+        forms.some((form, index) => forms.slice(0, index).some(other => overlappingPhrases(form, other)))) return null;
+    const keysForRule = [...new Set([lexicalKey(row.raw), ...forms])];
+    if (inputs.some(other => other.some(a => keysForRule.some(b => overlappingPhrases(a, b))))) return null;
+    inputs.push(keysForRule);
     rules.push(Object.freeze({
       raw: row.raw, forms: Object.freeze([...row.forms]), output: row.output,
       kind: row.kind as Kind, score: row.score, transform: row.transform as Transform,
     }));
   }
-  if (!value.uncertain.every(x => word(x) && !x.includes(" ")) ||
-      new Set(value.uncertain.map(x => x.toLowerCase())).size !== value.uncertain.length) return null;
+  if (!value.uncertain.every(x => word(x) && !x.includes(" "))) return null;
+  const uncertain = value.uncertain.map(lexicalKey);
+  if (new Set(uncertain).size !== uncertain.length) return null;
+  for (const [index, rule] of rules.entries()) {
+    const replacement = lexicalKey(rule.output);
+    if (!replacement || uncertain.some(term => containsPhrase(replacement, term) ||
+        inputs[index].some(phrase => containsPhrase(phrase, term))) ||
+        inputs.some((other, owner) => owner !== index &&
+          other.some(phrase => overlappingPhrases(replacement, phrase)))) return null;
+  }
   return Object.freeze({
     revision: pin.revision,
     rules: Object.freeze(rules),
