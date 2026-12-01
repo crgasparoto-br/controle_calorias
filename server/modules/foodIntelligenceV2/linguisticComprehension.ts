@@ -629,7 +629,15 @@ export async function comprehendFoodLanguage(
     entry.kind === "protected_token" && applicable(entry, request.ownerUserId, now),
   ).map(entry => entry.normalizedTerm);
   const syntax: MaterialSegmentSyntax[] | undefined = material ? [] : undefined;
-  const parsedParts = splitFoodSurface(request.rawText, units, protectedTerms, syntax, material?.pendingIncrementMode);
+  const mode = material?.pendingIncrementMode;
+  // The R4-only terminal rule may consume an exact nominal role from the
+  // same pinned, owner-scoped snapshot. No lexical rewrite or fallback list.
+  const terminalMode = mode?.retainWrittenMeasure ? {
+    ...mode,
+    proveTerminalNominal: (observedLiteral: string) =>
+      hasGovernedNominalRole(entries, observedLiteral, request.ownerUserId, now),
+  } : mode;
+  const parsedParts = splitFoodSurface(request.rawText, units, protectedTerms, syntax, terminalMode);
   if (parsedParts.length > FOOD_CONTRACT_LIMITS.observations) throw new Error("linguistic-observation-limit");
   const results: FoodObservation[] = [];
   for (let i = 0; i < parsedParts.length; i++) {
