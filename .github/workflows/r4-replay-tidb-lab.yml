@@ -1,6 +1,7 @@
 name: R4 disposable TiDB expiry evidence (#1341)
 on:
   pull_request:
+    branches: [develop]
     paths:
       - '.github/workflows/r4-replay-tidb-lab.yml'
 permissions:
