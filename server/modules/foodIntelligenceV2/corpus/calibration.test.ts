@@ -443,6 +443,26 @@ describe("#1306: identidade canônica de calibração e holdout", () => {
       { ...trial, runId: proof.candidates[0].runId }, proof)).toThrow(/holdout exposed/);
   });
 
+  it("rejects comparison metadata changed under an otherwise valid calibration digest", () => {
+    const { plan, proof, lock, baseline, trial } = lockFixture();
+    const comparison = lock.calibrationComparison;
+    const variants = [
+      comparison.map((row, index) => index === 0 ? { ...row, matchedResolvable: row.matchedResolvable + 1 } : row),
+      comparison.map((row, index) => index === 1 ? { ...row, reasons: [...row.reasons, "invented_reason"] } : row),
+      [...comparison].reverse(),
+      [...comparison, comparison[0]],
+    ];
+    for (const calibrationComparison of variants) {
+      expect(() => evaluateLockedHoldout(plan, { ...lock, calibrationComparison }, baseline, trial, proof))
+        .toThrow(/matching calibration proof/);
+    }
+    const faithfullyCopied = comparison.map(({ candidateId, matchedResolvable, reasons }) => ({
+      matchedResolvable, reasons: [...reasons], candidateId,
+    }));
+    expect(evaluateLockedHoldout(plan, { ...lock, calibrationComparison: faithfullyCopied }, baseline, trial, proof))
+      .toEqual(evaluateLockedHoldout(plan, lock, baseline, trial, proof));
+  });
+
   it("fails closed on changed group, manifest digest or exact code revision", () => {
     const { plan, proof, lock, baseline, trial } = lockFixture();
     const wrongGroup = { ...trial, caseFacts: trial.caseFacts.map((row, i) => i ? row
