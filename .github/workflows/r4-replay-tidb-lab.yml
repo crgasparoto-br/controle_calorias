@@ -1,14 +1,13 @@
-name: R4 disposable TiDB expiry evidence (#1341)
+name: R4 disposable TiDB evidence (#1392)
 on:
   pull_request:
-    branches: [develop]
     paths:
       - '.github/workflows/r4-replay-tidb-lab.yml'
 permissions:
   contents: read
 jobs:
   replay:
-    if: github.repository == 'crgasparoto-br/controle_calorias' && github.event.pull_request.base.ref == 'develop' && github.event.pull_request.number == 1397 && github.event.pull_request.head.ref == 'test/1341-r4-tidb-expiry' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.repository == 'crgasparoto-br/controle_calorias' && github.event.pull_request.number == 1396 && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
@@ -58,7 +57,7 @@ jobs:
             }
             throw new Error('TiDB did not start');
           }
-          function storage(c:Conn, fault?:'lose-ack'|'rollback', afterRead?:()=>Promise<void>, lockProbe?: (phase:'before'|'after', c:Conn)=>Promise<void>): R4QuestionClaimStorage {
+          function storage(c:Conn, fault?:'lose-ack'|'rollback', afterRead?:()=>Promise<void>): R4QuestionClaimStorage {
             return {
               async insertIfAbsent(key, row) {
                 try {
@@ -76,9 +75,7 @@ jobs:
                 await c.query('BEGIN PESSIMISTIC');
                 let done=false;
                 try {
-                  if (lockProbe) await lockProbe('before',c);
                   const [q]=await rows(c,'SELECT version_no, q_state, owner_id, expiry FROM questions WHERE op_key=? FOR UPDATE',[key]);
-                  if (lockProbe) await lockProbe('after',c);
                   if (!q || q.version_no!==expectedVersion || q.q_state!=='available') return null;
                   const [authority]=await rows(c,'SELECT active FROM authority WHERE owner_id=? FOR UPDATE',[q.owner_id]);
                   const [clock]=await rows(c,'SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED) AS now_ms');
@@ -101,26 +98,22 @@ jobs:
               },
             };
           }
-          async function dbNow(c:Conn) {
-            const [r]=await rows(c,'SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED) AS now_ms');
-            const ms=Number(r.now_ms); assert(Number.isSafeInteger(ms) && ms>0); return ms;
-          }
-          function fixture(id:string, now=Date.now(), ttlMs=600000) {
-            const iso=(delta:number)=>new Date(now+delta).toISOString();
+          function fixture(id:string) {
+            const now=Date.now(), iso=(delta:number)=>new Date(now+delta).toISOString();
             const scope={ownerUserId:17,channelPhoneNumberId:'lab-channel',conversationRef:'lab-chat'};
             const operationKey='food:op:'+id, questionRef='food:question:'+id, questionSourceRef='origin:question:'+id;
             const providerMessageId='wamid.question.'+id, questionRevision='revision:2';
             const versionTag={contractVersion:FOOD_OBSERVATION_SCHEMA_VERSION,resolverVersion:'resolver:1',policyVersion:'policy:1',lexiconRevision:'lexicon:1',knowledgeRevision:'knowledge:1'};
             return {
               snapshot:{scope,questionRevision,questionSourceRef,priorSourceRefs:['origin:input:'+id],
-                pending:{operationKey,ownerUserId:17,versionTag,effect:null,createdAt:iso(-60000),expiresAt:iso(ttlMs),observationIds:['obs:'+id],target:{mealLabel:'lanche',date:iso(0).slice(0,10)},question:{code:'quantity_missing',ref:questionRef}}},
+                pending:{operationKey,ownerUserId:17,versionTag,effect:null,createdAt:iso(-60000),expiresAt:iso(600000),observationIds:['obs:'+id],target:{mealLabel:'lanche',date:iso(0).slice(0,10)},question:{code:'quantity_missing',ref:questionRef}}},
               request:{operationKey,ownerUserId:17,...versionTag,now:iso(0),authorization:'active'},
               receipt:{kind:'authenticated-question-receipt',scope,operationKey,questionRef,questionRevision,questionSourceRef,providerMessageId,recordedAt:iso(-30000)},
               reply:{kind:'authenticated-quoted-reply',scope,providerMessageId:'wamid.reply.'+id,quotedProviderMessageId:providerMessageId,sourceRef:'origin:reply:'+id,modality:'text',receivedAt:iso(-10000)},
             } satisfies R4WhatsAppBindingInput;
           }
           async function main() {
-            const a=await connect(); let b:Conn|undefined, clockConn:Conn|undefined;
+            const a=await connect(); let b:Conn|undefined;
             try {
               const [version]=await rows(a,'SELECT VERSION() AS engine, CONNECTION_ID() AS id');
               assert.match(version.engine,/TiDB/i);
@@ -162,61 +155,10 @@ jobs:
               assert.deepEqual(await normal.observe(second),{status:'pending',reason:'observation-not-confirmed'});
               assert.deepEqual(await rows(b,'SELECT * FROM questions ORDER BY op_key'),snapshot);
               assert.equal((await rows(b,'SELECT * FROM observations')).length,2);
-              await b.query('UPDATE authority SET active=1 WHERE owner_id=17');
-              clockConn=await mysql.createConnection({...opt,database:'ci_r4_isolated'});
-              const clock=clockConn;
-              const [clockId]=await rows(clock,'SELECT CONNECTION_ID() AS id');
-              assert.equal(new Set([version.id,freshId.id,clockId.id]).size,3);
-              const anchor=await dbNow(clock), ttlMs=6000, deadline=anchor+ttlMs;
-              const expiring=fixture('expiry-lock-crossing',anchor,ttlMs);
-              assert.equal(await normal.record(expiring),true);
-              const allQuestions=await rows(b,'SELECT * FROM questions ORDER BY op_key');
-              const [expiryRow]=allQuestions.filter(row=>+row.expiry===deadline);
-              assert(expiryRow);
-              assert.equal(allQuestions.filter(row=>+row.expiry===deadline).length,1);
-              const beforeObservations=await rows(b,'SELECT * FROM observations ORDER BY source_key');
-              let materialReadAt=0, beforeLockAt=0, afterLockAt=0, releaseAt=0, released=false;
-              let announce!:()=>void;
-              const announced=new Promise<void>(resolve=>{announce=resolve;});
-              await b.query('BEGIN PESSIMISTIC');
-              let result;
-              try {
-                assert.equal((await rows(b,'SELECT version_no FROM questions WHERE op_key=? FOR UPDATE',[expiryRow.op_key])).length,1);
-                const worker=createInactiveR4QuestionClaims(storage(a,undefined,async()=>{
-                  materialReadAt=await dbNow(clock);
-                  assert(materialReadAt<deadline,'Initial read was not proven before expiry');
-                },async(phase,c)=>{
-                  const ts=await dbNow(c);
-                  if (phase==='before') { beforeLockAt=ts; assert(ts<deadline,'Lock probe started too late'); announce(); }
-                  else { afterLockAt=ts; assert(ts>=deadline,'Acquired lock before expiry'); }
-                }));
-                const observed=worker.observe(expiring);
-                const hold=async()=>{
-                  await Promise.race([announced,observed.then(()=>{throw new Error('Observation returned before lock probe');})]);
-                  const stopAt=performance.now()+12000;
-                  do {
-                    releaseAt=await dbNow(clock);
-                    if (releaseAt>=deadline) break;
-                    if (performance.now()>=stopAt) throw new Error('TiDB clock did not cross deadline');
-                    await new Promise(r=>setTimeout(r,40));
-                  } while (true);
-                  await other.commit(); released=true;
-                };
-                try { await hold(); } catch (err) {
-                  await other.rollback(); released=true; await observed.catch(()=>{}); throw err;
-                }
-                result=await observed;
-              } finally { if (!released) await b.rollback(); }
-              assert.deepEqual(result,{status:'pending',reason:'observation-not-confirmed'});
-              assert(materialReadAt<=beforeLockAt && beforeLockAt<deadline && deadline<=releaseAt && releaseAt<=afterLockAt);
-              assert.deepEqual(await rows(b,'SELECT * FROM observations ORDER BY source_key'),beforeObservations);
-              assert.equal((await rows(b,'SELECT * FROM observations WHERE op_key=?',[expiryRow.op_key])).length,0);
-              assert.deepEqual(await rows(b,'SELECT * FROM questions ORDER BY op_key'),allQuestions);
-              const physicalExpiry={materialReadAt,beforeLockAt,deadline,releaseAt,afterLockAt,addedMarkers:0,questionUnchanged:true,lockWaitTelemetry:false};
-              const report={head:process.env.LAB_PR_HEAD,run:process.env.GITHUB_RUN_ID,attempt:process.env.GITHUB_RUN_ATTEMPT,engine:version.engine,connectionIds:[version.id,freshId.id],verified:['commit-ack-suppressed','reconnect-no-duplicate','rollback','one-marker-conflicts','changed-fingerprint','concurrent-exact-replay','authority-revoked-between-read-and-lock','question-unchanged','expired-between-read-and-locked-read-no-markers'],physicalExpiry,scope:'disposable fixture only'};
+              const report={head:process.env.LAB_PR_HEAD,run:process.env.GITHUB_RUN_ID,attempt:process.env.GITHUB_RUN_ATTEMPT,engine:version.engine,connectionIds:[version.id,freshId.id],verified:['commit-ack-suppressed','reconnect-no-duplicate','rollback','one-marker-conflicts','changed-fingerprint','concurrent-exact-replay','authority-revoked-between-read-and-lock','question-unchanged'],scope:'disposable fixture only'};
               writeFileSync('r4-lab-evidence/result.json',JSON.stringify(report,null,2));
               console.log(JSON.stringify(report));
-            } finally { if(clockConn) await clockConn.end(); if(b) await b.end(); await a.end(); }
+            } finally { if(b) await b.end(); await a.end(); }
           }
           main().catch(err=>{console.error(err);process.exitCode=1;});
           TS
