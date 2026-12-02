@@ -1,0 +1,173 @@
+name: R4 disposable TiDB evidence (#1392)
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/r4-replay-tidb-lab.yml'
+permissions:
+  contents: read
+jobs:
+  replay:
+    if: github.repository == 'crgasparoto-br/controle_calorias' && github.event.pull_request.number == 1396 && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      LAB_PR_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify the audited product sources did not change
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$LAB_PR_HEAD"
+          git diff --exit-code 9dfcaee3eb3af25cf1201bb4fa7db0f88f13894e HEAD -- server/modules/foodIntelligenceV2 package.json pnpm-lock.yaml
+      - uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Start fresh TiDB on loopback
+        run: docker run -d --name r4-fixture -p 127.0.0.1:4000:4000 pingcap/tidb:v8.5.1
+      - name: Verify physical recovery using the audited core
+        run: |
+          set -euo pipefail
+          mkdir -p r4-lab-evidence
+          cat > .r4-tidb-lab.ts <<'TS'
+          import assert from 'node:assert/strict';
+          import {writeFileSync} from 'node:fs';
+          import mysql from 'mysql2/promise';
+          import {FOOD_OBSERVATION_SCHEMA_VERSION} from './server/modules/foodIntelligenceV2/contracts';
+          import {createInactiveR4QuestionClaims, type R4QuestionClaimStorage} from './server/modules/foodIntelligenceV2/whatsappR4QuestionClaim';
+          import type {R4WhatsAppBindingInput} from './server/modules/foodIntelligenceV2/whatsappR4QuestionBinding';
+          type Conn = Awaited<ReturnType<typeof mysql.createConnection>>;
+          const opt = {host:'127.0.0.1', port:4000, user:'root', connectTimeout:4000};
+          async function rows(c:Conn, sql:string, args:unknown[] = []): Promise<any[]> {
+            const [result] = await c.query(sql,args);
+            return result as any[];
+          }
+          async function connect() {
+            for (let i=0; i<60; i++) {
+              try { return await mysql.createConnection(opt); }
+              catch (err) { if (i===59) throw err; await new Promise(r=>setTimeout(r,1500)); }
+            }
+            throw new Error('TiDB did not start');
+          }
+          function storage(c:Conn, fault?:'lose-ack'|'rollback', afterRead?:()=>Promise<void>): R4QuestionClaimStorage {
+            return {
+              async insertIfAbsent(key, row) {
+                try {
+                  await c.execute('INSERT INTO questions VALUES (?,?,?,?,?,?)', [key,row.version,row.state,row.snapshot.scope.ownerUserId,Date.parse(row.snapshot.pending.expiresAt),JSON.stringify(row)]);
+                  return true;
+                } catch (err) { if ((err as {code?:string}).code==='ER_DUP_ENTRY') return false; throw err; }
+              },
+              async readExact(key) {
+                const [r] = await rows(c,'SELECT payload FROM questions WHERE op_key=?',[key]);
+                if (afterRead) await afterRead();
+                return r ? JSON.parse(r.payload) : null;
+              },
+              async reserveReplyObservation(input) {
+                const {key,expectedVersion,sourceKey,messageKey,fingerprint,now}=input;
+                await c.query('BEGIN PESSIMISTIC');
+                let done=false;
+                try {
+                  const [q]=await rows(c,'SELECT version_no, q_state, owner_id, expiry FROM questions WHERE op_key=? FOR UPDATE',[key]);
+                  if (!q || q.version_no!==expectedVersion || q.q_state!=='available') return null;
+                  const [authority]=await rows(c,'SELECT active FROM authority WHERE owner_id=? FOR UPDATE',[q.owner_id]);
+                  const [clock]=await rows(c,'SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED) AS now_ms');
+                  if (!authority || +authority.active!==1 || +q.expiry<=Math.max(Date.parse(now),+clock.now_ms)) return null;
+                  const readBy = async (index:'source_key'|'message_key', value:string) =>
+                    (await rows(c,'SELECT op_key AS k, version_no AS v, source_key AS s, message_key AS m, fingerprint AS f FROM observations WHERE '+index+'=? FOR UPDATE',[value]))[0];
+                  const bySource=await readBy('source_key',sourceKey);
+                  const byMessage=await readBy('message_key',messageKey);
+                  const matches=(r:any)=>r && r.k===key && r.v===expectedVersion && r.s===sourceKey && r.m===messageKey && r.f===fingerprint;
+                  if ((bySource || byMessage) && (!matches(bySource) || !matches(byMessage))) return null;
+                  const kind=bySource ? 'replayed' : 'recorded';
+                  if (!bySource) await c.execute('INSERT INTO observations VALUES (?,?,?,?,?)',[key,expectedVersion,sourceKey,messageKey,fingerprint]);
+                  if (fault==='rollback') throw new Error('lab fault before commit');
+                  await c.commit();
+                  done=true;
+                  if (fault==='lose-ack') throw new Error('lab suppresses the driver acknowledgement after commit');
+                  return {kind,observation:{key,version:expectedVersion,sourceKey,messageKey,fingerprint}};
+                } catch (err) { if ((err as {code?:string}).code==='ER_DUP_ENTRY') return null; throw err; }
+                finally { if (!done) await c.rollback(); }
+              },
+            };
+          }
+          function fixture(id:string) {
+            const now=Date.now(), iso=(delta:number)=>new Date(now+delta).toISOString();
+            const scope={ownerUserId:17,channelPhoneNumberId:'lab-channel',conversationRef:'lab-chat'};
+            const operationKey='food:op:'+id, questionRef='food:question:'+id, questionSourceRef='origin:question:'+id;
+            const providerMessageId='wamid.question.'+id, questionRevision='revision:2';
+            const versionTag={contractVersion:FOOD_OBSERVATION_SCHEMA_VERSION,resolverVersion:'resolver:1',policyVersion:'policy:1',lexiconRevision:'lexicon:1',knowledgeRevision:'knowledge:1'};
+            return {
+              snapshot:{scope,questionRevision,questionSourceRef,priorSourceRefs:['origin:input:'+id],
+                pending:{operationKey,ownerUserId:17,versionTag,effect:null,createdAt:iso(-60000),expiresAt:iso(600000),observationIds:['obs:'+id],target:{mealLabel:'lanche',date:iso(0).slice(0,10)},question:{code:'quantity_missing',ref:questionRef}}},
+              request:{operationKey,ownerUserId:17,...versionTag,now:iso(0),authorization:'active'},
+              receipt:{kind:'authenticated-question-receipt',scope,operationKey,questionRef,questionRevision,questionSourceRef,providerMessageId,recordedAt:iso(-30000)},
+              reply:{kind:'authenticated-quoted-reply',scope,providerMessageId:'wamid.reply.'+id,quotedProviderMessageId:providerMessageId,sourceRef:'origin:reply:'+id,modality:'text',receivedAt:iso(-10000)},
+            } satisfies R4WhatsAppBindingInput;
+          }
+          async function main() {
+            const a=await connect(); let b:Conn|undefined;
+            try {
+              const [version]=await rows(a,'SELECT VERSION() AS engine, CONNECTION_ID() AS id');
+              assert.match(version.engine,/TiDB/i);
+              await a.query('CREATE DATABASE ci_r4_isolated');
+              await a.query('USE ci_r4_isolated');
+              await a.query('CREATE TABLE questions (op_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, version_no INT NOT NULL, q_state VARCHAR(12) NOT NULL, owner_id INT NOT NULL, expiry BIGINT NOT NULL, payload TEXT NOT NULL)');
+              await a.query('CREATE TABLE authority (owner_id INT PRIMARY KEY, active INT NOT NULL)');
+              await a.query('INSERT INTO authority VALUES (17,1)');
+              await a.query('CREATE TABLE observations (op_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL, version_no INT NOT NULL, source_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin PRIMARY KEY, message_key CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL UNIQUE, fingerprint CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL)');
+              const normal=createInactiveR4QuestionClaims(storage(a)), lost=createInactiveR4QuestionClaims(storage(a,'lose-ack'));
+              const first=fixture('lost'), second=fixture('rollback'), third=fixture('race');
+              for (const f of [first,second,third]) assert.equal(await normal.record(f),true);
+              const snapshot=await rows(a,'SELECT * FROM questions ORDER BY op_key');
+              assert.deepEqual(await lost.observe(first),{status:'pending',reason:'storage-unavailable'});
+              assert.equal((await rows(a,'SELECT * FROM observations')).length,1);
+              b=await mysql.createConnection({...opt,database:'ci_r4_isolated'});
+              const [freshId]=await rows(b,'SELECT CONNECTION_ID() AS id');
+              assert.notEqual(version.id,freshId.id);
+              const fresh=createInactiveR4QuestionClaims(storage(b));
+              assert.equal((await fresh.observe(first)).status,'observation-replayed');
+              assert.equal((await rows(b,'SELECT * FROM observations')).length,1);
+              const rollback=createInactiveR4QuestionClaims(storage(a,'rollback'));
+              assert.deepEqual(await rollback.observe(second),{status:'pending',reason:'storage-unavailable'});
+              assert.equal((await rows(b,'SELECT * FROM observations')).length,1);
+              for (const key of ['providerMessageId','sourceRef'] as const) {
+                const f={...second,reply:{...second.reply,[key]:first.reply[key]}};
+                assert.deepEqual(await fresh.observe(f),{status:'pending',reason:'observation-not-confirmed'});
+              }
+              const changed={...first,reply:{...first.reply,modality:'audio_transcript' as const}};
+              assert.deepEqual(await fresh.observe(changed),{status:'pending',reason:'observation-not-confirmed'});
+              let release!:()=>void, readers=0; const bothRead=new Promise<void>(r=>release=r);
+              const barrier=async()=>{if (++readers===2) release(); await bothRead;};
+              const race=await Promise.all([createInactiveR4QuestionClaims(storage(a,undefined,barrier)).observe(third),createInactiveR4QuestionClaims(storage(b,undefined,barrier)).observe(third)]);
+              assert.deepEqual(race.map(r=>r.status).sort(),['observation-recorded','observation-replayed']);
+              assert.equal(readers,2);
+              const other=b;
+              const revoking=createInactiveR4QuestionClaims(storage(a,undefined,async()=>{await other.query('UPDATE authority SET active=0 WHERE owner_id=17');}));
+              assert.deepEqual(await revoking.observe(first),{status:'pending',reason:'observation-not-confirmed'});
+              assert.deepEqual(await normal.observe(second),{status:'pending',reason:'observation-not-confirmed'});
+              assert.deepEqual(await rows(b,'SELECT * FROM questions ORDER BY op_key'),snapshot);
+              assert.equal((await rows(b,'SELECT * FROM observations')).length,2);
+              const report={head:process.env.LAB_PR_HEAD,run:process.env.GITHUB_RUN_ID,attempt:process.env.GITHUB_RUN_ATTEMPT,engine:version.engine,connectionIds:[version.id,freshId.id],verified:['commit-ack-suppressed','reconnect-no-duplicate','rollback','one-marker-conflicts','changed-fingerprint','concurrent-exact-replay','authority-revoked-between-read-and-lock','question-unchanged'],scope:'disposable fixture only'};
+              writeFileSync('r4-lab-evidence/result.json',JSON.stringify(report,null,2));
+              console.log(JSON.stringify(report));
+            } finally { if(b) await b.end(); await a.end(); }
+          }
+          main().catch(err=>{console.error(err);process.exitCode=1;});
+          TS
+          pnpm exec tsx .r4-tidb-lab.ts
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r4-tidb-evidence-${{ github.event.pull_request.head.sha }}
+          path: r4-lab-evidence/result.json
+          if-no-files-found: error
+      - name: Show disposable TiDB diagnostics on failure
+        if: failure()
+        run: docker logs --tail 100 r4-fixture || true
