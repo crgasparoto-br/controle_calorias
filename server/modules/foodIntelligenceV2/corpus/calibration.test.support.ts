@@ -628,11 +628,13 @@ export function selectCalibrationCandidate(
     status: "blocked", reasons: ["no_calibration_candidate_without_regression"],
     comparisons: comparisons.map(c => ({ candidateId: c.candidateId, reasons: c.reasons })),
   };
-  // Strictly pre-registered ranking: correctness first; comparable cost next;
-  // candidate order is the last tie break. No holdout signal reaches this path.
+  // Evaluate cost only when the entire comparable set has complete telemetry.
+  // Mixing cost and pre-registration order per pair can create a ranking cycle.
+  const useCost = baseline.costSamples === baseline.cases && baseline.totalCostUsd !== null &&
+    feasible.every(item => item.costUsd !== null);
   feasible.sort((a, b) => b.matchedResolvable - a.matchedResolvable ||
     b.matchedCases - a.matchedCases ||
-    (a.costUsd !== null && b.costUsd !== null ? a.costUsd - b.costUsd : 0) ||
+    (useCost && a.costUsd !== null && b.costUsd !== null ? a.costUsd - b.costUsd : 0) ||
     plan.candidates.findIndex(v => v.id === a.candidateId) -
     plan.candidates.findIndex(v => v.id === b.candidateId));
   return {
