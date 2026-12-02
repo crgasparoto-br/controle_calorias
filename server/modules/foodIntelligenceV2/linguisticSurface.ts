@@ -463,6 +463,7 @@ function isLosslessWrittenDecimal(literal: string, amount: number): boolean {
 export type PendingIncrementMode = {
   readonly allowUnquantified: boolean;
   readonly retainWrittenMeasure?: true;
+  readonly proveTerminalNominal?: (observedLiteral: string) => boolean;
 };
 
 export type WrittenClarificationPrefix = {
@@ -924,7 +925,8 @@ export function splitFoodSurface(
       let terminalPeriod = false;
       if (pendingIncrementMode?.retainWrittenMeasure && !second &&
           suffix.text.endsWith(".") && /^\s*$/u.test(text.slice(suffix.end)) &&
-          isWrittenClarificationNominal(parsed.name.slice(0, -1))) {
+          (isWrittenClarificationNominal(parsed.name.slice(0, -1)) ||
+            pendingIncrementMode.proveTerminalNominal?.(parsed.name.slice(0, -1)) === true)) {
         const terminalScope = foldFoodSurface(part.text);
         terminalPeriod = !protectedTerms.some(term => {
           const protectedSurface = foldFoodSurface(term);

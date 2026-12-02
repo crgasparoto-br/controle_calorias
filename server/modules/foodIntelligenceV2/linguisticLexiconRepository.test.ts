@@ -8,6 +8,7 @@ import {
 import { foodSources } from "../../../drizzle/schema";
 import { getDb } from "../../db";
 import { governedLinguisticLexiconStore, readGovernedLinguisticLexicon } from "./linguisticLexiconRepository";
+import { diagnoseFoodMaterialClarificationEvidence } from "./linguisticComprehension";
 import type { FoodSourceGrant } from "./sourceGrants";
 
 vi.mock("../../db", () => ({ getDb: vi.fn() }));
@@ -324,6 +325,131 @@ describe("readGovernedLinguisticLexicon validity window", () => {
     // Negative control: the row stays verified; only the source authorization changed.
     expect(db.queries.some(query => query.table === "source" && query.params.includes(77))).toBe(true);
   });
+
+  it.each(["text", "audio_transcript"] as const)(
+    "R4 terminal measure requires the current source grant (%s)",
+    async (modality) => {
+      const source: { id: number; version: string; grant: FoodSourceGrant } = {
+        id: 77,
+        version: "v1",
+        grant: {
+          sourceVersion: "v1", status: "approved", allowRead: 1,
+          allowPersistEvidence: 0, allowGlobalPublication: 1,
+          licenseReference: "synthetic-license", approvalReference: "synthetic-approval",
+          approvedAt: new Date(now.getTime() - 1), validUntil: null,
+          revokedAt: null, retentionDays: null,
+        },
+      };
+      const alias = row({
+        id: 41, term: "açúcar", normalizedTerm: "açúcar", sourceId: 77,
+        targetType: "food_variant", targetRef: "synthetic-variant",
+      });
+      const db = databaseRespectingPredicates([alias], [], source);
+      vi.mocked(getDb).mockResolvedValue(db as never);
+      const scope = { locale: "pt-BR", ownerUserId: 5, now } as const;
+      const rawText = "mingau com 3 g de cacau; pudim com mais um pouco; Café com 2 g de açúcar.";
+      const sourceRef = "synthetic:governed-terminal-source:" + modality;
+      const diagnose = (lexiconRevision: string) => diagnoseFoodMaterialClarificationEvidence(
+        { ...scope, rawText, modality, sourceRef, lexiconRevision },
+        governedLinguisticLexiconStore,
+      );
+      const pendingSlices = (result: Awaited<ReturnType<typeof diagnose>>) => {
+        if (result.ok || result.reason !== "unproven-material") {
+          throw new Error("expected conservative material refusal");
+        }
+        expect(result.affected.every(item =>
+          !item.pendingObservation && !item.writtenMeasureForClarification
+        )).toBe(true);
+        return result.affected.map(({ surfaceSpan: { span } }) =>
+          rawText.slice(span.start, span.end)
+        );
+      };
+
+      const first = await readGovernedLinguisticLexicon(scope);
+      expect(first.entries.map(item => item.id)).toEqual([41]);
+      const permitted = await diagnose(first.revision);
+      expect(pendingSlices(permitted)).toEqual(["pudim com mais um pouco"]);
+      if (!("observations" in permitted)) throw new Error("missing permitted observations");
+      expect(permitted.observations.map(item => item.identityHints.foodName)).toEqual(["mingau", "cafe"]);
+      const coffee = permitted.observations[1];
+      expect(coffee.materialClaims).toHaveLength(1);
+      const claim = coffee.materialClaims[0];
+      if (claim.kind !== "ingredient" || !claim.amount) throw new Error("missing bound ingredient");
+      expect(claim.binding).toEqual({ status: "bound", ownerObservationId: coffee.observationId });
+      expect(claim.ingredient.name).toBe("açúcar");
+      expect(claim.amount).toMatchObject({ value: 2, unit: "g" });
+      const ingredient = coffee.evidence.find(item => item.evidenceId === claim.ingredient.evidenceId);
+      const amount = coffee.evidence.find(item => item.evidenceId === claim.amount?.evidenceId);
+      expect(ingredient?.anchor).toMatchObject({ sourceRef, span: { start: 66, end: 72 } });
+      expect(amount?.anchor).toMatchObject({ sourceRef, span: { start: 59, end: 62 } });
+
+      source.grant = { ...source.grant, status: "revoked", revokedAt: now };
+      expect(alias.status).toBe("verified");
+      const revoked = await readGovernedLinguisticLexicon(scope);
+      expect(revoked.entries).toEqual([]);
+      expect(revoked.revision).not.toBe(first.revision);
+      await expect(diagnose(first.revision)).rejects.toThrow("stale-governed-lexicon-revision");
+      const denied = await diagnose(revoked.revision);
+      expect(pendingSlices(denied)).toEqual(["pudim com mais um pouco", "Café com 2 g de açúcar."]);
+      if (!("observations" in denied)) throw new Error("missing permitted sibling");
+      const [oldSibling] = permitted.observations;
+      const [newSibling] = denied.observations;
+      const { lexiconRevision: oldRevision, ...oldMaterial } = oldSibling;
+      const { lexiconRevision: newRevision, ...newMaterial } = newSibling;
+      expect(oldRevision).toBe(first.revision);
+      expect(newRevision).toBe(revoked.revision);
+      expect(newMaterial).toEqual(oldMaterial);
+
+      const absent = databaseRespectingPredicates([alias]);
+      vi.mocked(getDb).mockResolvedValue(absent as never);
+      const noGrant = await readGovernedLinguisticLexicon(scope);
+      expect(noGrant.entries).toEqual([]);
+      expect(await diagnose(noGrant.revision)).toEqual(denied);
+
+      source.grant = { ...source.grant, status: "approved", revokedAt: null, validUntil: now };
+      vi.mocked(getDb).mockResolvedValue(db as never);
+      const expired = await readGovernedLinguisticLexicon(scope);
+      expect(expired.entries).toEqual([]);
+      expect(await diagnose(expired.revision)).toEqual(denied);
+    },
+  );
+
+  it.each(["text", "audio_transcript"] as const)(
+    "R4 terminal measure does not replay a private grant across owners (%s)",
+    async (modality) => {
+      const personal = personalRow({
+        id: 31, term: "açúcar", normalizedTerm: "açúcar", targetType: "food_variant",
+        targetRef: "synthetic-variant",
+      });
+      const db = databaseRespectingPredicates([], [personal]);
+      vi.mocked(getDb).mockResolvedValue(db as never);
+      const scope = { locale: "pt-BR", ownerUserId: 5, now } as const;
+      const request = {
+        rawText: "Café com 2 g de açúcar.", modality, sourceRef: "synthetic:terminal-owner:" + modality, ...scope,
+      };
+      const owned = await readGovernedLinguisticLexicon(scope);
+      expect(owned.entries.map(item => item.id)).toEqual([31]);
+      const accepted = await diagnoseFoodMaterialClarificationEvidence(
+        { ...request, lexiconRevision: owned.revision }, governedLinguisticLexiconStore,
+      );
+      expect(accepted.ok).toBe(true);
+      if (!accepted.ok) throw Error("same owner terminal measure missing");
+      expect(accepted.observations[0]?.materialClaims).toEqual([
+        expect.objectContaining({ kind: "ingredient", amount: expect.objectContaining({ value: 2, unit: "g" }) }),
+      ]);
+
+      const other = { ...scope, ownerUserId: 7 };
+      await expect(diagnoseFoodMaterialClarificationEvidence(
+        { ...request, ...other, lexiconRevision: owned.revision }, governedLinguisticLexiconStore,
+      )).rejects.toThrow("stale-governed-lexicon-revision");
+      const otherSnapshot = await readGovernedLinguisticLexicon(other);
+      expect(otherSnapshot.entries).toEqual([]);
+      const rejected = await diagnoseFoodMaterialClarificationEvidence(
+        { ...request, ...other, lexiconRevision: otherSnapshot.revision }, governedLinguisticLexiconStore,
+      );
+      expect(rejected).toMatchObject({ ok: false, reason: "unproven-material", observations: [] });
+    },
+  );
 
   it.each([
     ["invalid Date", new Date("invalid")],
