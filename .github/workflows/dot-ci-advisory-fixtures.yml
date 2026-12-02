@@ -1,0 +1,21 @@
+name: Dot CI advisory offline fixtures
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/dot-ci-advisory.yml'
+      - '.github/workflows/dot-ci-advisory-fixtures.yml'
+      - 'scripts/test_dot_ci_advisory.py'
+permissions:
+  contents: read
+jobs:
+  fixtures:
+    if: github.repository == 'crgasparoto-br/controle_calorias' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Exercise advisory with fake GitHub responses
+        run: python3 scripts/test_dot_ci_advisory.py
