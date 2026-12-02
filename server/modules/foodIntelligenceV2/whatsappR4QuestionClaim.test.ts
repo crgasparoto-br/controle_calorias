@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { FOOD_OBSERVATION_SCHEMA_VERSION } from "./contracts";
 import {
-  createInactiveR4QuestionClaims, type R4QuestionClaimRow, type R4QuestionClaimStorage,
+  createInactiveR4QuestionClaims, type R4QuestionClaimRow, type R4QuestionClaimStorage, type R4StoredClaim,
 } from "./whatsappR4QuestionClaim";
 import type { R4WhatsAppBindingInput, R4WhatsAppQuotedReply } from "./whatsappR4QuestionBinding";
 
@@ -34,10 +34,11 @@ function fixture(id = "first", modality: R4WhatsAppQuotedReply["modality"] = "te
 
 /** Simulator only; does not prove isolation in TiDB. */
 function fakeStorage() {
-  let state = { rows: new Map<string, R4QuestionClaimRow>(), sources: new Set<string>(), messages: new Set<string>() };
+  let state = { rows: new Map<string, R4QuestionClaimRow>(), sources: new Map<string, R4StoredClaim>(), messages: new Map<string, R4StoredClaim>() };
   let readGate: (() => Promise<void>) | undefined;
   let failBeforeCommit = false;
   let inconsistentReadback = false;
+  let loseConfirmation = false;
   let commitNow = "2026-12-02T10:04:00Z";
   function connection(): R4QuestionClaimStorage {
     return {
@@ -51,17 +52,27 @@ function fakeStorage() {
         await readGate?.();
         return snapshot;
       },
-      async reserveReplyObservation({ key, expectedVersion, now, sourceKey, messageKey }) {
+      async reserveReplyObservation({ key, expectedVersion, now, sourceKey, messageKey, fingerprint }) {
         const row = state.rows.get(key);
         if (!row || row.state !== "available" || row.version !== expectedVersion ||
-            Date.parse(row.snapshot.pending.expiresAt) <= Math.max(Date.parse(now), Date.parse(commitNow)) ||
-            state.sources.has(sourceKey) || state.messages.has(messageKey)) return null;
+            Date.parse(row.snapshot.pending.expiresAt) <= Math.max(Date.parse(now), Date.parse(commitNow))) return null;
+        const source = state.sources.get(sourceKey);
+        const message = state.messages.get(messageKey);
+        if (source || message) {
+          if (!source || source !== message || source.key !== key || source.version !== expectedVersion ||
+              source.fingerprint !== fingerprint) return null;
+          return { kind: "replayed", observation: source };
+        }
+        const observation = { key, version: row.version, sourceKey, messageKey, fingerprint };
         const staged = structuredClone(state);
-        staged.sources.add(sourceKey);
-        staged.messages.add(messageKey);
+        staged.sources.set(sourceKey, observation);
+        staged.messages.set(messageKey, observation);
         if (failBeforeCommit) throw new Error("synthetic rollback before publication");
         state = staged;
-        return { key, version: row.version, sourceKey, messageKey: inconsistentReadback ? "unexpected" : messageKey };
+        if (loseConfirmation) throw new Error("synthetic acknowledgement lost after commit");
+        return { kind: "recorded", observation: {
+          ...observation, fingerprint: inconsistentReadback ? "unexpected" : fingerprint,
+        } };
       },
     };
   }
@@ -71,6 +82,7 @@ function fakeStorage() {
     setCommitTime: (value: string) => { commitNow = value; },
     failNextCommit: (value: boolean) => { failBeforeCommit = value; },
     corruptReadback: () => { inconsistentReadback = true; },
+    loseConfirmation: (value: boolean) => { loseConfirmation = value; },
     revoke: () => {
       for (const [key, row] of state.rows) state.rows.set(key, { ...row, version: row.version + 1, state: "revoked" });
     },
@@ -107,7 +119,7 @@ describe("#1392 inactive delivery observations (synthetic)", () => {
     expect(db.inspect().messages.size).toBe(0);
   });
 
-  it("rejects concurrent duplicate delivery and preserves a later distinct reply after reconnect", async () => {
+  it("reconciles concurrent duplicate delivery and preserves a later distinct reply after reconnect", async () => {
     const db = fakeStorage();
     const a = createInactiveR4QuestionClaims(db.connection());
     const b = createInactiveR4QuestionClaims(db.connection());
@@ -119,11 +131,11 @@ describe("#1392 inactive delivery observations (synthetic)", () => {
     db.setGate(async () => { if (++readers === 2) release(); await barrier; });
     const both = await Promise.all([a.observe(input), b.observe(input)]);
     expect(readers).toBe(2);
-    expect(both.map(x => x.status).sort()).toEqual(["observation-recorded", "pending"]);
+    expect(both.map(x => x.status).sort()).toEqual(["observation-recorded", "observation-replayed"]);
     db.setGate(undefined);
     const fresh = createInactiveR4QuestionClaims(db.connection());
     expect(await fresh.record(input)).toBe(false);
-    expect(await fresh.observe(input)).toEqual({ status: "pending", reason: "observation-not-confirmed" });
+    expect(await fresh.observe(input)).toEqual({ status: "observation-replayed" });
     expect(db.inspect().sources.size).toBe(1);
     expect(db.inspect().messages.size).toBe(1);
     expect(await fresh.observe({ ...input, reply: { ...input.reply,
@@ -172,15 +184,48 @@ describe("#1392 inactive delivery observations (synthetic)", () => {
     expect(await service.observe(input)).toEqual({ status: "observation-recorded" });
   });
 
-  it("returns no success on inconsistent readback or duplicate retry", async () => {
+  it("returns no success on inconsistent readback and reconciles the original on retry", async () => {
     const db = fakeStorage();
     const service = createInactiveR4QuestionClaims(db.connection());
     const input = fixture();
     expect(await service.record(input)).toBe(true);
     db.corruptReadback();
     expect(await service.observe(input)).toEqual({ status: "pending", reason: "observation-not-confirmed" });
-    expect(await service.observe(input)).toEqual({ status: "pending", reason: "observation-not-confirmed" });
+    expect(await service.observe(input)).toEqual({ status: "observation-replayed" });
     expect([...db.inspect().rows.values()].at(0)?.state).toBe("available");
+  });
+
+  it("recovers a committed observation after losing acknowledgement, using a new connection", async () => {
+    const db = fakeStorage();
+    const input = fixture();
+    const first = createInactiveR4QuestionClaims(db.connection());
+    expect(await first.record(input)).toBe(true);
+    db.loseConfirmation(true);
+    expect(await first.observe(input)).toEqual({ status: "pending", reason: "storage-unavailable" });
+    expect(db.inspect().sources.size).toBe(1);
+    expect(db.inspect().messages.size).toBe(1);
+    db.loseConfirmation(false);
+    const fresh = createInactiveR4QuestionClaims(db.connection());
+    const before = db.inspect();
+    expect(await fresh.observe({ ...input, request: { ...input.request, now: "2026-12-02T10:05:00Z" } }))
+      .toEqual({ status: "observation-replayed" });
+    expect(db.inspect()).toEqual(before);
+  });
+
+  it.each(["different-modality", "mixed-markers", "revoked"] as const)("rejects an inexact recovery: %s", async scenario => {
+    const db = fakeStorage();
+    const service = createInactiveR4QuestionClaims(db.connection());
+    const input = fixture();
+    expect(await service.record(input)).toBe(true);
+    const distinct = { ...input.reply, providerMessageId: "wamid.reply.distinct", sourceRef: "origin:reply:distinct" };
+    expect(await service.observe(input)).toEqual({ status: "observation-recorded" });
+    expect(await service.observe({ ...input, reply: distinct })).toEqual({ status: "observation-recorded" });
+    if (scenario === "revoked") db.revoke();
+    const retry = scenario === "different-modality" ? { ...input.reply, modality: "audio_transcript" as const }
+      : scenario === "mixed-markers" ? { ...input.reply, providerMessageId: distinct.providerMessageId } : input.reply;
+    expect(await service.observe({ ...input, reply: retry })).toMatchObject({ status: "pending" });
+    expect(db.inspect().sources.size).toBe(2);
+    expect(db.inspect().messages.size).toBe(2);
   });
 
   it("does not access storage with a missing reply or revoked request", async () => {

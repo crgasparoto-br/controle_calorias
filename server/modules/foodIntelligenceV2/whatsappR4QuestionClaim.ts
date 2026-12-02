@@ -13,21 +13,29 @@ export type R4QuestionClaimRow = Readonly<{
   snapshot: R4WhatsAppQuestionSnapshot;
   receipt: R4WhatsAppQuestionReceipt;
 }>;
-export type R4StoredClaim = Readonly<{ key: string; version: number; sourceKey: string; messageKey: string }>;
+export type R4StoredClaim = Readonly<{
+  key: string; version: number; sourceKey: string; messageKey: string; fingerprint: string;
+}>;
+export type R4ClaimReservation = Readonly<{ kind: "recorded" | "replayed"; observation: R4StoredClaim }>;
 
 /**
  * Inactive #1392 storage seam. No fallback through legacy WhatsApp storage.
  * Insert does not replace the original receipt. Reserve checks the exact row,
  * version, authorization state and expiry at transaction time, records both
- * unique delivery markers atomically, and returns their committed identity.
+ * unique delivery markers in one committed observation. A retry may return
+ * that existing observation only if both markers identify the same row with
+ * the exact fingerprint. One reused marker, two different rows, a changed
+ * fingerprint or stale authority must return null, not replace anything.
+ * Recheck authority for replays as well as new records. An unconfirmed commit
+ * must throw; a fresh attempt with the original identity can recover it.
  * A reservation must NEVER change or consume the pending question.
  */
 export type R4QuestionClaimStorage = Readonly<{
   insertIfAbsent(key: string, row: R4QuestionClaimRow): Promise<boolean>;
   readExact(key: string): Promise<R4QuestionClaimRow | null>;
   reserveReplyObservation(input: Readonly<{
-    key: string; expectedVersion: number; now: string; sourceKey: string; messageKey: string;
-  }>): Promise<R4StoredClaim | null>;
+    key: string; expectedVersion: number; now: string; sourceKey: string; messageKey: string; fingerprint: string;
+  }>): Promise<R4ClaimReservation | null>;
 }>;
 
 function opaque(value: unknown): value is string {
@@ -91,7 +99,7 @@ function canonicalRow(snapshot: R4WhatsAppQuestionSnapshot, receipt: R4WhatsAppQ
   };
 }
 
-export type R4DurableQuestionClaimResult = { status: "observation-recorded" } | NotLinked |
+export type R4DurableQuestionClaimResult = { status: "observation-recorded" | "observation-replayed" } | NotLinked |
   { status: "pending"; reason: "no-available-receipt" | "observation-not-confirmed" | "storage-unavailable" };
 
 /** Observes delivery metadata only. It exposes no measure and confers no authority to write a meal. */
@@ -133,10 +141,24 @@ export function createInactiveR4QuestionClaims(storage: R4QuestionClaimStorage) 
           sourceKey: key("source", quoted.scope, quoted.sourceRef),
           messageKey: key("message", quoted.scope, quoted.providerMessageId),
         };
-        const committed = await storage.reserveReplyObservation(mutation);
-        return committed && committed.key === lookup && committed.version === mutation.expectedVersion &&
-          committed.sourceKey === mutation.sourceKey && committed.messageKey === mutation.messageKey
-          ? { status: "observation-recorded" } : { status: "pending", reason: "observation-not-confirmed" };
+        // The retry clock is deliberately excluded; the provider's original
+        // delivery instant is part of the authenticated envelope.
+        const fingerprint = createHash("sha256").update(JSON.stringify([
+          "r4-whatsapp-reply-observation-v1", scopeTuple(quoted.scope), mutation.key,
+          mutation.expectedVersion, mutation.sourceKey, mutation.messageKey,
+          row.receipt.questionRef, row.receipt.questionRevision, row.receipt.questionSourceRef,
+          row.receipt.providerMessageId, Date.parse(row.receipt.recordedAt),
+          quoted.quotedProviderMessageId, quoted.modality, Date.parse(quoted.receivedAt),
+        ])).digest("hex");
+        const outcome = await storage.reserveReplyObservation({ ...mutation, fingerprint });
+        const committed = outcome?.observation;
+        if (!outcome || !committed || committed.key !== lookup || committed.version !== mutation.expectedVersion ||
+            committed.sourceKey !== mutation.sourceKey || committed.messageKey !== mutation.messageKey ||
+            committed.fingerprint !== fingerprint ||
+            (outcome.kind !== "recorded" && outcome.kind !== "replayed")) {
+          return { status: "pending", reason: "observation-not-confirmed" };
+        }
+        return { status: outcome.kind === "recorded" ? "observation-recorded" : "observation-replayed" };
       } catch { return { status: "pending", reason: "storage-unavailable" }; }
     },
   };
