@@ -674,10 +674,18 @@ export function evaluateLockedHoldout(
 ): HoldoutResult {
   verifyCalibrationPlan(plan);
   const rederived = selectCalibrationCandidate(plan, proof.baseline, proof.candidates, lock.lockedAt);
-  if (rederived.status !== "locked_for_holdout" ||
+  if (lock.status !== "locked_for_holdout" || rederived.status !== "locked_for_holdout" ||
       rederived.calibrationDigest !== lock.calibrationDigest ||
       rederived.partitionDigest !== lock.partitionDigest ||
-      rederived.selectedCandidateId !== lock.selectedCandidateId) {
+      rederived.selectedCandidateId !== lock.selectedCandidateId ||
+      !Array.isArray(lock.calibrationComparison) ||
+      rederived.calibrationComparison.length !== lock.calibrationComparison.length ||
+      rederived.calibrationComparison.some((expected, index) => {
+        const supplied = lock.calibrationComparison[index];
+        return !supplied || supplied.candidateId !== expected.candidateId ||
+          supplied.matchedResolvable !== expected.matchedResolvable ||
+          JSON.stringify(supplied.reasons) !== JSON.stringify(expected.reasons);
+      })) {
     throw new Error("calibration: selection lock has no matching calibration proof");
   }
   const candidate = plan.candidates.find(c => c.id === lock.selectedCandidateId);
@@ -720,6 +728,6 @@ export function evaluateLockedHoldout(
     status: reasons.length ? "rejected" : "awaiting_independent_approval",
     reasons, item: CALIBRATION_PARAMETERS[plan.parameter].item,
     candidateId: selected.candidateId, approved: false,
-    evidenceDigest: digest({ lock, baseline, selected }),
+    evidenceDigest: digest({ lock: rederived, baseline, selected }),
   };
 }
