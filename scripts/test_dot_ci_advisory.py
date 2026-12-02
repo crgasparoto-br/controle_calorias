@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 import textwrap
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier, Lock
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,10 +25,12 @@ class TestAdvisory(unittest.TestCase):
         green, other = "sucesso técnico", "terminou com ressalva ou falha"
         cases = {
             "success": green, "failure": other, "cancelled": other, "skipped": other,
-            "opted-draft": green, "repeat": green,
+            "opted-draft": green, "repeat": green, "serialized-replay": green,
             **dict.fromkeys(("unlabeled", "closed", "fork", "old", "partial", "missing",
                              "duplicate-job", "duplicate-run", "head-change", "base-change",
-                             "bad-preview", "ci-change", "pr-change", "wrong-app")),
+                             "bad-preview", "ci-change", "pr-change", "wrong-app",
+                             "no-trigger-pr", "multi-trigger-pr", "no-run-pr", "multi-run-pr",
+                             "late-head-change", "late-base-change", "late-preview-change")),
         }
         workflow = (ROOT / ".github/workflows/dot-ci-advisory.yml").read_text(encoding="utf-8")
         block, sep, _ = workflow.split("python3 - <<'PY'\n", 1)[1].partition("\n          PY")
@@ -52,7 +56,13 @@ class TestAdvisory(unittest.TestCase):
         run = {"id": 10, "workflow_id": WORKFLOW, "head_sha": HEAD, "head_repository": {"full_name": REPO},
                "pull_requests": [context], "run_number": 1, "run_attempt": 2,
                "status": "completed", "conclusion": terminal}
-        trigger = dict(run, run_attempt=1 if case == "old" else 2)
+        links = {"no-trigger-pr": [], "multi-trigger-pr": [context, dict(context, number=43)]}
+        trigger = dict(run, run_attempt=1 if case == "old" else 2,
+                       pull_requests=links.get(case, [context]))
+        if case == "no-run-pr":
+            run["pull_requests"] = []
+        if case == "multi-run-pr":
+            run["pull_requests"] = [context, dict(context, number=43)]
         job = {"id": 100, "name": "Agent-first gate", "status": "completed", "conclusion": terminal,
                "check_run_url": f"https://api.github.com/repos/{REPO}/check-runs/100"}
         check = dict(job, head_sha=PREVIEW, app={"id": 1 if case == "wrong-app" else 15368})
@@ -84,13 +94,21 @@ class TestAdvisory(unittest.TestCase):
             counts[key] = counts.get(key, 0) + 1
             if case == "ci-change" and key == LIST and counts[key] == 2:
                 return json.dumps([{"workflow_runs": [dict(run, run_attempt=3, status="queued", conclusion=None)]}])
-            if case == "pr-change" and key == "pulls/42" and counts[key] == 2:
-                return json.dumps(dict(pr, labels=[]))
+            if key == "pulls/42" and counts[key] == 2:
+                changed = {
+                    "pr-change": {"labels": []},
+                    "late-head-change": {"head": dict(head, sha="4" * 40)},
+                    "late-base-change": {"base": dict(base, sha="5" * 40)},
+                    "late-preview-change": {"merge_commit_sha": "6" * 40},
+                }
+                if case in changed:
+                    return json.dumps(dict(pr, **changed[case]))
             return json.dumps(answer[key])
 
         def post(args, **options):
             self.assertEqual(args[:5], ["gh", "api", "--method", "POST", f"repos/{REPO}/issues/42/comments"])
             posts.append(args[6])
+            answer[COMMENTS][0].append({"user": {"login": "github-actions[bot]"}, "body": args[6]})
 
         with patch.dict(os.environ, {"GITHUB_EVENT_PATH": str(fixture)}):
             with patch.object(subprocess, "check_output", get), patch.object(subprocess, "run", post):
@@ -100,7 +118,27 @@ class TestAdvisory(unittest.TestCase):
                     self.assertEqual(blocked.exception.code, 0)
                     self.assertEqual(posts, [])
                     return
-                runpy.run_path(str(publisher))
+                if case == "serialized-replay":
+                    # Two simultaneous notifications compete in a mock scheduler.
+                    # GitHub Actions provides the real per-PR serialization.
+                    ready, group = Barrier(2), Lock()
+
+                    def delivery():
+                        ready.wait(timeout=5)
+                        with group:
+                            try:
+                                runpy.run_path(str(publisher))
+                                return "posted"
+                            except SystemExit as repeat:
+                                self.assertEqual(repeat.code, 0)
+                                return "deduplicated"
+
+                    with ThreadPoolExecutor(max_workers=2) as workers:
+                        futures = [workers.submit(delivery) for _ in range(2)]
+                        self.assertCountEqual([f.result(timeout=10) for f in futures],
+                                              ["posted", "deduplicated"])
+                else:
+                    runpy.run_path(str(publisher))
                 self.assertEqual(len(posts), 1)
                 self.assertIn(expected, posts[0])
                 self.assertIn("Não certifica handoff, auditoria ou merge.", posts[0])
