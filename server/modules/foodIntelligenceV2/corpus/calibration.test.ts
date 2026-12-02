@@ -192,6 +192,41 @@ describe("#1306 C3: pre-registration and offline calibration", () => {
       [evidence("candidate-a", 14), evidence("candidate-b", 15)], lockedAt)).toEqual(result);
   });
 
+  it("uses pre-registered order consistently for ties when one viable candidate only has partial cost", () => {
+    const original = parameterPlan();
+    const plan = {
+      ...original,
+      candidates: [...original.candidates,
+        { id: "candidate-c", value: 0.03, policyRevision: "test-policy-c" }],
+    };
+    const baseline = evidence("baseline");
+    const first = { ...evidence("candidate-a", 13), totalCostUsd: 0.09 };
+    const second = evidence("candidate-b", 13);
+    const partial = { ...second, costSamples: second.cases - 1, totalCostUsd: 0.03 };
+    const thirdWithBase = evidence("candidate-b", 13);
+    const third = {
+      ...thirdWithBase, candidateId: "candidate-c", runId: "calibration:candidate-c",
+      revisions: { ...thirdWithBase.revisions, policy: "test-policy-c" }, totalCostUsd: 0.01,
+    };
+    for (const trials of [[first, partial, third], [third, first, partial], [partial, third, first]]) {
+      expect(selectCalibrationCandidate(plan, baseline, trials, lockedAt)).toMatchObject({
+        status: "locked_for_holdout", selectedCandidateId: "candidate-a",
+      });
+    }
+    expect(selectCalibrationCandidate(plan, baseline, [first, second, third], lockedAt)).toMatchObject({
+      status: "locked_for_holdout", selectedCandidateId: "candidate-c",
+    });
+  });
+
+  it("does not rank by candidate cost against a baseline without complete cost measurements", () => {
+    const first = { ...evidence("candidate-a", 13), totalCostUsd: 0.09 };
+    const second = { ...evidence("candidate-b", 13), totalCostUsd: 0.01 };
+    const baseline = { ...evidence("baseline"), totalCostUsd: null, costSamples: 0 };
+    expect(selectCalibrationCandidate(parameterPlan(), baseline, [first, second], lockedAt)).toMatchObject({
+      status: "locked_for_holdout", selectedCandidateId: "candidate-a",
+    });
+  });
+
   it("blocks a genuine brand regression even when aggregate rate improves", () => {
     const brandBuckets = (item: SplitEvidence): SplitEvidence => {
       const caseFacts = item.caseFacts.map((fact, i) => ({
