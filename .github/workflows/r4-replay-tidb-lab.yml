@@ -7,7 +7,7 @@ permissions:
   contents: read
 jobs:
   replay:
-    if: github.repository == 'crgasparoto-br/controle_calorias' && github.event.pull_request.base.ref == 'develop' && github.event.pull_request.head.ref == 'test/1341-r4-tidb-expiry' && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.repository == 'crgasparoto-br/controle_calorias' && github.event.pull_request.base.ref == 'develop' && github.event.pull_request.number == 1397 && github.event.pull_request.head.ref == 'test/1341-r4-tidb-expiry' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 12
     env:
