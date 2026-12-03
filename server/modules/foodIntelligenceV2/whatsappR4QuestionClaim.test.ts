@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { FOOD_OBSERVATION_SCHEMA_VERSION } from "./contracts";
 import {
-  createInactiveR4QuestionClaims, type R4QuestionClaimRow, type R4QuestionClaimStorage, type R4StoredClaim,
+  createInactiveR4QuestionClaims, type R4AuthenticatedParserInputProof,
+  type R4QuestionClaimRow, type R4QuestionClaimStorage, type R4StoredClaim,
 } from "./whatsappR4QuestionClaim";
 import type { R4WhatsAppBindingInput, R4WhatsAppQuotedReply } from "./whatsappR4QuestionBinding";
 
@@ -237,4 +240,127 @@ describe("#1392 inactive delivery observations (synthetic)", () => {
       .toEqual({ status: "pending", reason: "pending-not-resumable" });
     expect(readExact).not.toHaveBeenCalled();
   });
+});
+
+describe("#1392 inactive authenticated content binding (simulated storage and source)", () => {
+  const pending = (reason: string) => ({ status: "pending", reason });
+  const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+
+  for (const modality of ["text", "audio_transcript"] as const) {
+    const setup = () => {
+      const db = fakeStorage();
+      const input = fixture("first", modality);
+      const before = structuredClone(input.snapshot);
+      const rawText = "Acrescentei mais 4 g de cacau naquele pudim.";
+      const bytes = Buffer.from(rawText, "utf8");
+      const sha256 = digest(bytes);
+      const canonical = { kind: "authenticated-parser-input", encoding: "utf-8", envelope: input.reply, sha256 } as const;
+      let proof: R4AuthenticatedParserInputProof | null = canonical;
+      let reads = 0;
+      let onRead = () => {};
+      const issuer = { async readExactProof() { reads++; onRead(); return proof; } };
+      const service = createInactiveR4QuestionClaims(db.connection(), issuer);
+      const attempt = { request: input.request, reply: input.reply, deliveredBytes: bytes };
+      const content = { sha256, rawText, sourceRef: input.reply.sourceRef, modality };
+      return { db, input, before, bytes, canonical, issuer, service, attempt, content,
+        reads: () => reads, setProof: (v: R4AuthenticatedParserInputProof | null) => { proof = v; }, onRead: (f: () => void) => { onRead = f; } };
+    };
+
+    it(modality + " verifies the bytes, binds the exact quote despite a newer operation, and replays identically", async () => {
+      const f = setup();
+      const newer = fixture("newer", modality);
+      newer.snapshot.pending.createdAt = "2026-12-02T10:00:20Z";
+      newer.receipt.recordedAt = "2026-12-02T10:01:20Z";
+      assert.equal(await f.service.record(f.input), true);
+      assert.equal(await f.service.record(newer), true);
+      assert.deepEqual(await f.service.observeBoundContent({ ...f.attempt, request: newer.request }), pending("different-quote"));
+      assert.equal(f.db.inspect().messages.size, 0);
+      const original = f.db.inspect().rows;
+      assert.deepEqual(await f.service.observeBoundContent(f.attempt), { status: "content-recorded", content: f.content });
+      const next = createInactiveR4QuestionClaims(f.db.connection(), f.issuer);
+      assert.deepEqual(await next.observeBoundContent({ ...f.attempt, request: { ...f.input.request, now: "2026-12-02T10:04:30Z" } }),
+        { status: "content-replayed", content: f.content });
+      const after = f.db.inspect();
+      assert.equal(after.messages.size, 1);
+      assert.equal(after.sources.size, 1);
+      assert.deepEqual(after.rows, original);
+      assert.deepEqual(f.input.snapshot, f.before);
+      assert.ok(!JSON.stringify([...after.messages]).includes(f.content.rawText));
+    });
+
+    it(modality + " rejects substituted delivery before first write and later even when the source advertises a new digest", async () => {
+      const f = setup();
+      assert.equal(await f.service.record(f.input), true);
+      const changed = Buffer.from("Acrescentei mais 9 g de cacau naquele pudim.");
+      const evil = { ...f.attempt, deliveredBytes: changed };
+      assert.deepEqual(await f.service.observeBoundContent(evil), pending("content-unverified"));
+      assert.equal(f.db.inspect().messages.size, 0);
+      assert.equal((await f.service.observeBoundContent(f.attempt)).status, "content-recorded");
+      const markers = f.db.inspect().messages;
+      f.setProof({ ...f.canonical, sha256: digest(changed) });
+      assert.deepEqual(await f.service.observeBoundContent(evil), pending("observation-not-confirmed"));
+      assert.deepEqual(f.db.inspect().messages, markers);
+      f.setProof(f.canonical);
+      assert.deepEqual(await f.service.observeBoundContent(f.attempt), { status: "content-replayed", content: f.content });
+    });
+
+    it(modality + " neither upgrades metadata receipts nor treats new content as a metadata replay", async () => {
+      const f = setup();
+      assert.equal(await f.service.record(f.input), true);
+      assert.deepEqual(await f.service.observe(f.input), { status: "observation-recorded" });
+      const first = f.db.inspect().messages;
+      assert.deepEqual(await f.service.observeBoundContent(f.attempt), pending("observation-not-confirmed"));
+      assert.deepEqual(await f.service.observe(f.input), { status: "observation-replayed" });
+      assert.deepEqual(f.db.inspect().messages, first);
+      assert.equal(f.reads(), 1);
+      const other = setup();
+      assert.equal(await other.service.record(other.input), true);
+      assert.equal((await other.service.observeBoundContent(other.attempt)).status, "content-recorded");
+      assert.deepEqual(await other.service.observe(other.input), pending("observation-not-confirmed"));
+    });
+
+    it(modality + " does not expose content while the commit acknowledgement is missing", async () => {
+      const f = setup();
+      assert.equal(await f.service.record(f.input), true);
+      f.db.loseConfirmation(true);
+      assert.deepEqual(await f.service.observeBoundContent(f.attempt), pending("storage-unavailable"));
+      assert.equal(f.db.inspect().messages.size, 1);
+      const next = createInactiveR4QuestionClaims(f.db.connection(), f.issuer);
+      assert.deepEqual(await next.observeBoundContent(f.attempt), { status: "content-replayed", content: f.content });
+      assert.equal(f.db.inspect().messages.size, 1);
+      f.db.revoke();
+      assert.deepEqual(await next.observeBoundContent(f.attempt), pending("no-available-receipt"));
+    });
+
+    it(modality + " snapshots caller bytes before await and refuses stale authority or inconsistent readback", async () => {
+      const f = setup();
+      assert.equal(await f.service.record(f.input), true);
+      f.onRead(() => { f.bytes.fill(0); });
+      assert.deepEqual(await f.service.observeBoundContent(f.attempt), { status: "content-recorded", content: f.content });
+      const fresh = setup();
+      assert.equal(await fresh.service.record(fresh.input), true);
+      fresh.onRead(() => fresh.db.revoke());
+      assert.deepEqual(await fresh.service.observeBoundContent(fresh.attempt), pending("observation-not-confirmed"));
+      assert.equal(fresh.db.inspect().messages.size, 0);
+      const mismatched = setup();
+      assert.equal(await mismatched.service.record(mismatched.input), true);
+      mismatched.db.corruptReadback();
+      assert.deepEqual(await mismatched.service.observeBoundContent(mismatched.attempt), pending("observation-not-confirmed"));
+    });
+
+    it(modality + " rejects absent or mismatched source proof, malformed UTF-8 and wrong quote", async () => {
+      const f = setup();
+      assert.equal(await f.service.record(f.input), true);
+      assert.deepEqual(await f.service.observeBoundContent({ ...f.attempt, reply: { ...f.input.reply, quotedProviderMessageId: "different" } }), pending("different-quote"));
+      assert.equal(f.reads(), 0);
+      f.setProof(null);
+      assert.deepEqual(await f.service.observeBoundContent(f.attempt), pending("content-unverified"));
+      f.setProof({ ...f.canonical, envelope: { ...f.canonical.envelope, sourceRef: "other-source" } });
+      assert.deepEqual(await f.service.observeBoundContent(f.attempt), pending("content-unverified"));
+      const invalid = Buffer.from([0xc3, 0x28]);
+      f.setProof({ ...f.canonical, sha256: digest(invalid) });
+      assert.deepEqual(await f.service.observeBoundContent({ ...f.attempt, deliveredBytes: invalid }), pending("content-unverified"));
+      assert.equal(f.db.inspect().messages.size, 0);
+    });
+  }
 });
