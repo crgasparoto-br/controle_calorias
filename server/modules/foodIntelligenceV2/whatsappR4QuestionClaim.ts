@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { FOOD_CONTRACT_LIMITS } from "./contracts";
 import { resumePendingOperation, type PendingOperationRequest } from "./pendingOperation";
 import { isValidIsoInstant } from "./schemaShared";
 import {
@@ -102,8 +103,136 @@ function canonicalRow(snapshot: R4WhatsAppQuestionSnapshot, receipt: R4WhatsAppQ
 export type R4DurableQuestionClaimResult = { status: "observation-recorded" | "observation-replayed" } | NotLinked |
   { status: "pending"; reason: "no-available-receipt" | "observation-not-confirmed" | "storage-unavailable" };
 
-/** Observes delivery metadata only. It exposes no measure and confers no authority to write a meal. */
-export function createInactiveR4QuestionClaims(storage: R4QuestionClaimStorage) {
+export type R4AuthenticatedParserInputProof = Readonly<{
+  kind: "authenticated-parser-input";
+  envelope: R4WhatsAppQuotedReply;
+  encoding: "utf-8";
+  sha256: string;
+}>;
+
+/**
+ * Must load the original, authenticated proof independently of the delivered bytes.
+ * For audio_transcript it must identify the exact accepted transcript, not merely
+ * the underlying audio. A digest freshly computed from a caller's delivery is
+ * not a valid implementation of this port.
+ */
+export type R4AuthenticatedParserInputSource = Readonly<{
+  readExactProof(envelope: R4WhatsAppQuotedReply): Promise<R4AuthenticatedParserInputProof | null>;
+}>;
+
+type MetadataInput = Readonly<{ request: PendingOperationRequest; reply: R4WhatsAppQuotedReply | null }>;
+type ContentInput = MetadataInput & Readonly<{ deliveredBytes: Uint8Array }>;
+type Pending = Extract<R4DurableQuestionClaimResult, { status: "pending" }>;
+export type R4BoundContentObservationResult = Pending | { status: "pending"; reason: "content-unverified" } |
+  Readonly<{ status: "content-recorded" | "content-replayed"; content: Readonly<{
+    sha256: string; rawText: string; sourceRef: string; modality: R4WhatsAppQuotedReply["modality"];
+  }> }>;
+
+function sameEnvelope(a: R4WhatsAppQuotedReply, b: R4WhatsAppQuotedReply): boolean {
+  return a?.kind === b.kind && validScope(a.scope) &&
+    scopeTuple(a.scope).every((value, i) => value === scopeTuple(b.scope)[i]) &&
+    a.providerMessageId === b.providerMessageId && a.quotedProviderMessageId === b.quotedProviderMessageId &&
+    a.receivedAt === b.receivedAt && a.sourceRef === b.sourceRef && a.modality === b.modality;
+}
+
+/** Inactive observation only: no measure, meal authority, or change to the question. */
+export function createInactiveR4QuestionClaims(
+  storage: R4QuestionClaimStorage, authenticatedInput?: R4AuthenticatedParserInputSource,
+) {
+  async function observe(input: MetadataInput): Promise<R4DurableQuestionClaimResult>;
+  async function observe(input: ContentInput, mode: "content"): Promise<R4BoundContentObservationResult>;
+  async function observe(input: MetadataInput | ContentInput, mode?: "content"):
+  Promise<R4DurableQuestionClaimResult | R4BoundContentObservationResult> {
+    const { reply, request } = input;
+    if (reply?.kind !== "authenticated-quoted-reply" || !validScope(reply.scope) ||
+        !request || request.ownerUserId !== reply.scope.ownerUserId || !opaque(request.operationKey) ||
+        !opaque(reply.providerMessageId) || !opaque(reply.quotedProviderMessageId) ||
+        !opaque(reply.sourceRef) || !isValidIsoInstant(reply.receivedAt) ||
+        (reply.modality !== "text" && reply.modality !== "audio_transcript")) {
+      return { status: "pending", reason: "reply-unverified" };
+    }
+    if (request.authorization !== "active" || !isValidIsoInstant(request.now)) {
+      return { status: "pending", reason: "pending-not-resumable" };
+    }
+    const pinned = { ...request };
+    const quoted = Object.freeze({
+      kind: reply.kind, scope: Object.freeze({ ...reply.scope }),
+      providerMessageId: reply.providerMessageId, quotedProviderMessageId: reply.quotedProviderMessageId,
+      receivedAt: reply.receivedAt, sourceRef: reply.sourceRef, modality: reply.modality,
+    });
+    // Copy before the first await so the caller cannot substitute the bytes.
+    const inputBytes = mode === "content" && "deliveredBytes" in input ? input.deliveredBytes : undefined;
+    let bytes: Buffer | undefined;
+    if (mode === "content") {
+      if (!authenticatedInput || !(inputBytes instanceof Uint8Array) || !inputBytes.byteLength ||
+          inputBytes.byteLength > FOOD_CONTRACT_LIMITS.rawText * 4) {
+        return { status: "pending", reason: "content-unverified" };
+      }
+      bytes = Buffer.from(inputBytes);
+    }
+    try {
+      const lookup = key("operation", quoted.scope, pinned.operationKey);
+      const row = await storage.readExact(lookup);
+      if (!row || row.state !== "available" || !row.receipt ||
+          !Number.isSafeInteger(row.version) || row.version < 1) {
+        return { status: "pending", reason: "no-available-receipt" };
+      }
+      const linked = bindR4WhatsAppQuotedReply({ snapshot: row.snapshot, request: pinned, receipt: row.receipt, reply: quoted });
+      if (linked.status === "pending") return linked;
+      const expectedVersion = row.version;
+      const receipt = { ...row.receipt };
+      let content: Extract<R4BoundContentObservationResult, { content: unknown }>["content"] | undefined;
+      if (mode === "content") {
+        if (!bytes || !authenticatedInput) return { status: "pending", reason: "content-unverified" };
+        const proof = await authenticatedInput.readExactProof(quoted);
+        if (proof?.kind !== "authenticated-parser-input" || proof.encoding !== "utf-8" ||
+            !sameEnvelope(proof.envelope, quoted) || typeof proof.sha256 !== "string" ||
+            !/^[0-9a-f]{64}$/.test(proof.sha256)) {
+          return { status: "pending", reason: "content-unverified" };
+        }
+        const sha256 = createHash("sha256").update(bytes).digest("hex");
+        if (sha256 !== proof.sha256) return { status: "pending", reason: "content-unverified" };
+        let rawText: string;
+        try {
+          rawText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+        } catch {
+          return { status: "pending", reason: "content-unverified" };
+        }
+        if (!rawText.length || rawText.length > FOOD_CONTRACT_LIMITS.rawText) {
+          return { status: "pending", reason: "content-unverified" };
+        }
+        content = Object.freeze({ sha256, rawText, sourceRef: quoted.sourceRef, modality: quoted.modality });
+      }
+      const mutation = {
+        key: lookup, expectedVersion, now: pinned.now,
+        sourceKey: key("source", quoted.scope, quoted.sourceRef),
+        messageKey: key("message", quoted.scope, quoted.providerMessageId),
+      };
+      // The retry clock is deliberately excluded; the provider's original
+      // delivery instant is part of the authenticated envelope.
+      const fingerprint = createHash("sha256").update(JSON.stringify([
+        content ? "r4-whatsapp-reply-content-observation-v1" : "r4-whatsapp-reply-observation-v1",
+        scopeTuple(quoted.scope), mutation.key,
+        mutation.expectedVersion, mutation.sourceKey, mutation.messageKey,
+        receipt.questionRef, receipt.questionRevision, receipt.questionSourceRef,
+        receipt.providerMessageId, Date.parse(receipt.recordedAt),
+        quoted.quotedProviderMessageId, quoted.modality, Date.parse(quoted.receivedAt),
+        ...(content ? [content.sha256] : []),
+      ])).digest("hex");
+      const outcome = await storage.reserveReplyObservation({ ...mutation, fingerprint });
+      const committed = outcome?.observation;
+      if (!outcome || !committed || committed.key !== lookup || committed.version !== mutation.expectedVersion ||
+          committed.sourceKey !== mutation.sourceKey || committed.messageKey !== mutation.messageKey ||
+          committed.fingerprint !== fingerprint ||
+          (outcome.kind !== "recorded" && outcome.kind !== "replayed")) {
+        return { status: "pending", reason: "observation-not-confirmed" };
+      }
+      if (content) {
+        return { status: outcome.kind === "recorded" ? "content-recorded" : "content-replayed", content };
+      }
+      return { status: outcome.kind === "recorded" ? "observation-recorded" : "observation-replayed" };
+    } catch { return { status: "pending", reason: "storage-unavailable" }; }
+  }
   return {
     async record(input: Readonly<{ snapshot: R4WhatsAppQuestionSnapshot;
       receipt: R4WhatsAppQuestionReceipt | null; request: PendingOperationRequest }>): Promise<boolean> {
@@ -112,54 +241,10 @@ export function createInactiveR4QuestionClaims(storage: R4QuestionClaimStorage) 
         return row ? await storage.insertIfAbsent(key("operation", row.snapshot.scope, row.snapshot.pending.operationKey), row) : false;
       } catch { return false; }
     },
-    async observe(input: Readonly<{ request: PendingOperationRequest;
-      reply: R4WhatsAppQuotedReply | null }>): Promise<R4DurableQuestionClaimResult> {
-      const { reply, request } = input;
-      if (reply?.kind !== "authenticated-quoted-reply" || !validScope(reply.scope) ||
-          !request || request.ownerUserId !== reply.scope.ownerUserId || !opaque(request.operationKey) ||
-          !opaque(reply.providerMessageId) || !opaque(reply.quotedProviderMessageId) ||
-          !opaque(reply.sourceRef) || !isValidIsoInstant(reply.receivedAt) ||
-          (reply.modality !== "text" && reply.modality !== "audio_transcript")) {
-        return { status: "pending", reason: "reply-unverified" };
-      }
-      if (request.authorization !== "active" || !isValidIsoInstant(request.now)) {
-        return { status: "pending", reason: "pending-not-resumable" };
-      }
-      const pinned = { ...request };
-      const quoted = { ...reply, scope: { ...reply.scope } };
-      try {
-        const lookup = key("operation", quoted.scope, pinned.operationKey);
-        const row = await storage.readExact(lookup);
-        if (!row || row.state !== "available" || !row.receipt ||
-            !Number.isSafeInteger(row.version) || row.version < 1) {
-          return { status: "pending", reason: "no-available-receipt" };
-        }
-        const linked = bindR4WhatsAppQuotedReply({ snapshot: row.snapshot, request: pinned, receipt: row.receipt, reply: quoted });
-        if (linked.status === "pending") return linked;
-        const mutation = {
-          key: lookup, expectedVersion: row.version, now: pinned.now,
-          sourceKey: key("source", quoted.scope, quoted.sourceRef),
-          messageKey: key("message", quoted.scope, quoted.providerMessageId),
-        };
-        // The retry clock is deliberately excluded; the provider's original
-        // delivery instant is part of the authenticated envelope.
-        const fingerprint = createHash("sha256").update(JSON.stringify([
-          "r4-whatsapp-reply-observation-v1", scopeTuple(quoted.scope), mutation.key,
-          mutation.expectedVersion, mutation.sourceKey, mutation.messageKey,
-          row.receipt.questionRef, row.receipt.questionRevision, row.receipt.questionSourceRef,
-          row.receipt.providerMessageId, Date.parse(row.receipt.recordedAt),
-          quoted.quotedProviderMessageId, quoted.modality, Date.parse(quoted.receivedAt),
-        ])).digest("hex");
-        const outcome = await storage.reserveReplyObservation({ ...mutation, fingerprint });
-        const committed = outcome?.observation;
-        if (!outcome || !committed || committed.key !== lookup || committed.version !== mutation.expectedVersion ||
-            committed.sourceKey !== mutation.sourceKey || committed.messageKey !== mutation.messageKey ||
-            committed.fingerprint !== fingerprint ||
-            (outcome.kind !== "recorded" && outcome.kind !== "replayed")) {
-          return { status: "pending", reason: "observation-not-confirmed" };
-        }
-        return { status: outcome.kind === "recorded" ? "observation-recorded" : "observation-replayed" };
-      } catch { return { status: "pending", reason: "storage-unavailable" }; }
+    observe(input: MetadataInput): Promise<R4DurableQuestionClaimResult> { return observe(input); },
+    // The verified string is transient; storage receives only the fingerprint.
+    observeBoundContent(input: ContentInput): Promise<R4BoundContentObservationResult> {
+      return observe(input, "content");
     },
   };
 }
