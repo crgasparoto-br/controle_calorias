@@ -40,14 +40,17 @@ export type R4TransportCandidate = Readonly<{
   dispatch: R4ExpectedPrimaryDispatch; eventRef: string;
   deliveredBytes: Uint8Array; transcriptRevision?: string;
 }>;
-type PendingReason = "invalid-candidate" | "primary-unverified" | "envelope-unverified" |
-  "transcript-unverified" | "content-divergent" | "authority-unavailable";
+type PrimaryPendingReason = "invalid-candidate" | "primary-unverified" | "authority-unavailable";
+type PendingReason = PrimaryPendingReason | "envelope-unverified" |
+  "transcript-unverified" | "content-divergent";
+export type R4OriginalQuestionReceiptResult = Readonly<{ status: "pending"; reason: PrimaryPendingReason }> |
+  Readonly<{ status: "receipt-confirmed"; receipt: R4WhatsAppQuestionReceipt; target: Target }>;
 export type R4TransportContractResult = Readonly<{ status: "pending"; reason: PendingReason }> |
   Readonly<{ status: "bound"; receipt: R4WhatsAppQuestionReceipt; target: Target;
     reply: R4WhatsAppQuotedReply; originalProviderTimestampSeconds: string;
     authenticatedInput: R4AuthenticatedParserInputSource }>;
 
-function pending(reason: PendingReason): R4TransportContractResult { return { status: "pending", reason }; }
+function pending<T extends PendingReason>(reason: T): Readonly<{ status: "pending"; reason: T }> { return { status: "pending", reason }; }
 function token(s: unknown): s is string {
   return typeof s === "string" && s.length > 0 && s.length <= 512 &&
     s === s.trim() && !/[\u0000-\u001f\u007f]/.test(s);
@@ -90,29 +93,48 @@ function sameReply(a: R4WhatsAppQuotedReply, b: R4WhatsAppQuotedReply) {
     a.providerMessageId === b.providerMessageId && a.quotedProviderMessageId === b.quotedProviderMessageId &&
     a.sourceRef === b.sourceRef && a.receivedAt === b.receivedAt;
 }
-export async function bindInactiveR4Transport(
-  source: R4TrustedTransportRead, input: R4TransportCandidate,
-): Promise<R4TransportContractResult> {
-  const dispatch = input?.dispatch;
+/**
+ * Inactive receipt stage, before any reply is available. The issuer provides an
+ * already selected dispatch and a trusted read; this only validates the ACK.
+ * Callers still need the existing snapshot and its insert-if-absent checks.
+ */
+export async function readInactiveR4OriginalQuestionReceipt(
+  source: Pick<R4TrustedTransportRead, "readOriginalPrimaryDispatch">,
+  dispatch: R4ExpectedPrimaryDispatch,
+): Promise<R4OriginalQuestionReceiptResult> {
   if (!dispatch || !token(dispatch.dispatchRef) || !scopeIsValid(dispatch.scope) ||
-      !token(dispatch.questionSourceRef) || !validTarget(dispatch.target) || !token(input.eventRef) ||
-      !(input.deliveredBytes instanceof Uint8Array) || input.deliveredBytes.byteLength < 1 ||
-      input.deliveredBytes.byteLength > FOOD_CONTRACT_LIMITS.rawText * 4 ||
-      (input.transcriptRevision !== undefined && !token(input.transcriptRevision))) return pending("invalid-candidate");
+      !token(dispatch.questionSourceRef) || !validTarget(dispatch.target)) return pending("invalid-candidate");
   const scope = Object.freeze({ ...dispatch.scope });
   const { dispatchRef, questionSourceRef } = dispatch;
   const target = Object.freeze({ ...dispatch.target, priorSpan: Object.freeze({ ...dispatch.target.priorSpan }) });
   const { operationKey, questionRef, questionRevision } = target;
-  const { eventRef, transcriptRevision } = input;
-  const candidate = Buffer.from(input.deliveredBytes);
   try {
     const ack = await source.readOriginalPrimaryDispatch(dispatchRef);
     if (!ack || ack.primary !== true || ack.attempt !== "original" || ack.authorized !== true ||
         ack.dispatchRef !== dispatchRef || !sameScope(ack.scope, scope) ||
         ack.questionSourceRef !== questionSourceRef || !sameTarget(ack.target, target) ||
         !token(ack.providerMessageId) || !isCanonicalTime(ack.recordedAt)) return pending("primary-unverified");
-    const providerMessageId = ack.providerMessageId;
-    const recordedAt = ack.recordedAt;
+    const receipt: R4WhatsAppQuestionReceipt = Object.freeze({ kind: "authenticated-question-receipt",
+      scope, operationKey, questionRef, questionRevision, questionSourceRef,
+      providerMessageId: ack.providerMessageId, recordedAt: ack.recordedAt });
+    return { status: "receipt-confirmed", receipt, target };
+  } catch { return pending("authority-unavailable"); }
+}
+export async function bindInactiveR4Transport(
+  source: R4TrustedTransportRead, input: R4TransportCandidate,
+): Promise<R4TransportContractResult> {
+  const dispatch = input?.dispatch;
+  if (!input || !token(input.eventRef) ||
+      !(input.deliveredBytes instanceof Uint8Array) || input.deliveredBytes.byteLength < 1 ||
+      input.deliveredBytes.byteLength > FOOD_CONTRACT_LIMITS.rawText * 4 ||
+      (input.transcriptRevision !== undefined && !token(input.transcriptRevision))) return pending("invalid-candidate");
+  const { eventRef, transcriptRevision } = input;
+  const candidate = Buffer.from(input.deliveredBytes);
+  try {
+    const original = await readInactiveR4OriginalQuestionReceipt(source, dispatch);
+    if (original.status === "pending") return original;
+    const { receipt, target } = original;
+    const { scope, questionSourceRef, providerMessageId, recordedAt } = receipt;
 
     const event = await source.readAuthenticatedEnvelope(eventRef);
     const receivedAt = providerTime(event?.providerTimestampSeconds);
@@ -143,8 +165,6 @@ export async function bindInactiveR4Transport(
     if (trusted.toString("utf8") !== trustedText || !candidate.equals(trusted)) return pending("content-divergent");
     // Interop field for R4, never an authentication mechanism.
     const sha256 = createHash("sha256").update(trusted).digest("hex");
-    const receipt: R4WhatsAppQuestionReceipt = Object.freeze({ kind: "authenticated-question-receipt",
-      scope, operationKey, questionRef, questionRevision, questionSourceRef, providerMessageId, recordedAt });
     const reply: R4WhatsAppQuotedReply = Object.freeze({ kind: "authenticated-quoted-reply",
       scope, modality, providerMessageId: incoming, quotedProviderMessageId, receivedAt, sourceRef });
     const authenticatedInput: R4AuthenticatedParserInputSource = {
