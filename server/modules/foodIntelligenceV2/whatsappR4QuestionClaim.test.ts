@@ -7,6 +7,9 @@ import {
   type R4QuestionClaimRow, type R4QuestionClaimStorage, type R4StoredClaim,
 } from "./whatsappR4QuestionClaim";
 import type { R4WhatsAppBindingInput, R4WhatsAppQuotedReply } from "./whatsappR4QuestionBinding";
+import type { R4ClarificationTargetProof } from "./whatsappR4QuestionClaim";
+import { createInactiveR4ClarificationProposals } from "./whatsappR4ClarificationProposal";
+import { diagnoseFoodMaterialClarificationEvidence } from "./linguisticComprehension";
 
 function fixture(id = "first", modality: R4WhatsAppQuotedReply["modality"] = "text") {
   const ownerUserId = 17;
@@ -361,6 +364,162 @@ describe("#1392 inactive authenticated content binding (simulated storage and so
       f.setProof({ ...f.canonical, sha256: digest(invalid) });
       assert.deepEqual(await f.service.observeBoundContent({ ...f.attempt, deliveredBytes: invalid }), pending("content-unverified"));
       assert.equal(f.db.inspect().messages.size, 0);
+    });
+  }
+});
+
+describe("#1392 inactive exact-quote proposal with real R4 parser", () => {
+  const prior = "Pudim com cacau";
+  const body = "Pudim com 4 g de cacau";
+  const sha = (raw: string) => createHash("sha256").update(raw, "utf8").digest("hex");
+  for (const modality of ["text", "audio_transcript"] as const) {
+    const setup = async () => {
+      const db = fakeStorage();
+      const first = fixture("first", modality);
+      const newer = fixture("newer", modality);
+      newer.snapshot.pending.createdAt = "2026-12-02T10:00:20Z";
+      newer.receipt.recordedAt = "2026-12-02T10:01:20Z";
+      const lexicon = { async load() { return []; } };
+      const makeTarget = (row: typeof first): R4ClarificationTargetProof => {
+        const sourceRef = row.snapshot.priorSourceRefs[0];
+        const observationId = sourceRef + ":obs:0";
+        row.snapshot.pending.observationIds = [observationId];
+        return {
+          kind: "authenticated-clarification-target", role: "ingredient-amount",
+          operationKey: row.request.operationKey, questionRef: row.snapshot.pending.question.ref,
+          questionRevision: row.snapshot.questionRevision,
+          observationId, priorSpan: { sourceRef, start: 0, end: 15 },
+          foodSurface: "pudim", ingredientSurface: "cacau",
+        };
+      };
+      const oldTarget = makeTarget(first);
+      const newerTarget = makeTarget(newer);
+      // Reference offsets and role were specified independently, not copied from parser output.
+      const original = await diagnoseFoodMaterialClarificationEvidence({
+        rawText: prior, sourceRef: oldTarget.priorSpan.sourceRef, ownerUserId: 17, modality, locale: "pt-BR",
+        lexiconRevision: first.request.lexiconRevision, now: new Date(first.snapshot.pending.createdAt),
+      }, lexicon);
+      assert.equal(original.ok, false);
+      if (original.ok || original.reason !== "unproven-material") throw Error("Original measure must be pending");
+      assert.equal(original.affected.length, 1);
+      assert.equal(original.affected[0].observationId, oldTarget.observationId);
+      assert.deepEqual(original.affected[0].surfaceSpan.span, { start: 0, end: 15 });
+      const authenticatedBodies = new Map<string,string>([[first.reply.providerMessageId, body]]);
+      const originalProof = { ...first.reply, scope: { ...first.reply.scope } };
+      let permitAlternateBody = false;
+      const issuer = { async readExactProof(envelope: R4WhatsAppQuotedReply) {
+        const pinned = authenticatedBodies.get(envelope.providerMessageId);
+        const authEnvelope = permitAlternateBody ? envelope : originalProof;
+        return pinned === undefined ? null : {
+          kind: "authenticated-parser-input" as const, envelope: authEnvelope, encoding: "utf-8" as const, sha256: sha(pinned),
+        };
+      } };
+      const service = createInactiveR4ClarificationProposals(db.connection(), issuer, lexicon);
+      const attempt = { request: first.request, reply: first.reply, deliveredBytes: Buffer.from(body) };
+      const replaceAuthorizedBytes = (raw: string) => {
+        authenticatedBodies.set(first.reply.providerMessageId, raw);
+        permitAlternateBody = true;
+        return { ...attempt, deliveredBytes: Buffer.from(raw) };
+      };
+      return { db, first, newer, oldTarget, newerTarget, issuer, lexicon, service, attempt, replaceAuthorizedBytes };
+    };
+
+    it(modality + " produces a 4 g ingredient-amount proposal only for the older explicitly quoted occurrence", async () => {
+      const f = await setup();
+      assert.equal(await f.service.record({ ...f.first, target: f.oldTarget }), true);
+      assert.equal(await f.service.record({ ...f.newer, target: f.newerTarget }), true);
+      const before = f.db.inspect().rows;
+      assert.deepEqual(await f.service.propose({ ...f.attempt, request: f.newer.request }), {
+        status: "pending", reason: "different-quote",
+      });
+      const answer = await f.service.propose(f.attempt);
+      assert.deepEqual(answer, { status: "proposal", proposal: {
+        target: f.oldTarget, ownerUserId: 17, amount: { value: 4, unit: "g", evidenceId: f.first.reply.sourceRef + ":obs:0:material:amount",
+          anchor: { sourceRef: f.first.reply.sourceRef, start: 10, end: 13 } }, replySha256: sha(body),
+      } });
+      const next = createInactiveR4ClarificationProposals(f.db.connection(), f.issuer, f.lexicon);
+      assert.deepEqual(await next.propose({ ...f.attempt, request: { ...f.first.request, now: "2026-12-02T10:05:00Z" } }), answer);
+      assert.equal(f.db.inspect().messages.size, 1);
+      assert.equal(f.db.inspect().sources.size, 1);
+      assert.deepEqual(f.db.inspect().rows, before);
+    });
+
+    it(modality + " does not reinterpret an increment question as an ingredient amount", async () => {
+      const f = await setup();
+      const increment = "Acrescentei mais 4 g de cacau naquele pudim.";
+      const real = await diagnoseFoodMaterialClarificationEvidence({
+        rawText: increment, sourceRef: f.first.reply.sourceRef, modality, locale: "pt-BR", ownerUserId: 17,
+        lexiconRevision: f.first.request.lexiconRevision, now: new Date(f.first.reply.receivedAt),
+      }, f.lexicon);
+      assert.equal(real.ok, false);
+      if (real.ok || real.reason !== "unproven-material") throw Error("R4 must keep this increment pending");
+      assert.equal(real.observations.length, 0);
+      const priorIncrement = await diagnoseFoodMaterialClarificationEvidence({
+        rawText: "Pudim com mais um pouco de cacau.", sourceRef: f.oldTarget.priorSpan.sourceRef,
+        modality, locale: "pt-BR", ownerUserId: 17, lexiconRevision: f.first.request.lexiconRevision,
+        now: new Date(f.first.snapshot.pending.createdAt),
+      }, f.lexicon);
+      if (priorIncrement.ok || priorIncrement.reason !== "unproven-material") throw Error("Original increment must be pending");
+      assert.equal(priorIncrement.affected.length, 1);
+      assert.equal(priorIncrement.affected[0].observationId, f.oldTarget.observationId);
+      assert.deepEqual(priorIncrement.affected[0].surfaceSpan.span, { start: 0, end: 33 });
+      const incrementQuestion = {
+        ...f.first.snapshot,
+        pending: { ...f.first.snapshot.pending,
+          question: { code: "quantity_conversion_unproven" as const, ref: f.first.snapshot.pending.question.ref } },
+      };
+      const target = { ...f.oldTarget, role: "increment-amount" as const, priorSpan: { ...f.oldTarget.priorSpan, end: 33 } };
+      assert.equal(await f.service.record({ ...f.first, snapshot: incrementQuestion, target: f.oldTarget }), false);
+      assert.equal(await f.service.record({ ...f.first, snapshot: incrementQuestion, target }), true);
+      assert.deepEqual(await f.service.propose(f.attempt), { status: "pending", reason: "unsupported-target-role" });
+      assert.equal(f.db.inspect().messages.size, 1);
+    });
+
+    it(modality + " refuses other foods, competing occurrences, no measure and unresolved increment for ingredient role", async () => {
+      for (const raw of [
+        "Café com 2 g de cacau; mingau com 3 g de cacau",
+        "Pudim com 4 g de cacau; pudim com 9 g de cacau",
+        "Sim", "Acrescentei mais 4 g de cacau naquele pudim.",
+      ]) {
+        const f = await setup();
+        assert.equal(await f.service.record({ ...f.first, target: f.oldTarget }), true);
+        const snapshot = f.db.inspect().rows;
+        assert.deepEqual(await f.service.propose(f.replaceAuthorizedBytes(raw)), { status: "pending", reason: "answer-not-proven" });
+        assert.deepEqual(f.db.inspect().rows, snapshot);
+      }
+    });
+
+    it(modality + " fails closed on an unbound span, mismatched question revision and metadata-only receipt", async () => {
+      const f = await setup();
+      assert.equal(await f.service.record({ ...f.first, target: { ...f.oldTarget, questionRevision: "revision:stale" } }), false);
+      assert.equal(await f.service.record({ ...f.first, target: { ...f.oldTarget, observationId: "other:obs" } }), false);
+      assert.equal(await f.service.record({ ...f.first, target: { ...f.oldTarget,
+        priorSpan: { ...f.oldTarget.priorSpan, sourceRef: "other:source" } } }), false);
+      const claims = createInactiveR4QuestionClaims(f.db.connection(), f.issuer);
+      assert.equal(await claims.record(f.first), true);
+      assert.equal(await f.service.record({ ...f.first, target: f.oldTarget }), false);
+      assert.deepEqual(await f.service.propose(f.attempt), { status: "pending", reason: "target-unverified" });
+      assert.equal(f.db.inspect().messages.size, 0);
+    });
+
+    it(modality + " recovers identical content after lost acknowledgement, never a replacement on the same envelope", async () => {
+      const f = await setup();
+      assert.equal(await f.service.record({ ...f.first, target: f.oldTarget }), true);
+      f.db.loseConfirmation(true);
+      assert.deepEqual(await f.service.propose(f.attempt), { status: "pending", reason: "storage-unavailable" });
+      const markers = f.db.inspect().messages;
+      const next = createInactiveR4ClarificationProposals(f.db.connection(), f.issuer, f.lexicon);
+      const changed = "Pudim com 9 g de cacau";
+      assert.deepEqual(await next.propose({ ...f.attempt, deliveredBytes: Buffer.from(changed) }), {
+        status: "pending", reason: "content-unverified",
+      });
+      assert.deepEqual(await next.propose(f.replaceAuthorizedBytes(changed)), {
+        status: "pending", reason: "observation-not-confirmed",
+      });
+      const after = await next.propose(f.replaceAuthorizedBytes(body));
+      assert.equal(after.status, "proposal");
+      if (after.status === "proposal") assert.equal(after.proposal.amount.value, 4);
+      assert.deepEqual(f.db.inspect().messages, markers);
     });
   }
 });
