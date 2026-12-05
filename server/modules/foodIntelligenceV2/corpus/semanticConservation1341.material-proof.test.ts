@@ -1146,3 +1146,52 @@ describe("synthetic R3 projection-to-score rehearsal (#1341)", () => {
       } });
   });
 });
+
+describe("public coffee and pudding attachment probe", () => {
+  it.each(["text", "audio_transcript"] as const)("proves both anchored facts before scoring the relation in %s", async modality => {
+    const version = { profile: "r3-material-proof-v2" };
+    const cases = [
+      { row: input(1, "café com 2 g de açúcar; pudim", modality), measured: "café", sibling: "pudim" },
+      { row: input(2, "pudim; café com 2 g de açúcar", modality), measured: "café", sibling: "pudim" },
+      { row: input(3, "café; pudim com 2 g de açúcar", modality), measured: "pudim", sibling: "café" },
+    ];
+    const labels = cases.map(({ row: { id, text }, measured, sibling }) => ({ id, facts: [
+      { kind: "ingredient-measured", scope: at(text, measured + " com 2 g de açúcar"),
+        owner: { name: at(text, measured), nameHint: measured === "café" ? "cafe" : measured, whole: { status: "absent" } },
+        ingredient: at(text, "açúcar"), amount: { value: 2, unit: "g", measure: at(text, "2 g") } },
+      { kind: "independent-sibling", scope: at(text, sibling),
+        owner: { name: at(text, sibling), nameHint: sibling === "café" ? "cafe" : sibling, whole: { status: "absent" } } },
+    ] }));
+    const projected = prepareUnquantifiedMaterialProofInputs(seal(cases.map(c => c.row), [], labels, version));
+    const captured = await Promise.all(projected.inputs.map(async ({ id, ...req }) => ({ id,
+      result: await diagnoseFoodMaterialUnquantifiedIncrements({
+        ...req, lexiconRevision: projected.lexiconRevision, locale: "pt-BR", ownerUserId: null,
+        now: new Date("2026-11-25T00:00:00Z"),
+      }, { load: async () => snapshot }) })));
+    const packet = seal(cases.map(c => c.row), captured, labels, version);
+    expect(compareSealedUnquantifiedMaterialProof(packet).totals).toEqual({
+      verified: 6, abstained: 0, mismatch: 0, missing: 0, duplicate: 0, extra: 0,
+    });
+     const minimum = { split: "holdout", modality, kind: "ingredient-measured",
+      families: 1, preserve: 1, change: 1 } as const;
+    const left = cases[0].row.id;
+    const plan = json({
+      version: 1, manifestSha256: packet.pinnedManifestSha256, projectionSha256: digest(json(projected)),
+      excludedFamilies: [], minima: [minimum], pairs: [
+        { members: [left, cases[1].row.id], kind: minimum.kind, expectation: "preserve" },
+        { members: [left, cases[2].row.id], kind: minimum.kind, expectation: "change" },
+      ],
+    });
+    const pinnedPlanSha256 = digest(plan), aligned = [[0, 0], [1, 1]];
+    const alignment = json({ version: 1, planSha256: pinnedPlanSha256, pairs: [
+      { aligned, changeValueAt: null }, { aligned, changeValueAt: 0 },
+    ] });
+    expect(compareSealedUnquantifiedMaterialPairs(packet, {
+      plan, pinnedPlanSha256, alignment, pinnedAlignmentSha256: digest(alignment),
+      requiredCells: [minimum], protocolExcludedFamilies: [],
+    }).pairStrata).toMatchObject({
+      ["holdout/" + modality + "/ingredient-measured/preserve"]: { pass: 1 },
+      ["holdout/" + modality + "/ingredient-measured/change"]: { "reference-invalid": 1 },
+    });
+  });
+});

@@ -952,3 +952,18 @@ negação local e irmão independente ainda podem ser fatos acompanhados em
 pares válidos, mas não ganham crédito como contrastes autônomos de valor.
 Uma lista vazia não valida o alinhamento, as referências individuais ou os
 resultados. Os pisos do pré-registro permanecem inalterados.
+
+### Transferência explícita de vínculo entre dois alimentos (diagnóstico)
+
+As frases públicas de café e pudim exercitam o produtor R3 V2 e o oráculo
+selado em texto e em transcrição sintética. A reordenação preserva o dono
+do açúcar; a transferência literal de 2 g de açúcar do café para o pudim
+preserva a quantidade e é inválida como contraste de valor.
+
+O auxiliar isolado de projeções compara a transferência por papéis: o fato
+com ingrediente e o irmão sem ingrediente trocam os dois donos originais,
+sem mudar ingrediente, valor, unidade, estado ou os demais fatos. A medida
+do alimento inteiro segue o dono original, não o papel no par. Cada membro
+observado precisa coincidir com sua própria referência. O contrato
+de alinhamento selado e o pré-voo não aceitam esse contraste de vínculo
+neste recorte; os controles do auxiliar não dão crédito no estudo A3.
