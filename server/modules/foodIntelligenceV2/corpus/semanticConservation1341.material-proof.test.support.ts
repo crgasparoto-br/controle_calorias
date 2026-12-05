@@ -795,23 +795,25 @@ export function compareSealedUnquantifiedMaterialProof(config: SealedMaterialPro
 
 const planningKind = z.enum(["ingredient-measured", "negation-local", "pending-increment", "independent-sibling"]);
 const planningPolarity = z.enum(["preserve", "change"]);
+const planningMinima = z.array(z.strictObject({
+  split, modality, kind: planningKind,
+  families: z.number().int().min(1).max(maxCases),
+  preserve: z.number().int().min(1).max(maxCases),
+  change: z.number().int().min(1).max(maxCases),
+})).min(1).max(16);
 const planningWire = z.strictObject({
   version: z.literal(1),
   manifestSha256: digest,
   projectionSha256: digest,
   excludedFamilies: z.array(id).max(maxCases),
-  minima: z.array(z.strictObject({
-    split, modality, kind: planningKind,
-    families: z.number().int().min(1).max(maxCases),
-    preserve: z.number().int().min(1).max(maxCases),
-    change: z.number().int().min(1).max(maxCases),
-  })).min(1).max(16),
+  minima: planningMinima,
   pairs: z.array(z.strictObject({
     members: z.tuple([id, id]), kind: planningKind, expectation: planningPolarity,
   })).max(maxCases * 4),
 });
 
 type PlanningCell = Pick<Input, "split" | "modality"> & { kind: Fact["kind"] };
+type PlanningMinimum = z.infer<typeof planningMinima>[number];
 const planningKey = ({ split, modality, kind }: PlanningCell) => [split, modality, kind].join("/");
 const rowCell = (row: Input, kind: Fact["kind"]) => planningKey({ ...row, kind });
 const sha256 = (value: Uint8Array) => createHash("sha256").update(value).digest("hex");
@@ -821,7 +823,8 @@ export function preflightProspectiveMaterialProof(
   config: MaterialProofReference & {
     plan: Uint8Array;
     pinnedPlanSha256: string;
-    requiredCells: readonly PlanningCell[];
+    // Supply these floors from the independent protocol, not from the candidate plan.
+    requiredCells: readonly PlanningMinimum[];
   },
   selected: Profile,
 ) {
@@ -832,10 +835,19 @@ export function preflightProspectiveMaterialProof(
   if (plan.manifestSha256 !== config.pinnedManifestSha256) fail("plan-manifest");
   const { inputs, manifest } = inputsFor(config, selected);
   verifyComparatorCheckout(manifest, config.comparatorCheckoutSha);
-  const required = new Set(config.requiredCells.map(planningKey));
+  const requiredRows = planningMinima.safeParse(config.requiredCells);
+  if (!requiredRows.success) return fail("plan-required-cells");
+  const required = new Map(requiredRows.data.map(cell => [planningKey(cell), cell]));
   const declared = new Set(plan.minima.map(planningKey));
-  if (!required.size || required.size !== config.requiredCells.length || declared.size !== plan.minima.length
-      || required.size !== declared.size || [...required].some(cell => !declared.has(cell))) fail("plan-required-cells");
+  if (required.size !== requiredRows.data.length || declared.size !== plan.minima.length
+      || required.size !== declared.size) fail("plan-required-cells");
+  for (const minimum of plan.minima) {
+    const floor = required.get(planningKey(minimum));
+    if (!floor) return fail("plan-required-cells");
+    if (minimum.families < floor.families || minimum.preserve < floor.preserve || minimum.change < floor.change) {
+      fail("plan-below-required-minimum");
+    }
+  }
   const labels = labelsFor(manifest, inputs, lexicalRolesFor(config.lexiconSnapshot), config.labels);
   const projection = Buffer.from(JSON.stringify(prepareMaterialProofInputsFor(config, selected)));
   pin(projection, plan.projectionSha256, "plan-projection");

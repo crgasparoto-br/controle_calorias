@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import { compareSealedMaterialProof, preflightMaterialProofReference, preflightProspectiveMaterialProof, prepareMaterialProofInputs } from "./semanticConservation1341.material-proof.test.support";
+import { compareSealedMaterialProof, preflightMaterialProofReference, preflightProspectiveMaterialProof, prepareMaterialProofInputs, prepareUnquantifiedMaterialProofInputs } from "./semanticConservation1341.material-proof.test.support";
 
 const pin = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 const json = (value: unknown) => Buffer.from(JSON.stringify(value));
@@ -24,11 +24,12 @@ function fixture() {
   return { inputs, labels: { nonce: "b".repeat(64), rows: inputs.map(({ id }) => ({ id, facts: facts() })) },
     lexicon: [] as Record<string, unknown>[] };
 }
-function seal(data = fixture()) {
+type ProofProfile = Parameters<typeof preflightProspectiveMaterialProof>[1];
+function seal(data = fixture(), profile: ProofProfile = "r3-material-proof-v1") {
   const inputs = json(data.inputs), labels = json(data.labels), lexiconSnapshot = json(data.lexicon);
   const parserCheckoutSha = "c".repeat(40), comparatorCheckoutSha = "d".repeat(40);
   const adrSha256 = "e".repeat(64), lockfileSha256 = "f".repeat(64);
-  const manifest = json({ profile: "r3-material-proof-v1", schemaVersion: 1, studyId: "9".repeat(32),
+  const manifest = json({ profile, schemaVersion: 1, studyId: "9".repeat(32),
     parserSha: parserCheckoutSha, comparatorSha: comparatorCheckoutSha, adrSha256, lockfileSha256,
     lexiconRevision: "public-preflight-sample", lexiconSha256: pin(lexiconSnapshot),
     inputsSha256: pin(inputs), labelsSha256: pin(labels), caseCount: data.inputs.length });
@@ -105,7 +106,7 @@ describe("custodian reference preflight without a capture", () => {
 
 describe("prospective planning with public R3 fixtures only", () => {
   const caseId = (n: number) => n.toString().repeat(32);
-  function setup() {
+  function setup(profile: ProofProfile = "r3-material-proof-v1") {
     const data = fixture();
     for (const n of [3, 4]) {
       const row = { ...data.inputs[0], id: caseId(n) };
@@ -118,10 +119,11 @@ describe("prospective planning with public R3 fixtures only", () => {
       data.inputs.push(row);
       data.labels.rows.push({ id: row.id, facts: gold });
     }
-    const config = seal(data);
+    const config = seal(data, profile);
+    const prepare = profile === "r3-material-proof-v1" ? prepareMaterialProofInputs : prepareUnquantifiedMaterialProofInputs;
     const plan = {
       version: 1, manifestSha256: config.pinnedManifestSha256,
-      projectionSha256: pin(json(prepareMaterialProofInputs(config))),
+      projectionSha256: pin(json(prepare(config))),
       excludedFamilies: [] as string[],
       minima: [{ split: "calibration", modality: "text", kind: "ingredient-measured", families: 1, preserve: 1, change: 1 }],
       pairs: [
@@ -129,13 +131,14 @@ describe("prospective planning with public R3 fixtures only", () => {
         { members: [caseId(1), caseId(4)], kind: "ingredient-measured", expectation: "change" },
       ],
     };
-    return { plan, config };
+    return { plan, config, profile };
   }
-  const requiredCells = [{ split: "calibration", modality: "text", kind: "ingredient-measured" }] as const;
+  const requiredCells = [{ split: "calibration", modality: "text", kind: "ingredient-measured",
+    families: 1, preserve: 1, change: 1 }] as const;
   type Required = Parameters<typeof preflightProspectiveMaterialProof>[0]["requiredCells"];
-  const run = ({ plan, config }: ReturnType<typeof setup>, required: Required = requiredCells) => {
+  const run = ({ plan, config, profile }: ReturnType<typeof setup>, required: Required = requiredCells) => {
     const bytes = json(plan);
-    return preflightProspectiveMaterialProof({ ...config, plan: bytes, pinnedPlanSha256: pin(bytes), requiredCells: required }, "r3-material-proof-v1");
+    return preflightProspectiveMaterialProof({ ...config, plan: bytes, pinnedPlanSha256: pin(bytes), requiredCells: required }, profile);
   };
   it("commits projected bytes and verifies one family; reveals no labels or member IDs", () => {
     const v = setup(), result = run(v);
@@ -152,6 +155,23 @@ describe("prospective planning with public R3 fixtures only", () => {
     expect(result.checkedPairDeclarations).toBe(4);
     expect(result).not.toHaveProperty("checkedPairs");
   });
+  const floorCases = (["r3-material-proof-v1", "r3-material-proof-v2"] as const).flatMap(profile =>
+    (["families", "preserve", "change"] as const).map(floor => ({ profile, floor })));
+  it.each(floorCases)("rejects repinning $profile below the independent $floor floor", ({ profile, floor }) => {
+    const v = setup(profile);
+    expect(run(v).checkedCells).toBe(1);
+    const trusted = [{ ...requiredCells[0], [floor]: 2 }];
+    v.plan.minima[0][floor] = 2;
+    expect(() => run(v, trusted)).toThrow(floor === "families" ? "plan-family-minimum" : "plan-pair-minimum");
+    v.plan.minima[0][floor] = 1;
+    // Rehashing a weaker plan cannot make its own minimum authoritative.
+    expect(() => run(v, trusted)).toThrow("plan-below-required-minimum");
+  });
+
+  it.each([0, -1, 1.5, NaN])("rejects invalid independent minima: %s", families => {
+    expect(() => run(setup(), [{ ...requiredCells[0], families }])).toThrow("plan-required-cells");
+  });
+
   it("fails if pair polarity, declared cell, independent families, or exact projection are replaced", () => {
     const a = setup(); a.plan.pairs[1].expectation = "preserve";
     expect(() => run(a)).toThrow("plan-pair-minimum");
