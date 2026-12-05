@@ -930,8 +930,13 @@ Cada membro deve comprovar todos os fatos declarados no escopo avaliado,
 incluindo os irmãos. Omissão, duplicata, evidência estranha ao escopo
 rotulado ou fato incompatível impedem um resultado favorável. O comparador
 reporta por estrato e ordinal, sem despejar conteúdo, rótulos ou IDs. O
-contraste inicial compara a mudança de valor de uma única medida explícita
-de ingrediente. A direção é conferida contra as duas referências; duas
+contraste compara a mudança de valor de uma única medida explícita de
+ingrediente ou de um incremento com quantidade literal e sem atribuição.
+Nesse segundo caso, as duas ocorrências permanecem pendentes e sem dono,
+e a unidade não muda. Um incremento indefinido pode ser preservado sem
+quantidade, mas não recebe crédito como contraste de valor. As duas
+formas não devem ser somadas como se fossem a mesma evidência no estudo.
+A direção é conferida contra as duas referências; duas
 saídas igualmente erradas não demonstram preservação. Donos e ingredientes
 são comparados a partir do literal de origem em NFC, sem distinguir
 maiúsculas, mas preservando diacríticos. Equivalências que exijam aliases

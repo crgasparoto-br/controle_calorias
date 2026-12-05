@@ -850,6 +850,64 @@ describe("sealed v2 evidence for an indefinite increment", () => {
       ? ["reference-invalid", "pass"] : ["pass", "reference-invalid"]);
   });
 
+  it.each(["text", "audio_transcript"] as const)(
+    "scores explicit unattached change and preserves indefinite absence within %s",
+    async modality => {
+      const reordered = publicText.split("; ").reverse().join("; ");
+      const changed = publicText.replace("MAIS 4 fatias", "MAIS 3 fatias");
+      const rows = [input(1, publicText, modality), input(2, reordered, modality), input(3, changed, modality)];
+      const gold = rows.map(row => {
+        const facts = authoredFacts(row.text.replace("MAIS 3 fatias", "MAIS 4 fatias"));
+        if (row === rows[2] && facts[2].amount) facts[2].amount.value = 3;
+        return { id: row.id, facts: [...facts, {
+          kind: "pending-increment", scope: at(row.text, "mais um pouco"),
+          operator: at(row.text, "mais", at(row.text, "mais um pouco").start), amount: null,
+        }] };
+      });
+      const projected = prepareUnquantifiedMaterialProofInputs(seal(rows, [], gold, version));
+      const captured = await Promise.all(projected.inputs.map(async ({ id, ...req }) => ({ id,
+        result: await diagnoseFoodMaterialUnquantifiedIncrements({
+          ...req, lexiconRevision: projected.lexiconRevision, locale: "pt-BR", ownerUserId: null,
+          now: new Date("2026-11-25T00:00:00Z"),
+        }, { load: async () => snapshot }) })));
+      const packet = seal(rows, captured, gold, version);
+      const requiredCells = [{ split: "holdout", modality, kind: "pending-increment",
+        families: 1, preserve: 1, change: 1 }] as const;
+      const plan = json({ version: 1, manifestSha256: packet.pinnedManifestSha256, projectionSha256: digest(json(projected)),
+        excludedFamilies: [], minima: requiredCells, pairs: [
+          { members: [rows[0].id, rows[1].id], kind: "pending-increment", expectation: "preserve" },
+          { members: [rows[0].id, rows[2].id], kind: "pending-increment", expectation: "change" },
+        ] });
+      const pinnedPlanSha256 = digest(plan), aligned = [[0, 0], [1, 1], [2, 2], [3, 3], [4, 4]];
+      const bind = (changeValueAt: number) => {
+        const alignment = json({ version: 1, planSha256: pinnedPlanSha256, pairs: [
+          { aligned, changeValueAt: null }, { aligned, changeValueAt },
+        ] });
+        return { plan, pinnedPlanSha256, alignment, pinnedAlignmentSha256: digest(alignment),
+          requiredCells, protocolExcludedFamilies: [] };
+      };
+      const report = compareSealedUnquantifiedMaterialPairs(packet, bind(2));
+      expect(report.totals).toMatchObject({ abstained: 6, missing: 0, mismatch: 0 });
+      expect(report.pairStrata).toEqual({
+        ["holdout/" + modality + "/pending-increment/preserve"]: { pass: 1 },
+        ["holdout/" + modality + "/pending-increment/change"]: { pass: 1 },
+      });
+
+      const indefiniteSelected = compareSealedUnquantifiedMaterialPairs(seal(rows, captured, gold, version), bind(4));
+      expect(indefiniteSelected.pairResults?.map(row => row.result)).toEqual(["pass", "reference-invalid"]);
+
+      const fabricated = structuredClone(captured), target = fabricated[1].result;
+      if (!("affected" in target)) throw new Error("pending fixture without typed affected rows");
+      const pending = target.affected.find(row => row.pendingObservation?.materialClaims[0]?.kind === "increment" &&
+        row.pendingObservation.materialClaims[0].unresolvedAmount !== null)?.pendingObservation;
+      if (!pending) throw new Error("pending fixture without literal amount");
+      pending.identityHints.foodName = "pão";
+      const fabricatedPacket = seal(rows, fabricated, gold, version);
+      expect(() => compareSealedUnquantifiedMaterialPairs(fabricatedPacket, bind(2))).toThrow(/^c1b-r3-material-proof:/u);
+      expect(fabricatedPacket.readLabels).not.toHaveBeenCalled();
+    },
+  );
+
   it("scores the operator, null measure and explicit sibling evidence independently", async () => {
     const out = await run();
     const packet = seal(entries, out, labels, version);
