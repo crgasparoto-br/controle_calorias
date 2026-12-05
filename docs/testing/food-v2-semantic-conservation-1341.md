@@ -907,3 +907,25 @@ Este recorte não abre a reserva, não congela o P0, não encerra F34, #1341 ou
 `linguisticClarificationEvidence.test.ts` e
 `corpus/semanticConservation1341.clarification-evidence.test.ts` são fixtures
 autoriais públicas do repositório, sem provedor de IA, base ou dados reais.
+
+### Comparação selada de pares (diagnóstico R3 V2)
+
+O diagnóstico por pares reutiliza a captura e o comparador de escopos do
+perfil `r3-material-proof-v2`. O avaliador recebe o plano e um alinhamento
+de ocorrências com compromissos independentes do pré-registro. O alinhamento
+vincula o SHA-256 do plano e identifica os fatos pelos índices da referência
+fixada, não pelos IDs do parser nem por offsets idênticos em frases
+diferentes. Plano, recibo, projeção e alinhamento são confrontados antes de
+ler a referência; o formato do recibo não muda.
+
+Cada membro deve comprovar todos os fatos declarados no escopo avaliado,
+incluindo os irmãos. Omissão, duplicata, evidência estranha ao escopo
+rotulado ou fato incompatível impedem um resultado favorável. O comparador
+reporta por estrato e ordinal, sem despejar conteúdo, rótulos ou IDs. O
+contraste inicial compara a mudança de valor de uma única medida explícita
+de ingrediente. A direção é conferida contra as duas referências; duas
+saídas igualmente erradas não demonstram preservação. A comparação atual
+é entre casos da mesma modalidade, partição e família. Não evidencia
+equivalência texto/transcrição, persistência, custódia oficial, autorização
+da reserva ou aceite do A3. Contagem de declarações no pré-voo não é
+contagem de resultados.
