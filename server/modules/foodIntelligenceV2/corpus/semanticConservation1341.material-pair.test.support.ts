@@ -54,11 +54,13 @@ function isOwnerTransfer(
     a.state !== "verified" || b.state !== "verified" ||
     !a.ingredient || !a.unit || a.value === null || !Number.isFinite(a.value) || a.value <= 0 ||
     b.ingredient !== null || b.value !== null || b.unit !== null) return false;
-  // The role-aligned pair switches which of the same two foods owns the
-  // ingredient. All other fields, including amount and unit, stay fixed.
-  return right.get(measured)?.owner === b.owner && right.get(sibling)?.owner === a.owner &&
-    changes.length === 2 && changes.every(({ occurrence, field }) =>
-      field === "owner" && (occurrence === measured || occurrence === sibling));
+  // The ingredient's fields follow the measured role, but each whole-food
+  // measurement follows its food identity, even when that food changes role.
+  const nextMeasured = right.get(measured), nextSibling = right.get(sibling);
+  return nextMeasured?.owner === b.owner && nextSibling?.owner === a.owner &&
+    nextMeasured.whole === b.whole && nextSibling.whole === a.whole &&
+    changes.every(({ occurrence, field }) =>
+      (occurrence === measured || occurrence === sibling) && (field === "owner" || field === "whole"));
 }
 
 export function evaluateMaterialPair(

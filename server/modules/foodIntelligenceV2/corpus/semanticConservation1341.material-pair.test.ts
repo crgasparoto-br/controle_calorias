@@ -72,6 +72,23 @@ describe("test-only transfer of a measured ingredient", () => {
     }
   });
 
+  it.each([
+    [false, "pass"], [true, "pass"], [false, "reference-invalid"], [true, "reference-invalid"],
+    [false, "member-mismatch"], [true, "member-mismatch"],
+  ] as const)("preserves whole-food measures by owner (reverse: %s, result: %s)", (reversed, outcome) => {
+    const a = { ...coffee, whole: '["exact",1,"copo"]' };
+    const b = { ...sibling, whole: '["exact",2,"fatia"]' };
+    const original = [a, b];
+    const correctlyMoved = [{ ...a, owner: b.owner, whole: b.whole }, { ...b, owner: a.owner, whole: a.whole }];
+    const draggedWithRole = [{ ...a, owner: b.owner }, { ...b, owner: a.owner }];
+    const before = { complete: true, expected: original, observed: original };
+    const after = { complete: true, expected: correctlyMoved, observed: correctlyMoved };
+    const wrong = { complete: true, expected: draggedWithRole, observed: draggedWithRole };
+    const target = outcome === "pass" ? after : outcome === "reference-invalid" ? wrong
+      : { ...after, observed: draggedWithRole };
+    expect(evaluateMaterialPair(reversed ? target : before, reversed ? before : target, transfer)).toBe(outcome);
+  });
+
   it("rejects reusing one role and losing a member's observation", () => {
     expect(evaluateMaterialPair(member(first), member(moved), { ...transfer, sibling: transfer.measured }))
       .toBe("reference-invalid");

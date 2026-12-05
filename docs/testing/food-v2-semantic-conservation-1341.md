@@ -962,7 +962,8 @@ preserva a quantidade e é inválida como contraste de valor.
 
 O auxiliar isolado de projeções compara a transferência por papéis: o fato
 com ingrediente e o irmão sem ingrediente trocam os dois donos originais,
-sem mudar ingrediente, valor, unidade, estado ou os demais fatos. Cada
-membro observado precisa coincidir com sua própria referência. O contrato
+sem mudar ingrediente, valor, unidade, estado ou os demais fatos. A medida
+do alimento inteiro segue o dono original, não o papel no par. Cada membro
+observado precisa coincidir com sua própria referência. O contrato
 de alinhamento selado e o pré-voo não aceitam esse contraste de vínculo
 neste recorte; os controles do auxiliar não dão crédito no estudo A3.
