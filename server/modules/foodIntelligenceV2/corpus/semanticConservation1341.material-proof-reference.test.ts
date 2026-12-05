@@ -136,9 +136,11 @@ describe("prospective planning with public R3 fixtures only", () => {
   const requiredCells = [{ split: "calibration", modality: "text", kind: "ingredient-measured",
     families: 1, preserve: 1, change: 1 }] as const;
   type Required = Parameters<typeof preflightProspectiveMaterialProof>[0]["requiredCells"];
-  const run = ({ plan, config, profile }: ReturnType<typeof setup>, required: Required = requiredCells) => {
+  const run = ({ plan, config, profile }: ReturnType<typeof setup>, required: Required = requiredCells,
+    protocolExcludedFamilies: readonly string[] = []) => {
     const bytes = json(plan);
-    return preflightProspectiveMaterialProof({ ...config, plan: bytes, pinnedPlanSha256: pin(bytes), requiredCells: required }, profile);
+    return preflightProspectiveMaterialProof({ ...config, plan: bytes, pinnedPlanSha256: pin(bytes),
+      requiredCells: required, protocolExcludedFamilies }, profile);
   };
   it("commits projected bytes and verifies one family; reveals no labels or member IDs", () => {
     const v = setup(), result = run(v);
@@ -170,6 +172,33 @@ describe("prospective planning with public R3 fixtures only", () => {
 
   it.each([0, -1, 1.5, NaN])("rejects invalid independent minima: %s", families => {
     expect(() => run(setup(), [{ ...requiredCells[0], families }])).toThrow("plan-required-cells");
+  });
+
+  it.each(["r3-material-proof-v1", "r3-material-proof-v2"] as const)(
+    "rejects a repinned %s plan that omits a previously used family", profile => {
+      const v = setup(profile);
+      const seen = "a".repeat(32);
+      // Repinning the candidate with exclusions empty cannot clear the independent record.
+      expect(() => run(v, requiredCells, [seen])).toThrow("plan-exclusion-omitted");
+      v.plan.excludedFamilies = [seen];
+      expect(() => run(v, requiredCells, [seen])).toThrow("plan-excluded-family");
+    },
+  );
+
+  it("requires all independent exclusions even if the omitted family is absent from the inputs", () => {
+    const v = setup();
+    const excluded = ["b".repeat(32), "c".repeat(32)];
+    v.plan.excludedFamilies = [excluded[1], "d".repeat(32)];
+    expect(() => run(v, requiredCells, excluded)).toThrow("plan-exclusion-omitted");
+    v.plan.excludedFamilies.push(excluded[0]);
+    expect(run(v, requiredCells, excluded).checkedCells).toBe(1);
+  });
+
+  it("rejects a malformed or duplicate independent exclusion inventory", () => {
+    const v = setup();
+    expect(() => run(v, requiredCells, ["not-a-family-id"])).toThrow("plan-required-exclusions");
+    const seen = "b".repeat(32);
+    expect(() => run(v, requiredCells, [seen, seen])).toThrow("plan-required-exclusions");
   });
 
   it("fails if pair polarity, declared cell, independent families, or exact projection are replaced", () => {

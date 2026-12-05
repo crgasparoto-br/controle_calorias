@@ -801,11 +801,12 @@ const planningMinima = z.array(z.strictObject({
   preserve: z.number().int().min(1).max(maxCases),
   change: z.number().int().min(1).max(maxCases),
 })).min(1).max(16);
+const planningExcludedFamilies = z.array(id).max(maxCases);
 const planningWire = z.strictObject({
   version: z.literal(1),
   manifestSha256: digest,
   projectionSha256: digest,
-  excludedFamilies: z.array(id).max(maxCases),
+  excludedFamilies: planningExcludedFamilies,
   minima: planningMinima,
   pairs: z.array(z.strictObject({
     members: z.tuple([id, id]), kind: planningKind, expectation: planningPolarity,
@@ -823,8 +824,9 @@ export function preflightProspectiveMaterialProof(
   config: MaterialProofReference & {
     plan: Uint8Array;
     pinnedPlanSha256: string;
-    // Supply these floors from the independent protocol, not from the candidate plan.
+    // Supply these commitments from the independent protocol, not from the candidate plan.
     requiredCells: readonly PlanningMinimum[];
+    protocolExcludedFamilies: readonly string[];
   },
   selected: Profile,
 ) {
@@ -848,11 +850,16 @@ export function preflightProspectiveMaterialProof(
       fail("plan-below-required-minimum");
     }
   }
+  const excluded = new Set(plan.excludedFamilies);
+  if (excluded.size !== plan.excludedFamilies.length) fail("plan-duplicate-exclusion");
+  const prior = planningExcludedFamilies.safeParse(config.protocolExcludedFamilies);
+  if (!prior.success || new Set(prior.data).size !== prior.data.length) return fail("plan-required-exclusions");
+  if (prior.data.some(group => !excluded.has(group))) fail("plan-exclusion-omitted");
+  if ([...inputs.values()].some(row => excluded.has(row.semanticGroup))) fail("plan-excluded-family");
+
   const labels = labelsFor(manifest, inputs, lexicalRolesFor(config.lexiconSnapshot), config.labels);
   const projection = Buffer.from(JSON.stringify(prepareMaterialProofInputsFor(config, selected)));
   pin(projection, plan.projectionSha256, "plan-projection");
-  const excluded = new Set(plan.excludedFamilies);
-  if (excluded.size !== plan.excludedFamilies.length) fail("plan-duplicate-exclusion");
   const familyCells = new Map<string, Set<string>>();
   const pairCells = new Map<string, Set<string>>();
   const register = (cells: Map<string, Set<string>>, cell: string, group: string) => {
@@ -861,7 +868,6 @@ export function preflightProspectiveMaterialProof(
     cells.set(cell, groups);
   };
   for (const [caseId, row] of inputs) {
-    if (excluded.has(row.semanticGroup)) fail("plan-excluded-family");
     for (const entry of labels.get(caseId)!.facts) register(familyCells, rowCell(row, entry.kind), row.semanticGroup);
   }
   const used = new Set<string>();
