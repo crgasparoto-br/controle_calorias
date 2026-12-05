@@ -1061,9 +1061,15 @@ export function preflightProspectiveMaterialProof(
   pin(projection, plan.projectionSha256, "plan-projection");
   const labels = labelsFor(manifest, inputs, lexicalRolesFor(config.lexiconSnapshot), config.labels);
   validatePlanningLabels(plan, inputs, labels);
+  // The aligned evaluator uses the same predicate. This is only a type-level
+  // limitation, not proof that individual references or alignments are valid.
+  const unsupportedValueContrastKinds = [...new Set(plan.pairs
+    .filter(pair => pair.expectation === "change" && !supportsValueContrast(pair.kind))
+    .map(pair => pair.kind))].sort();
   // Counts of declarations, not physical pairs or semantic outcomes.
   return { status: "diagnostic-planning-only" as const, manifestSha256: plan.manifestSha256,
-    planSha256: config.pinnedPlanSha256, projectionSha256: plan.projectionSha256, ...counts };
+    planSha256: config.pinnedPlanSha256, projectionSha256: plan.projectionSha256, ...counts,
+    unsupportedValueContrastKinds };
 }
 
 function verifyReceiptBytes<T extends {

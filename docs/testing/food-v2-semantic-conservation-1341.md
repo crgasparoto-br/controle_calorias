@@ -945,3 +945,10 @@ ou troca de grafia não são inferidas por este diagnóstico. A comparação atu
 equivalência texto/transcrição, persistência, custódia oficial, autorização
 da reserva ou aceite do A3. Contagem de declarações no pré-voo não é
 contagem de resultados.
+
+O pré-voo lista em `unsupportedValueContrastKinds` os tipos declarados para
+mudança de valor que o alinhamento atual não aceita. Essa lista é diagnóstica:
+negação local e irmão independente ainda podem ser fatos acompanhados em
+pares válidos, mas não ganham crédito como contrastes autônomos de valor.
+Uma lista vazia não valida o alinhamento, as referências individuais ou os
+resultados. Os pisos do pré-registro permanecem inalterados.

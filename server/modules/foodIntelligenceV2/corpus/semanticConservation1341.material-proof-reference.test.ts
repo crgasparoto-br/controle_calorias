@@ -145,7 +145,8 @@ describe("prospective planning with public R3 fixtures only", () => {
   it("commits projected bytes and verifies one family; reveals no labels or member IDs", () => {
     const v = setup(), result = run(v);
     expect(result).toEqual({ status: "diagnostic-planning-only", manifestSha256: v.plan.manifestSha256,
-      planSha256: pin(json(v.plan)), projectionSha256: v.plan.projectionSha256, checkedCells: 1, checkedPairDeclarations: 2 });
+      planSha256: pin(json(v.plan)), projectionSha256: v.plan.projectionSha256, checkedCells: 1, checkedPairDeclarations: 2,
+      unsupportedValueContrastKinds: [] });
   });
   it("reports declarations by fact kind, not unique physical pairs or actual equivalence", () => {
     const v = setup();
@@ -155,6 +156,7 @@ describe("prospective planning with public R3 fixtures only", () => {
     // The two physical pairs each occur in two declared cells; this does not
     // assert the declared change to the sibling actually occurred.
     expect(result.checkedPairDeclarations).toBe(4);
+    expect(result.unsupportedValueContrastKinds).toEqual(["independent-sibling"]);
     expect(result).not.toHaveProperty("checkedPairs");
   });
   const floorCases = (["r3-material-proof-v1", "r3-material-proof-v2"] as const).flatMap(profile =>
