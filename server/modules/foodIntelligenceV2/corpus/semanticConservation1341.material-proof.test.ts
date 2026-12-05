@@ -730,7 +730,9 @@ describe("sealed v2 evidence for an indefinite increment", () => {
     const alignment = json({ version: 1, planSha256: pinnedPlanSha256, pairs: [
       { aligned, changeValueAt: null }, { aligned, changeValueAt: 0 },
     ] });
-    const binding = { plan, pinnedPlanSha256, alignment, pinnedAlignmentSha256: digest(alignment) };
+    const binding = { plan, pinnedPlanSha256, alignment, pinnedAlignmentSha256: digest(alignment),
+      requiredCells: [{ split: "holdout", modality: "text", kind: "ingredient-measured",
+        families: 1, preserve: 1, change: 1 }] as const, protocolExcludedFamilies: [] };
     expect(() => compareSealedUnquantifiedMaterialPairs(packet, { ...binding,
       pinnedAlignmentSha256: "f".repeat(64) })).toThrow("pair-alignment-digest");
     expect(packet.readLabels).not.toHaveBeenCalled();
@@ -740,6 +742,34 @@ describe("sealed v2 evidence for an indefinite increment", () => {
         "holdout/text/ingredient-measured/change": { pass: 1 } },
     });
     expect(packet.readLabels).toHaveBeenCalledTimes(1);
+
+    // Audit A-002: re-pinning a captured plan with the same manifest is
+    // not evidence that exclusions, cells or floors are eligible.
+    const malicious = [
+      { descriptor: { ...descriptors, excludedFamilies: [rows[0].semanticGroup] }, why: "plan-excluded-family" },
+      { descriptor: { ...descriptors, minima: [{ ...descriptors.minima[0], modality: "audio_transcript" }] },
+        floor: [{ ...binding.requiredCells[0], modality: "audio_transcript" as const }], why: "plan-pair-unregistered" },
+      { descriptor: { ...descriptors, minima: [{ ...descriptors.minima[0], families: 2 }] }, why: "plan-family-minimum" },
+    ];
+    for (const { descriptor, why, floor } of malicious) {
+      const packet = seal(rows, captured, gold, version);
+      const plan = json(descriptor), pinnedPlanSha256 = digest(plan);
+      const repinned = json({ ...JSON.parse(alignment.toString()), planSha256: pinnedPlanSha256 });
+      expect(() => compareSealedUnquantifiedMaterialPairs(packet, { ...binding, plan, pinnedPlanSha256,
+        requiredCells: floor ?? binding.requiredCells,
+        alignment: repinned, pinnedAlignmentSha256: digest(repinned) })).toThrow(why);
+      expect(packet.readLabels).not.toHaveBeenCalled();
+    }
+
+    // Audit A-003: impossible index reuse is visible without opening labels.
+    const badIndices = [[0, 0], [1, 0], [2, 2], [3, 3], [4, 4]];
+    const duplicate = json({ version: 1, planSha256: pinnedPlanSha256, pairs: [
+      { aligned: badIndices, changeValueAt: null }, { aligned: badIndices, changeValueAt: 0 },
+    ] });
+    const unopened = seal(rows, captured, gold, version);
+    expect(() => compareSealedUnquantifiedMaterialPairs(unopened, { ...binding,
+      alignment: duplicate, pinnedAlignmentSha256: digest(duplicate) })).toThrow("pair-alignment-one-to-one");
+    expect(unopened.readLabels).not.toHaveBeenCalled();
 
     const damaged = structuredClone(captured);
     const target = damaged[1].result;
@@ -753,6 +783,54 @@ describe("sealed v2 evidence for an indefinite increment", () => {
       pairStrata: { "holdout/text/ingredient-measured/preserve": { "member-unproved": 1 },
         "holdout/text/ingredient-measured/change": { pass: 1 } },
     });
+  });
+
+  it.each([
+    ["owner", "preserve"], ["owner", "change"], ["ingredient", "preserve"], ["ingredient", "change"],
+  ] as const)("does not conflate distinct %s literals in a %s pair", async (field, relation) => {
+    const variants = [0, 1, 2].map(i => {
+      const substituted = i === (relation === "preserve" ? 1 : 2) ? "maca" : "maçã";
+      const owner = field === "owner" ? substituted : "pera";
+      const ingredient = field === "ingredient" ? substituted : "cravo";
+      const value = i === 2 ? 4 : 2;
+      const clause = owner + " com " + value + " g de " + ingredient;
+      const text = i === 1 ? "figos; " + clause : clause + "; figos";
+      const scope = at(text, clause);
+      const row = input(i + 1, text);
+      return { row, facts: [
+        { kind: "ingredient-measured", scope, owner: { name: at(text, owner, scope.start),
+          nameHint: owner.normalize("NFD").replace(/\p{M}/gu, ""), whole: { status: "absent" } },
+          ingredient: at(text, ingredient, scope.start),
+          amount: { value, unit: "g", measure: at(text, value + " g", scope.start) } },
+        { kind: "independent-sibling", scope: at(text, "figos"),
+          owner: { name: at(text, "figos"), nameHint: "figos", whole: { status: "absent" } } },
+      ] };
+    });
+    const rows = variants.map(v => v.row), gold = variants.map(v => ({ id: v.row.id, facts: v.facts }));
+    const blank = seal(rows, [], gold, version, []);
+    const projected = prepareUnquantifiedMaterialProofInputs(blank);
+    const captured = await Promise.all(projected.inputs.map(async ({ id, ...req }) => ({ id,
+      result: await diagnoseFoodMaterialUnquantifiedIncrements({
+        ...req, lexiconRevision: projected.lexiconRevision, locale: "pt-BR", ownerUserId: null,
+        now: new Date("2026-11-25T00:00:00Z"),
+      }, { load: async () => [] }) })));
+    const packet = seal(rows, captured, gold, version, []);
+    const requiredCells = [{ split: "holdout", modality: "text", kind: "ingredient-measured",
+      families: 1, preserve: 1, change: 1 }] as const;
+    const plan = json({ version: 1, manifestSha256: packet.pinnedManifestSha256, projectionSha256: digest(json(projected)),
+      excludedFamilies: [], minima: requiredCells, pairs: [
+        { members: [rows[0].id, rows[1].id], kind: "ingredient-measured", expectation: "preserve" },
+        { members: [rows[0].id, rows[2].id], kind: "ingredient-measured", expectation: "change" },
+      ] });
+    const pinnedPlanSha256 = digest(plan), alignment = json({ version: 1, planSha256: pinnedPlanSha256, pairs: [
+      { aligned: [[0, 0], [1, 1]], changeValueAt: null },
+      { aligned: [[0, 0], [1, 1]], changeValueAt: 0 },
+    ] });
+    const report = compareSealedUnquantifiedMaterialPairs(packet, { plan, pinnedPlanSha256,
+      alignment, pinnedAlignmentSha256: digest(alignment), requiredCells, protocolExcludedFamilies: [] });
+    expect(report.totals).toMatchObject({ verified: 6, missing: 0, mismatch: 0 });
+    expect(report.pairResults?.map(x => x.result)).toEqual(relation === "preserve"
+      ? ["reference-invalid", "pass"] : ["pass", "reference-invalid"]);
   });
 
   it("scores the operator, null measure and explicit sibling evidence independently", async () => {

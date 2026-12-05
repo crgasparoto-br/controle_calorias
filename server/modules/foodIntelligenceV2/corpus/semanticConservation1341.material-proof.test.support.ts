@@ -860,11 +860,19 @@ const alignmentWire = z.strictObject({
   })).min(1).max(maxCases * 4),
 });
 type Alignment = z.infer<typeof alignmentWire>;
-type AlignedBinding = RegisteredPlanBinding & { alignment: Uint8Array; pinnedAlignmentSha256: string };
+type PlanningPolicy = Readonly<{
+  // Both are supplied by the independent preregistration, not the proposed plan.
+  requiredCells: readonly PlanningMinimum[];
+  protocolExcludedFamilies: readonly string[];
+}>;
+type AlignedBinding = RegisteredPlanBinding & PlanningPolicy & {
+  alignment: Uint8Array; pinnedAlignmentSha256: string;
+};
 
 export function compareSealedUnquantifiedMaterialPairs(config: SealedMaterialProof, binding: AlignedBinding) {
   const stable = { plan: Buffer.from(binding.plan), pinnedPlanSha256: binding.pinnedPlanSha256,
-    alignment: Buffer.from(binding.alignment), pinnedAlignmentSha256: binding.pinnedAlignmentSha256 };
+    alignment: Buffer.from(binding.alignment), pinnedAlignmentSha256: binding.pinnedAlignmentSha256,
+    requiredCells: binding.requiredCells, protocolExcludedFamilies: binding.protocolExcludedFamilies };
   return compareSealedMaterialProofFor(config, successor, stable, stable);
 }
 
@@ -877,6 +885,11 @@ function pairWhole(gold: Exclude<Fact, { kind: "pending-increment" }>["owner"]["
 
 // Called only for independently authored facts and, for observations, only after
 // tally proved the exact scope, owner, material claim and original evidence.
+function literalPairName(value: string) {
+  // Scope proof already matches the independently authored literal. Do not
+  // erase diacritics or infer aliases when comparing identity across cases.
+  return value.normalize("NFC").toLowerCase().normalize("NFC");
+}
 function pairTuple(input: Input, gold: Fact, occurrence: string, observed?: ProofObservation): MaterialTuple {
   const claim = observed?.materialClaims[0];
   if (gold.kind === "pending-increment") {
@@ -884,8 +897,8 @@ function pairTuple(input: Input, gold: Fact, occurrence: string, observed?: Proo
     return { occurrence, owner: null, ingredient: null, value: measure?.value ?? null,
       unit: measure?.unit ?? null, state: "pending" };
   }
-  const owner = JSON.stringify([gold.owner.nameHint, gold.owner.lexical?.variant ?? null]);
-  const ingredient = gold.kind === "independent-sibling" ? null : foldFoodSurface(
+  const owner = JSON.stringify([literalPairName(literal(input, gold.owner.name)), gold.owner.lexical?.variant ?? null]);
+  const ingredient = gold.kind === "independent-sibling" ? null : literalPairName(
     observed && (claim?.kind === "ingredient" || claim?.kind === "negation")
       ? claim.ingredient.name : literal(input, gold.ingredient));
   const measure = gold.kind === "ingredient-measured" ? (observed && claim?.kind === "ingredient"
@@ -924,21 +937,13 @@ function pairOutcome(
       { relation: "change", occurrence: String(changeValueAt), field: "value" });
 }
 
-/** Test-only planning support for existing R3 profiles. No capture or access authority. */
-export function preflightProspectiveMaterialProof(
-  config: MaterialProofReference & {
-    plan: Uint8Array;
-    pinnedPlanSha256: string;
-    // Supply these commitments from the independent protocol, not from the candidate plan.
-    requiredCells: readonly PlanningMinimum[];
-    protocolExcludedFamilies: readonly string[];
-  },
-  selected: Profile,
+type PairPlan = z.infer<typeof planningWire>;
+type PairLabels = ReturnType<typeof labelsFor>;
+
+function validatePlanningInputs(
+  plan: PairPlan, inputs: ReadonlyMap<string, Input>, policy: PlanningPolicy,
 ) {
-  const plan = readRegisteredPlan(config, config.pinnedManifestSha256);
-  const { inputs, manifest } = inputsFor(config, selected);
-  verifyComparatorCheckout(manifest, config.comparatorCheckoutSha);
-  const requiredRows = planningMinima.safeParse(config.requiredCells);
+  const requiredRows = planningMinima.safeParse(policy.requiredCells);
   if (!requiredRows.success) return fail("plan-required-cells");
   const required = new Map(requiredRows.data.map(cell => [planningKey(cell), cell]));
   const declared = new Set(plan.minima.map(planningKey));
@@ -953,25 +958,20 @@ export function preflightProspectiveMaterialProof(
   }
   const excluded = new Set(plan.excludedFamilies);
   if (excluded.size !== plan.excludedFamilies.length) fail("plan-duplicate-exclusion");
-  const prior = planningExcludedFamilies.safeParse(config.protocolExcludedFamilies);
+  const prior = planningExcludedFamilies.safeParse(policy.protocolExcludedFamilies);
   if (!prior.success || new Set(prior.data).size !== prior.data.length) return fail("plan-required-exclusions");
   if (prior.data.some(group => !excluded.has(group))) fail("plan-exclusion-omitted");
   if ([...inputs.values()].some(row => excluded.has(row.semanticGroup))) fail("plan-excluded-family");
 
-  const labels = labelsFor(manifest, inputs, lexicalRolesFor(config.lexiconSnapshot), config.labels);
-  const projection = Buffer.from(JSON.stringify(prepareMaterialProofInputsFor(config, selected)));
-  pin(projection, plan.projectionSha256, "plan-projection");
-  const familyCells = new Map<string, Set<string>>();
-  const pairCells = new Map<string, Set<string>>();
-  const register = (cells: Map<string, Set<string>>, cell: string, group: string) => {
-    const groups = cells.get(cell) ?? new Set<string>();
-    groups.add(group);
-    cells.set(cell, groups);
-  };
-  for (const [caseId, row] of inputs) {
-    for (const entry of labels.get(caseId)!.facts) register(familyCells, rowCell(row, entry.kind), row.semanticGroup);
-  }
   const used = new Set<string>();
+  const pairFamilies = new Map<string, Set<string>>();
+  const upperFamilies = new Map<string, Set<string>>();
+  const register = (map: Map<string, Set<string>>, cell: string, family: string) => {
+    const groups = map.get(cell) ?? new Set<string>();
+    groups.add(family);
+    map.set(cell, groups);
+  };
+  for (const row of inputs.values()) register(upperFamilies, row.split + "/" + row.modality, row.semanticGroup);
   for (const pair of plan.pairs) {
     const [aId, bId] = pair.members;
     const a = inputs.get(aId), b = inputs.get(bId);
@@ -982,21 +982,70 @@ export function preflightProspectiveMaterialProof(
     const cell = rowCell(a, pair.kind);
     if (cell !== rowCell(b, pair.kind) || a.semanticGroup !== b.semanticGroup) fail("plan-pair-cell");
     if (!required.has(cell)) fail("plan-pair-unregistered");
-    if (!pair.members.every(caseId => labels.get(caseId)!.facts.some(item => item.kind === pair.kind))) fail("plan-pair-kind");
-    register(pairCells, cell + "/" + pair.expectation, a.semanticGroup);
+    register(pairFamilies, cell + "/" + pair.expectation, a.semanticGroup);
   }
-  for (const requirement of plan.minima) {
-    const cell = planningKey(requirement);
-    if ((familyCells.get(cell)?.size ?? 0) < requirement.families) fail("plan-family-minimum");
+  for (const minimum of plan.minima) {
+    // This is only an upper bound before reading labels; the exact count below
+    // requires independently authored facts of the requested kind.
+    if ((upperFamilies.get(minimum.split + "/" + minimum.modality)?.size ?? 0) < minimum.families) {
+      fail("plan-family-minimum");
+    }
     for (const mode of ["preserve", "change"] as const) {
-      if ((pairCells.get(cell + "/" + mode)?.size ?? 0) < requirement[mode]) fail("plan-pair-minimum");
+      if ((pairFamilies.get(planningKey(minimum) + "/" + mode)?.size ?? 0) < minimum[mode]) fail("plan-pair-minimum");
     }
   }
-  // Counts of declared (kind, unordered case pair) keys, not physical
-  // pairs or evidence of semantic equivalence. No case or label is returned.
+  return { checkedCells: required.size, checkedPairDeclarations: used.size };
+}
+
+function validatePlanningLabels(plan: PairPlan, inputs: ReadonlyMap<string, Input>, labels: PairLabels) {
+  const familyCells = new Map<string, Set<string>>();
+  for (const [caseId, row] of inputs) {
+    for (const fact of labels.get(caseId)!.facts) {
+      const cell = rowCell(row, fact.kind);
+      const groups = familyCells.get(cell) ?? new Set<string>();
+      groups.add(row.semanticGroup);
+      familyCells.set(cell, groups);
+    }
+  }
+  for (const pair of plan.pairs) {
+    if (!pair.members.every(caseId => labels.get(caseId)!.facts.some(item => item.kind === pair.kind))) fail("plan-pair-kind");
+  }
+  for (const minimum of plan.minima) {
+    if ((familyCells.get(planningKey(minimum))?.size ?? 0) < minimum.families) fail("plan-family-minimum");
+  }
+}
+
+function validateAlignmentStructure(plan: PairPlan, alignment: Alignment) {
+  for (const [i, { aligned, changeValueAt }] of alignment.pairs.entries()) {
+    if (new Set(aligned.map(x => x[0])).size !== aligned.length ||
+        new Set(aligned.map(x => x[1])).size !== aligned.length) fail("pair-alignment-one-to-one");
+    // With one alignment per labeled occurrence, both sides must be permutations
+    // of 0..length-1. This is knowable without the reference.
+    if (aligned.some(([a, b]) => a >= aligned.length || b >= aligned.length)) fail("pair-alignment-range");
+    const declaration = plan.pairs[i];
+    if (declaration.expectation === "preserve" ? changeValueAt !== null :
+        changeValueAt === null || declaration.kind !== "ingredient-measured" || !aligned[changeValueAt]) {
+      fail("pair-alignment-contrast");
+    }
+  }
+}
+
+/** Test-only planning support for existing R3 profiles. No capture or access authority. */
+export function preflightProspectiveMaterialProof(
+  config: MaterialProofReference & RegisteredPlanBinding & PlanningPolicy,
+  selected: Profile,
+) {
+  const plan = readRegisteredPlan(config, config.pinnedManifestSha256);
+  const { inputs, manifest } = inputsFor(config, selected);
+  verifyComparatorCheckout(manifest, config.comparatorCheckoutSha);
+  const counts = validatePlanningInputs(plan, inputs, config);
+  const projection = Buffer.from(JSON.stringify(prepareMaterialProofInputsFor(config, selected)));
+  pin(projection, plan.projectionSha256, "plan-projection");
+  const labels = labelsFor(manifest, inputs, lexicalRolesFor(config.lexiconSnapshot), config.labels);
+  validatePlanningLabels(plan, inputs, labels);
+  // Counts of declarations, not physical pairs or semantic outcomes.
   return { status: "diagnostic-planning-only" as const, manifestSha256: plan.manifestSha256,
-    planSha256: config.pinnedPlanSha256, projectionSha256: plan.projectionSha256,
-    checkedCells: required.size, checkedPairDeclarations: used.size };
+    planSha256: config.pinnedPlanSha256, projectionSha256: plan.projectionSha256, ...counts };
 }
 
 function verifyReceiptBytes<T extends {
@@ -1035,10 +1084,13 @@ function compareSealedMaterialProofFor(
       if (sha256(Buffer.from(JSON.stringify(alignment))) !== alignedBinding.pinnedAlignmentSha256 ||
         alignment.planSha256 !== binding.pinnedPlanSha256 ||
         alignment.pairs.length !== plan.pairs.length) fail("pair-alignment-identity");
+      validateAlignmentStructure(plan, alignment);
+      validatePlanningInputs(plan, inputs, alignedBinding);
     }
   }
   const lexicon = captureLexicon ?? lexicalRolesFor(config.lexiconSnapshot);
   const labels = labelsFor(manifest, inputs, lexicon, config.readLabels());
+  if (plan && alignment) validatePlanningLabels(plan, inputs, labels);
   const totals = counts();
   const strata: Record<string, Counts> = {};
   const reasons: Record<string, number> = {};

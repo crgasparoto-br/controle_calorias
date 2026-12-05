@@ -916,7 +916,13 @@ de ocorrências com compromissos independentes do pré-registro. O alinhamento
 vincula o SHA-256 do plano e identifica os fatos pelos índices da referência
 fixada, não pelos IDs do parser nem por offsets idênticos em frases
 diferentes. Plano, recibo, projeção e alinhamento são confrontados antes de
-ler a referência; o formato do recibo não muda.
+ler a referência; o formato do recibo não muda. Pré-voo e avaliação usam
+a mesma validação de exclusões, células, famílias e pares. O avaliador
+recebe os pisos e as exclusões históricos do protocolo independente, não
+do plano avaliado. Índices que se repetem ou não formam correspondência
+um a um são recusados antes dos rótulos. A contagem de famílias com fatos
+do tipo declarado só pode ser decidida com a referência e antecede a
+pontuação.
 
 Cada membro deve comprovar todos os fatos declarados no escopo avaliado,
 incluindo os irmãos. Omissão, duplicata, evidência estranha ao escopo
@@ -924,7 +930,10 @@ rotulado ou fato incompatível impedem um resultado favorável. O comparador
 reporta por estrato e ordinal, sem despejar conteúdo, rótulos ou IDs. O
 contraste inicial compara a mudança de valor de uma única medida explícita
 de ingrediente. A direção é conferida contra as duas referências; duas
-saídas igualmente erradas não demonstram preservação. A comparação atual
+saídas igualmente erradas não demonstram preservação. Donos e ingredientes
+são comparados a partir do literal de origem em NFC, sem distinguir
+maiúsculas, mas preservando diacríticos. Equivalências que exijam aliases
+ou troca de grafia não são inferidas por este diagnóstico. A comparação atual
 é entre casos da mesma modalidade, partição e família. Não evidencia
 equivalência texto/transcrição, persistência, custódia oficial, autorização
 da reserva ou aceite do A3. Contagem de declarações no pré-voo não é
