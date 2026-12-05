@@ -771,6 +771,23 @@ describe("sealed v2 evidence for an indefinite increment", () => {
       alignment: duplicate, pinnedAlignmentSha256: digest(duplicate) })).toThrow("pair-alignment-one-to-one");
     expect(unopened.readLabels).not.toHaveBeenCalled();
 
+    // Audit A-004: each alignment is locally a permutation, but the same
+    // case cannot have two full lengths, even when it changes sides.
+    for (const sharedOnRight of [false, true]) {
+      const frame = { ...descriptors, pairs: [descriptors.pairs[0], { ...descriptors.pairs[1],
+        members: sharedOnRight ? [rows[2].id, rows[0].id] : descriptors.pairs[1].members }] };
+      const plan = json(frame), pinnedPlanSha256 = digest(plan);
+      const alignedBytes = json({ version: 1, planSha256: pinnedPlanSha256, pairs: [
+        { aligned, changeValueAt: null },
+        { aligned: [[0, 0]], changeValueAt: 0 },
+      ] });
+      const unopened = seal(rows, captured, gold, version);
+      expect(() => compareSealedUnquantifiedMaterialPairs(unopened, { ...binding, plan, pinnedPlanSha256,
+        alignment: alignedBytes, pinnedAlignmentSha256: digest(alignedBytes) }))
+        .toThrow("pair-alignment-member-cardinality");
+      expect(unopened.readLabels).not.toHaveBeenCalled();
+    }
+
     const damaged = structuredClone(captured);
     const target = damaged[1].result;
     if (!("observations" in target)) throw new Error("fixture has no observations");

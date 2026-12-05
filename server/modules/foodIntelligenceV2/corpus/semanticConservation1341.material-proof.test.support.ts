@@ -1016,6 +1016,7 @@ function validatePlanningLabels(plan: PairPlan, inputs: ReadonlyMap<string, Inpu
 }
 
 function validateAlignmentStructure(plan: PairPlan, alignment: Alignment) {
+  const memberCardinalities = new Map<string, number>();
   for (const [i, { aligned, changeValueAt }] of alignment.pairs.entries()) {
     if (new Set(aligned.map(x => x[0])).size !== aligned.length ||
         new Set(aligned.map(x => x[1])).size !== aligned.length) fail("pair-alignment-one-to-one");
@@ -1023,6 +1024,13 @@ function validateAlignmentStructure(plan: PairPlan, alignment: Alignment) {
     // of 0..length-1. This is knowable without the reference.
     if (aligned.some(([a, b]) => a >= aligned.length || b >= aligned.length)) fail("pair-alignment-range");
     const declaration = plan.pairs[i];
+    // Each pair covers all labeled occurrences of both members. A shared
+    // case cannot have a different cardinality in another pair or role.
+    for (const member of declaration.members) {
+      const previous = memberCardinalities.get(member);
+      if (previous !== undefined && previous !== aligned.length) fail("pair-alignment-member-cardinality");
+      memberCardinalities.set(member, aligned.length);
+    }
     if (declaration.expectation === "preserve" ? changeValueAt !== null :
         changeValueAt === null || declaration.kind !== "ingredient-measured" || !aligned[changeValueAt]) {
       fail("pair-alignment-contrast");

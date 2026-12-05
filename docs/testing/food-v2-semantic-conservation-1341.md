@@ -920,7 +920,9 @@ ler a referência; o formato do recibo não muda. Pré-voo e avaliação usam
 a mesma validação de exclusões, células, famílias e pares. O avaliador
 recebe os pisos e as exclusões históricos do protocolo independente, não
 do plano avaliado. Índices que se repetem ou não formam correspondência
-um a um são recusados antes dos rótulos. A contagem de famílias com fatos
+um a um são recusados antes dos rótulos. O mesmo caso precisa ter o
+mesmo número de ocorrências em todos os pares, independentemente do lado;
+pares que não compartilham casos podem ter tamanhos diferentes. A contagem de famílias com fatos
 do tipo declarado só pode ser decidida com a referência e antecede a
 pontuação.
 
