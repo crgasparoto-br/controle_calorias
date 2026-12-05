@@ -855,7 +855,7 @@ const alignmentWire = z.strictObject({
   version: z.literal(1), planSha256: digest,
   pairs: z.array(z.strictObject({
     aligned: z.array(z.tuple([factIndex, factIndex])).min(1).max(limits.observations),
-    // Initial contrast is one measured ingredient amount; broader contrasts are out of scope.
+    // Contrast is one measured ingredient or one explicit, unattached pending amount.
     changeValueAt: factIndex.nullable(),
   })).min(1).max(maxCases * 4),
 });
@@ -907,6 +907,15 @@ function pairTuple(input: Input, gold: Fact, occurrence: string, observed?: Proo
     state: "verified", whole: pairWhole(gold.owner.whole) };
 }
 
+function supportsValueContrast(kind: Fact["kind"]) {
+  return kind === "ingredient-measured" || kind === "pending-increment";
+}
+
+function comparableValueFact(fact: Fact, kind: Fact["kind"]) {
+  return fact.kind === kind && (fact.kind === "ingredient-measured" ||
+    fact.kind === "pending-increment" && fact.amount !== null);
+}
+
 function pairOutcome(
   declaration: z.infer<typeof planningWire>["pairs"][number], alignment: Alignment["pairs"][number],
   inputs: ReadonlyMap<string, Input>, facts: ReadonlyMap<string, Fact[]>,
@@ -922,8 +931,9 @@ function pairOutcome(
     aligned.some(([i, j]) => !left[i] || !right[j] || left[i].kind !== right[j].kind) ||
     !aligned.some(([i]) => left[i].kind === declaration.kind) ||
     (declaration.expectation === "preserve" ? changeValueAt !== null :
-      changeValueAt === null || declaration.kind !== "ingredient-measured" ||
-      !aligned[changeValueAt] || left[aligned[changeValueAt][0]].kind !== "ingredient-measured")) return "reference-invalid";
+      changeValueAt === null || !supportsValueContrast(declaration.kind) || !aligned[changeValueAt] ||
+      !comparableValueFact(left[aligned[changeValueAt][0]], declaration.kind) ||
+      !comparableValueFact(right[aligned[changeValueAt][1]], declaration.kind))) return "reference-invalid";
   const member = (side: 0 | 1, id: string, row: Input, labels: Fact[]) => ({
     complete: !incomplete.has(id),
     expected: aligned.map((pair, i) => pairTuple(row, labels[pair[side]], String(i))),
@@ -1032,7 +1042,7 @@ function validateAlignmentStructure(plan: PairPlan, alignment: Alignment) {
       memberCardinalities.set(member, aligned.length);
     }
     if (declaration.expectation === "preserve" ? changeValueAt !== null :
-        changeValueAt === null || declaration.kind !== "ingredient-measured" || !aligned[changeValueAt]) {
+        changeValueAt === null || !supportsValueContrast(declaration.kind) || !aligned[changeValueAt]) {
       fail("pair-alignment-contrast");
     }
   }
