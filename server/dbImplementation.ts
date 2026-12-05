@@ -24,7 +24,7 @@ import {
   getUtcRangeForLocalDate,
   getWeekDateKeys,
 } from "../shared/timeZone";
-import {
+import type {
   HabitSnapshot,
   MealDraftItem,
   MealProcessingResult,
