@@ -20,7 +20,8 @@ type PairMember = Readonly<{
 }>;
 type Expectation =
   | { relation: "preserve" }
-  | { relation: "change"; occurrence: string; field: Field };
+  | { relation: "change"; occurrence: string; field: Field }
+  | { relation: "transfer-owner"; measured: string; sibling: string };
 
 function index(tuples: readonly MaterialTuple[]) {
   const byOccurrence = new Map(tuples.map(tuple => [tuple.occurrence, tuple]));
@@ -42,6 +43,24 @@ function differences(left: ReadonlyMap<string, MaterialTuple>, right: ReadonlyMa
   return changed;
 }
 
+function isOwnerTransfer(
+  left: ReadonlyMap<string, MaterialTuple>, right: ReadonlyMap<string, MaterialTuple>,
+  { measured, sibling }: Extract<Expectation, { relation: "transfer-owner" }>,
+  changes: ReturnType<typeof differences>,
+) {
+  if (measured === sibling) return false;
+  const a = left.get(measured), b = left.get(sibling);
+  if (!a || !b || !a.owner || !b.owner || a.owner === b.owner ||
+    a.state !== "verified" || b.state !== "verified" ||
+    !a.ingredient || !a.unit || a.value === null || !Number.isFinite(a.value) || a.value <= 0 ||
+    b.ingredient !== null || b.value !== null || b.unit !== null) return false;
+  // The role-aligned pair switches which of the same two foods owns the
+  // ingredient. All other fields, including amount and unit, stay fixed.
+  return right.get(measured)?.owner === b.owner && right.get(sibling)?.owner === a.owner &&
+    changes.length === 2 && changes.every(({ occurrence, field }) =>
+      field === "owner" && (occurrence === measured || occurrence === sibling));
+}
+
 export function evaluateMaterialPair(
   left: PairMember | undefined,
   right: PairMember | undefined,
@@ -51,10 +70,11 @@ export function evaluateMaterialPair(
   const a = index(left.expected), b = index(right.expected);
   if (!a || !b || unaligned(a, b)) return "reference-invalid";
   const expectedDiff = differences(a, b);
-  if (expectation.relation === "preserve"
-    ? expectedDiff.length !== 0
-    : expectedDiff.length !== 1 || expectedDiff[0].occurrence !== expectation.occurrence ||
-      expectedDiff[0].field !== expectation.field) return "reference-invalid";
+  const validRelation = expectation.relation === "preserve" ? expectedDiff.length === 0
+    : expectation.relation === "transfer-owner" ? isOwnerTransfer(a, b, expectation, expectedDiff)
+    : expectedDiff.length === 1 && expectedDiff[0].occurrence === expectation.occurrence &&
+      expectedDiff[0].field === expectation.field;
+  if (!validRelation) return "reference-invalid";
   const obsA = index(left.observed), obsB = index(right.observed);
   if (!obsA || !obsB || unaligned(a, obsA) || unaligned(b, obsB)) return "member-unproved";
   // Every member must match its own oracle. This checks the direction as well

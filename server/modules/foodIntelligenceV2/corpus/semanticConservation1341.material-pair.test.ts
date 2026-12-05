@@ -42,3 +42,40 @@ describe("test-only A3 material pair outcomes", () => {
       { relation: "preserve" })).toBe("member-unproved");
   });
 });
+
+describe("test-only transfer of a measured ingredient", () => {
+  const sibling = { occurrence: "bare", owner: "food-b", ingredient: null,
+    value: null, unit: null, state: "verified" } as const;
+  const transfer = { relation: "transfer-owner", measured: coffee.occurrence, sibling: sibling.occurrence } as const;
+  const first = [coffee, sibling];
+  const moved = [{ ...coffee, owner: sibling.owner }, { ...sibling, owner: coffee.owner }];
+  const member = (reference: typeof first | typeof moved, observed = reference) =>
+    ({ complete: true, expected: reference, observed });
+
+  it("moves only the attachment while preserving both food identities", () => {
+    expect(evaluateMaterialPair(member(first), member(moved), transfer)).toBe("pass");
+    expect(evaluateMaterialPair(member(first), member(moved, first), transfer)).toBe("member-mismatch");
+    expect(evaluateMaterialPair(member(first, moved), member(moved), transfer)).toBe("member-mismatch");
+  });
+
+  it("rejects unilateral, unrelated and quantity-changing references", () => {
+    const left = member(first);
+    for (const revised of [
+      [moved[0], sibling],
+      [{ ...moved[0], owner: "third-food" }, moved[1]],
+      [{ ...moved[0], value: 3 }, moved[1]],
+      [{ ...moved[0], unit: "ml" }, moved[1]],
+      [{ ...moved[0], ingredient: "salt" }, moved[1]],
+    ]) {
+      expect(evaluateMaterialPair(left, { complete: true, expected: revised, observed: revised }, transfer))
+        .toBe("reference-invalid");
+    }
+  });
+
+  it("rejects reusing one role and losing a member's observation", () => {
+    expect(evaluateMaterialPair(member(first), member(moved), { ...transfer, sibling: transfer.measured }))
+      .toBe("reference-invalid");
+    expect(evaluateMaterialPair(member(first), { ...member(moved), observed: moved.slice(0, 1) }, transfer))
+      .toBe("member-unproved");
+  });
+});
