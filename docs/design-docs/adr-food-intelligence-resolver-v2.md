@@ -2251,7 +2251,9 @@ O resultado informa, para cada candidato, métricas, incerteza/amostra, falhas p
 
 A campanha material da #1306 usa o Golden Food Corpus e fontes versionadas do repositório sem promover valores antes da medição. O conjunto de candidatos é fixado no código de teste antes da primeira execução. Chamadas externas permanecem em zero; uma capacidade que exija provider externo continua bloqueada até existir orçamento e autorização separados.
 
-Para arredondamento, a fronteira medida é o contrato numérico canônico do V2, antes de formatação de UI. O mesmo perfil TACO é resolvido com quantidades fisicamente equivalentes. Calibração usa Mortadela e Amendoim; o holdout reservado usa Iogurte natural e Pêra Williams. Para cada nutriente central, seleciona-se a menor tolerância pré-registrada que cubra toda a calibração; o holdout apenas valida o valor já congelado.
+Para arredondamento, a fronteira medida é o contrato numérico canônico do V2, antes de formatação de UI. O mesmo perfil TACO é resolvido com quantidades fisicamente equivalentes. Na campanha inicial v1, a calibração usou Mortadela e Amendoim, e o holdout usou Iogurte natural e Pêra Williams. Para cada nutriente central, seleciona-se a menor tolerância pré-registrada que cubra toda a calibração; o holdout apenas valida o valor já congelado.
+
+A [ampliação v2 pré-registrada e seus resultados](food-v2-calibration-evidence-1306.md) complementam a v1 sem substituí-la. A ampliação manteve a grade e o critério de seleção, com 12 perfis TACO por conjunto e 36 pares por conjunto. Os diagnósticos posteriores com transcrição e legenda sintéticas não participaram da seleção. A medição não aprovou tolerância produtiva: o item 30 continua `OPEN`. O holdout TACO versionado não é a amostra reservada do estudo A3 da #1341.
 
 Candidatos pré-registrados:
 - energia, em kcal: `0, 1e-12, 1e-9, 1e-6, 0.001, 0.01, 0.1`;
