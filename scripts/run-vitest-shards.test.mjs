@@ -218,6 +218,19 @@ test("A-004 positive: all three measured C3 reports survive a passing CI in an e
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("C3 readiness preserves search evidence blockers without invalidating older reports", () => {
+  const marker = "C3_OPEN_EVIDENCE_READINESS";
+  const original = c3Fixtures()[marker];
+  const blockers = [
+    ...original.blockers["8"],
+    "governed_textual_replay_ground_truth_not_in_campaign",
+    "governed_search_replay_ground_truth_not_in_campaign",
+  ];
+  const updated = { ...original, blockers: { ...original.blockers, "8": blockers } };
+  assert.deepEqual(extractC3Evidence(c3Log())[marker], original);
+  assert.deepEqual(extractC3Evidence(c3Log({ ...c3Fixtures(), [marker]: updated }))[marker], updated);
+});
+
 test("A-004 negative: missing, duplicate or malformed marker blocks success", () => {
   const reports = c3Fixtures();
   assert.throws(() => extractC3Evidence(c3Log({ [C3_EVIDENCE_MARKERS[0]]: reports[C3_EVIDENCE_MARKERS[0]] })), /missing/);

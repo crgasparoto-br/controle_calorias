@@ -495,6 +495,14 @@ describe("#1306 C3 empirical evidence campaign", () => {
     for (const modality of FOOD_INPUT_TYPE_VALUES) {
       expect(byModality[modality]).toBeGreaterThan(0);
     }
+    // The current campaign does not provide the governed labels required by either replay.
+    // This is campaign scope, not a claim that those labels cannot exist elsewhere.
+    const textualReplayEvidence = "governed_textual_replay_ground_truth";
+    const searchReplayEvidence = "governed_search_replay_ground_truth";
+    expect(C3_PRE_REGISTERED_PARAMETER_DEFINITIONS["search:text-algorithm"].blockedUntil)
+      .toContain(textualReplayEvidence);
+    expect(C3_PRE_REGISTERED_PARAMETER_DEFINITIONS["search:semantic-similarity"].blockedUntil)
+      .toContain(searchReplayEvidence);
     console.info("C3_OPEN_EVIDENCE_READINESS " + JSON.stringify({
       corpusCases: cases.length,
       representativity: {
@@ -516,7 +524,12 @@ describe("#1306 C3 empirical evidence campaign", () => {
       blockers: {
         "2": ["confidence_labels_by_source_and_field_absent"],
         "7": ["governed_family_anchor_ground_truth_absent"],
-        "8": ["residual_semantic_search_contract_not_consumed", "external_calls_budget_zero"],
+        "8": [
+          "residual_semantic_search_contract_not_consumed",
+          "external_calls_budget_zero",
+          `${textualReplayEvidence}_not_in_campaign`,
+          `${searchReplayEvidence}_not_in_campaign`,
+        ],
         "17": ["s3_default_not_eligible", "external_calls_budget_zero"],
         "19": ["estimate_policy_ground_truth_absent"],
         "22": ["governed_materiality_labels_absent", "source_rows_with_missing_core_values"],
