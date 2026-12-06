@@ -982,3 +982,17 @@ Vários pares aprovados da mesma família contam uma vez; um par não
 aprovado impede o crédito da família naquele estrato. O relatório v1
 não muda. Isso não mede famílias aprovadas no estudo A3 nem demonstra
 custódia.
+
+### Diagnóstico público: mesmo ingrediente em dois alimentos
+
+Por modalidade (texto e transcrição sintética), três enunciados contêm
+duas ocorrências locais de canela ligadas a pão e mingau, respectivamente.
+Uma inversão da ordem preserva as duas medidas; alterar apenas a medida
+do pão não altera a do mingau. As referências foram escritas a partir dos
+trechos originais, antes da captura, e o comparador exige prova de ambas
+as ocorrências para aprovar o par. Alinhamento entre donos diferentes ou
+seleção da medida que não mudou invalida a referência; omissão ou troca
+de valores na saída desqualifica o par. Duplicar a mesma ocorrência de
+medida sob outro ID é recusado no contrato antes da leitura do gabarito.
+A evidência descreve o perfil atual, sem mudança de parser, equivalência
+entre modalidades, custódia ou crédito no estudo A3.
