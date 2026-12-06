@@ -443,6 +443,37 @@ describe("#1306: identidade canônica de calibração e holdout", () => {
       { ...trial, runId: proof.candidates[0].runId }, proof)).toThrow(/holdout exposed/);
   });
 
+  it("reports baseline and selected holdout counts by fixed decision class, even on rejection", () => {
+    const { plan, proof, lock } = lockFixture();
+    const baseline = evidence("baseline", 12, "holdout");
+    const trial = evidence("candidate-a", 14, "holdout");
+    const outcome = evaluateLockedHoldout(plan, lock, baseline, trial, proof);
+    expect(outcome).toMatchObject({ status: "rejected", approved: false });
+    expect(outcome.comparison?.baseline).toMatchObject({
+      cases: baseline.cases, resolvableLabeled: baseline.resolvableLabeled,
+      matchedResolvable: baseline.resolvableLabeled - 3, failedCases: 3,
+    });
+    expect(outcome.comparison?.selected).toMatchObject({
+      cases: baseline.cases, resolvableLabeled: baseline.resolvableLabeled,
+      matchedResolvable: baseline.resolvableLabeled - 1, failedCases: 1,
+    });
+    for (const [summary, failureCount] of [[outcome.comparison?.baseline, 3], [outcome.comparison?.selected, 1]] as const) {
+      expect(summary?.byDecisionClass.find(row => row.decisionClass === "resolvable"))
+        .toEqual({ decisionClass: "resolvable", cases: baseline.resolvableLabeled, failedCases: failureCount });
+      expect(summary?.byDecisionClass.reduce((sum, row) => sum + row.cases, 0)).toBe(baseline.cases);
+      expect(JSON.stringify(summary)).not.toContain(trial.caseFacts[0].caseId);
+    }
+  });
+
+  it("does not report a comparison when observed trials label the same member differently", () => {
+    const { plan, proof, lock, baseline, trial } = lockFixture();
+    const caseFacts = trial.caseFacts.map((fact, index) => index ? fact : { ...fact, brand: "distinct-synthetic-brand" });
+    const outcome = evaluateLockedHoldout(plan, lock, baseline,
+      { ...trial, caseFacts, segments: fixtureSegments(caseFacts) }, proof);
+    expect(outcome).toMatchObject({ status: "rejected", approved: false, comparison: null,
+      reasons: expect.arrayContaining(["case_universe_mismatch"]) });
+  });
+
   it("rejects comparison metadata changed under an otherwise valid calibration digest", () => {
     const { plan, proof, lock, baseline, trial } = lockFixture();
     const comparison = lock.calibrationComparison;

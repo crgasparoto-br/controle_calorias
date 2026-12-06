@@ -658,6 +658,23 @@ export interface CalibrationLockProof {
   baseline: SplitEvidence;
   candidates: readonly SplitEvidence[];
 }
+
+function summarizeHoldoutTrial(evidence: SplitEvidence) {
+  return {
+    cases: evidence.cases,
+    matchedCases: evidence.matchedCases,
+    resolvableLabeled: evidence.resolvableLabeled,
+    matchedResolvable: evidence.matchedResolvable,
+    failedCases: evidence.failedCases,
+    abstentions: evidence.abstentions,
+    // Only the fixed decision taxonomy, never case IDs or caller-supplied labels.
+    byDecisionClass: CORPUS_DECISION_CLASSES.map(decisionClass => {
+      const cases = evidence.caseFacts.filter(fact => fact.decisionClass === decisionClass);
+      return { decisionClass, cases: cases.length, failedCases: cases.filter(fact => fact.failed).length };
+    }),
+  };
+}
+
 export interface HoldoutResult {
   status: "rejected" | "awaiting_independent_approval";
   reasons: readonly string[];
@@ -666,6 +683,11 @@ export interface HoldoutResult {
   /** No automated parameter promotion is permitted. */
   approved: false;
   evidenceDigest: string;
+  /** Absent as a comparison if the trials do not cover the same labelled sample. */
+  comparison: {
+    baseline: ReturnType<typeof summarizeHoldoutTrial>;
+    selected: ReturnType<typeof summarizeHoldoutTrial>;
+  } | null;
 }
 export function evaluateLockedHoldout(
   plan: CalibrationPlan, lock: CalibrationLock,
@@ -729,5 +751,8 @@ export function evaluateLockedHoldout(
     reasons, item: CALIBRATION_PARAMETERS[plan.parameter].item,
     candidateId: selected.candidateId, approved: false,
     evidenceDigest: digest({ lock: rederived, baseline, selected }),
+    comparison: reasons.includes("case_universe_mismatch") || reasons.includes("sample_mismatch") ? null : {
+      baseline: summarizeHoldoutTrial(baseline), selected: summarizeHoldoutTrial(selected),
+    },
   };
 }
