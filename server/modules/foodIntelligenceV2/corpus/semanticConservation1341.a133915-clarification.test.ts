@@ -94,6 +94,38 @@ describe.each(["text", "audio_transcript"] as const)("complete projection %s", m
         expect(start).toBeGreaterThanOrEqual(0);
         return { sourceRef, region: null, span: { start, end: start + literal.length } };
       };
+      // Assert the entire independent side too: a correct pending row cannot
+      // compensate for a dropped sibling or duplicated/promoted evidence.
+      expect(r4.observations).toHaveLength(1);
+      const [coffee] = r4.observations;
+      expect(coffee).toMatchObject({
+        schemaVersion: 4,
+        modality,
+        surfaceSpan: anchor(sugar),
+        identityHints: { foodName: "cafe" },
+        quantityHints: { value: null, unit: null, servingText: null },
+        clarificationEvidence: null,
+      });
+      expect(coffee.observationId).not.toBe(pending?.observationId);
+      expect(coffee.materialClaims).toHaveLength(1);
+      expect(coffee.materialClaims[0]).toMatchObject({
+        kind: "ingredient",
+        binding: { status: "bound", ownerObservationId: coffee.observationId },
+        ingredient: { name: "açúcar" },
+        amount: { value: 1, unit: "colher de chá" },
+      });
+      const origin = modality === "text" ? "text" : "transcription";
+      expect(coffee.evidence).toContainEqual(expect.objectContaining({
+        field: "material.ingredient", value: "açúcar", origin, anchor: anchor("açúcar"),
+      }));
+      expect(coffee.evidence).toContainEqual(expect.objectContaining({
+        field: "material.amount", value: 1, unit: "colher de chá", origin, anchor: anchor("1 colher de chá"),
+      }));
+      // The public fixture is the oracle for the facts above. This separate
+      // comparison detects any change to the independent R3 projection.
+      expect(r4.observations.map(({ clarificationEvidence: _proof, ...row }) => ({
+        ...row, schemaVersion: 3,
+      }))).toEqual(unquantified.observations);
       const proof = pending?.clarificationEvidence;
       expect(proof).toMatchObject({
         measure: { literal: "100 ml", value: 100, unit: "ml", anchor: anchor("100 ml") },
