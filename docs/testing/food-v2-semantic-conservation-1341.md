@@ -891,6 +891,13 @@ trecho como “sem nome”. A abstenção não conta como cobertura da família.
   trecho retido antes de dois “mais um pouco”. O primeiro pendente tem a medida
   literal e o nome escrito, associados somente ao próprio operador; os dois
   incrementos têm âncoras distintas e continuam sem alvo e sem medida.
+- Controle A-133915 com uma única continuação: no fixture público de café com
+  açúcar e `100 ml de leite com mais um pouco`, em texto e transcrição sintética,
+  o campo legado `writtenMeasureForClarification` continua ausente. No R4
+  opt-in, só a observação pendente conserva a medida literal e o nome escrito,
+  com âncoras de fonte e vínculo ao próprio operador. O incremento permanece
+  sem dono e sem quantidade resolvidos. É caracterização focal do R4,
+  não reexecução do fluxo V1, prova do R3 selado ou aceite de A3.
 - Controle sem nome: `100 ml com mais um pouco e mais um pouco` preserva o volume
   como escrito e não atribui o volume a um alimento vizinho. Decimal e origem
   Unicode são avaliados em texto e transcrição sintética.

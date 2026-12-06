@@ -84,6 +84,66 @@ describe.each(["text", "audio_transcript"] as const)("complete projection %s", m
     const field = "writtenMeasureForClarification";
     const written = affected.flatMap(row => field in row ? [row] : []);
     expect(written).toHaveLength(expectedLiteral ? 1 : 0);
+    if (id === "increment") {
+      // The old field must stay absent. R4 carries this literal only on the
+      // unresolved increment, not as a resolved amount or food identity.
+      expect(affected).toHaveLength(1);
+      const pending = affected[0]?.pendingObservation;
+      const anchor = (literal: string) => {
+        const start = raw.indexOf(literal);
+        expect(start).toBeGreaterThanOrEqual(0);
+        return { sourceRef, region: null, span: { start, end: start + literal.length } };
+      };
+      // Assert the entire independent side too: a correct pending row cannot
+      // compensate for a dropped sibling or duplicated/promoted evidence.
+      expect(r4.observations).toHaveLength(1);
+      const [coffee] = r4.observations;
+      expect(coffee).toMatchObject({
+        schemaVersion: 4,
+        modality,
+        surfaceSpan: anchor(sugar),
+        identityHints: { foodName: "cafe" },
+        quantityHints: { value: null, unit: null, servingText: null },
+        clarificationEvidence: null,
+      });
+      expect(coffee.observationId).not.toBe(pending?.observationId);
+      expect(coffee.materialClaims).toHaveLength(1);
+      expect(coffee.materialClaims[0]).toMatchObject({
+        kind: "ingredient",
+        binding: { status: "bound", ownerObservationId: coffee.observationId },
+        ingredient: { name: "açúcar" },
+        amount: { value: 1, unit: "colher de chá" },
+      });
+      const origin = modality === "text" ? "text" : "transcription";
+      expect(coffee.evidence).toContainEqual(expect.objectContaining({
+        field: "material.ingredient", value: "açúcar", origin, anchor: anchor("açúcar"),
+      }));
+      expect(coffee.evidence).toContainEqual(expect.objectContaining({
+        field: "material.amount", value: 1, unit: "colher de chá", origin, anchor: anchor("1 colher de chá"),
+      }));
+      // The public fixture is the oracle for the facts above. This separate
+      // comparison detects any change to the independent R3 projection.
+      expect(r4.observations.map(({ clarificationEvidence: _proof, ...row }) => ({
+        ...row, schemaVersion: 3,
+      }))).toEqual(unquantified.observations);
+      const proof = pending?.clarificationEvidence;
+      expect(proof).toMatchObject({
+        measure: { literal: "100 ml", value: 100, unit: "ml", anchor: anchor("100 ml") },
+        writtenNominal: { literal: "leite", anchor: anchor("leite") },
+      });
+      expect(pending?.identityHints.foodName).toBeNull();
+      expect(pending?.quantityHints).toMatchObject({ value: null, unit: null, servingText: null });
+      expect(pending?.materialClaims).toHaveLength(1);
+      expect(pending?.materialClaims[0]).toMatchObject({
+        kind: "increment", target: null, ingredient: null, unresolvedAmount: null,
+        binding: { status: "unresolved", reason: "owner_unknown", candidateObservationIds: [] },
+        operatorEvidenceId: proof?.operatorEvidenceId,
+      });
+      expect(pending?.evidence).toContainEqual(expect.objectContaining({
+        evidenceId: proof?.operatorEvidenceId, field: "material.increment", anchor: anchor("mais"),
+      }));
+      expect(JSON.stringify({ previous, unquantified, ordinary })).not.toContain("clarificationEvidence");
+    }
     if (written.length > 0) {
       const row = written[0] as typeof written[number] & {writtenMeasureForClarification:WrittenAffectedMeasure};
       const proof = row.writtenMeasureForClarification;
