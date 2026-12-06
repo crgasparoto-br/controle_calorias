@@ -996,3 +996,16 @@ de valores na saída desqualifica o par. Duplicar a mesma ocorrência de
 medida sob outro ID é recusado no contrato antes da leitura do gabarito.
 A evidência descreve o perfil atual, sem mudança de parser, equivalência
 entre modalidades, custódia ou crédito no estudo A3.
+
+### Equivalência entre texto e transcrição sintética (diagnóstico público)
+
+Um diagnóstico test-only separado compara exatamente um caso de texto
+e um de transcrição sintética, da mesma família e partição. A declaração
+fixa o manifesto, a projeção e a bijeção de ocorrências antes da leitura
+do gabarito. Cada captura deve provar seus próprios fatos, incluindo
+origem, escopo, dono e medida. Os offsets podem diferir; não se aceita
+uma equivalência por duas saídas igualmente erradas.
+
+O resultado é separado dos pares da mesma modalidade e não entra em
+seus pisos ou contagens de famílias. Não avalia áudio, reconhecimento
+de fala, equivalência populacional, custódia ou estudo oficial A3.
