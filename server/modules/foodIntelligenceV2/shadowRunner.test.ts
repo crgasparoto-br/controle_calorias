@@ -73,6 +73,43 @@ describe("#1307 read-only V1/V2 shadow execution", () => {
     expect(f.emit).not.toHaveBeenCalled();
   });
 
+  it("honors a flag-off change for the next request after a completed shadow run", async () => {
+    const f = fixture();
+    const deps = { ...f.deps, enabled: undefined };
+    const first = { text: "100 g de arroz" };
+    const second = { text: "100 g de banana" };
+    const firstV1 = baseV1();
+    const secondV1 = baseV1();
+    f.runV1.mockResolvedValueOnce(firstV1).mockResolvedValueOnce(secondV1);
+    const shadowCalls = () => [
+      f.verifyGateA, f.trackShadowTask, f.load, f.readLocal,
+      f.readPendingEvidence, f.stagePendingEvidence, f.emit,
+    ].map(mock => mock.mock.calls.length);
+    const previousFlag = process.env.FOOD_V2_SHADOW_ENABLED;
+    try {
+      process.env.FOOD_V2_SHADOW_ENABLED = "true";
+      await expect(runMealWithFoodV2Shadow(first, deps)).resolves.toBe(firstV1);
+      await f.waitForShadow();
+      expect(f.verifyGateA).toHaveBeenCalledOnce();
+      expect(f.trackShadowTask).toHaveBeenCalledOnce();
+      expect(f.load).toHaveBeenCalled();
+      expect(f.emit).toHaveBeenCalledOnce();
+      const before = shadowCalls();
+      const firstEvent = structuredClone(f.emit.mock.calls[0][0]);
+
+      process.env.FOOD_V2_SHADOW_ENABLED = "false";
+      await expect(runMealWithFoodV2Shadow(second, deps)).resolves.toBe(secondV1);
+      await f.waitForShadow();
+
+      expect(f.runV1.mock.calls).toEqual([[first], [second]]);
+      expect(shadowCalls()).toEqual(before);
+      expect(f.emit.mock.calls).toEqual([[firstEvent]]);
+    } finally {
+      if (previousFlag === undefined) delete process.env.FOOD_V2_SHADOW_ENABLED;
+      else process.env.FOOD_V2_SHADOW_ENABLED = previousFlag;
+    }
+  });
+
   it("A-025 leaves V1 untouched by optional accessors when shadow is disabled or Gate A is absent", async () => {
     for (const noShadow of ["flag-off", "no-gate"] as const) {
       const f = fixture();
