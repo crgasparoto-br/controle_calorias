@@ -1272,3 +1272,99 @@ describe("public coffee and pudding attachment probe", () => {
       .toMatchObject({ ["holdout/" + modality + "/ingredient-measured/transfer-owner"]: { "reference-invalid": 1 } });
   });
 });
+
+describe("two locally measured occurrences of the same ingredient", () => {
+  it.each(["text", "audio_transcript"] as const)("keeps each measure on its own occurrence in %s", async modality => {
+    const profile = { profile: "r3-material-proof-v2" };
+    const rows = [
+      input(1, "pão com 2 g de canela; mingau com 5 g de canela", modality),
+      input(2, "mingau com 5 g de canela; pão com 2 g de canela", modality),
+      input(3, "pão com 3 g de canela; mingau com 5 g de canela", modality),
+    ];
+    // Literal oracle authored independently of capture, in source order.
+    const expected = [
+      [["pão", 2], ["mingau", 5]],
+      [["mingau", 5], ["pão", 2]],
+      [["pão", 3], ["mingau", 5]],
+    ] as const;
+    const labels = rows.map(({ id, text }, i) => ({ id, facts: expected[i].map(([owner, value]) => {
+      const measure = value + " g";
+      const scope = at(text, owner + " com " + measure + " de canela");
+      return { kind: "ingredient-measured", scope,
+        owner: { name: at(text, owner, scope.start), nameHint: owner === "pão" ? "pao" : owner, whole: { status: "absent" } },
+        ingredient: at(text, "canela", scope.start), amount: { value, unit: "g", measure: at(text, measure, scope.start) } };
+    }) }));
+    const projection = prepareUnquantifiedMaterialProofInputs(seal(rows, [], labels, profile));
+    const outputs = await Promise.all(projection.inputs.map(async ({ id, ...req }) => {
+      const result = await diagnoseFoodMaterialUnquantifiedIncrements({
+        ...req, lexiconRevision: projection.lexiconRevision, locale: "pt-BR", ownerUserId: null,
+        now: new Date("2026-11-25T00:00:00Z"),
+      }, { load: async () => snapshot });
+      if (!result.ok) throw new Error("public fixture capture failed");
+      return { id, result };
+    }));
+    const minimum = { split: "holdout", modality, kind: "ingredient-measured", families: 1, preserve: 1, change: 1 } as const;
+    const selections = [
+      { aligned: [[0, 1], [1, 0]], changeValueAt: null, transferOwnerAt: null },
+      { aligned: [[0, 0], [1, 1]], changeValueAt: 0, transferOwnerAt: null },
+    ];
+    const compare = (captured = outputs, selection = selections, readLabels?: ReturnType<typeof seal>["readLabels"]) => {
+      const packet = seal(rows, captured, labels, profile);
+      const plan = json({
+        version: 2, manifestSha256: packet.pinnedManifestSha256, projectionSha256: digest(json(projection)),
+        excludedFamilies: [], minima: [minimum], pairs: [
+          { members: [rows[0].id, rows[1].id], kind: minimum.kind, expectation: "preserve" },
+          { members: [rows[0].id, rows[2].id], kind: minimum.kind, expectation: "change" },
+        ],
+      });
+      const pinnedPlanSha256 = digest(plan);
+      const alignment = json({ version: 2, planSha256: pinnedPlanSha256, pairs: selection });
+      return compareSealedUnquantifiedMaterialPairs({ ...packet, readLabels: readLabels ?? packet.readLabels }, {
+        plan, pinnedPlanSha256, alignment, pinnedAlignmentSha256: digest(alignment),
+        requiredCells: [minimum], protocolExcludedFamilies: [],
+      });
+    };
+    const clean = compare();
+    expect(clean.totals).toEqual({ verified: 6, abstained: 0, missing: 0, mismatch: 0, duplicate: 0, extra: 0 });
+    expect(clean.pairResults?.map(row => row.result)).toEqual(["pass", "pass"]);
+    expect(compare(outputs, [{ ...selections[0], aligned: [[0, 0], [1, 1]] }, selections[1]])
+      .pairResults?.map(row => row.result)).toEqual(["reference-invalid", "pass"]);
+    expect(compare(outputs, [selections[0], { ...selections[1], changeValueAt: 1 }])
+      .pairResults?.map(row => row.result)).toEqual(["pass", "reference-invalid"]);
+
+    const missing = structuredClone(outputs);
+    const altered = missing.find(row => row.id === rows[2].id)!;
+    altered.result.observations = altered.result.observations.filter(occurrence => occurrence.identityHints.foodName !== "mingau");
+    const omitted = compare(missing);
+    expect(omitted.totals).toMatchObject({ verified: 5, missing: 1 });
+    expect(omitted.pairResults?.map(row => row.result)).toEqual(["pass", "member-unproved"]);
+
+    const repeated = structuredClone(outputs);
+    const repeatedCase = repeated.find(row => row.id === rows[2].id)!;
+    const original = repeatedCase.result.observations.find(row => row.identityHints.foodName === "mingau")!;
+    const duplicate: FoodMaterialObservation = JSON.parse(JSON.stringify(original)
+      .replaceAll(original.observationId, original.observationId + "-repeat"));
+    for (const entry of duplicate.evidence) {
+      if (entry.field === "identity.foodName") entry.evidenceId += "-repeat";
+    }
+    // A fresh ID does not make a second material claim on the same span valid.
+    repeatedCase.result.observations.push(duplicate);
+    const unopened = vi.fn(() => { throw new Error("labels unexpected"); });
+    expect(() => compare(repeated, selections, unopened)).toThrow("invalid-wire");
+    expect(unopened).not.toHaveBeenCalled();
+
+    const swapped = structuredClone(outputs);
+    const swappedCase = swapped.find(row => row.id === rows[2].id)!;
+    for (const occurrence of swappedCase.result.observations) {
+      const claim = occurrence.materialClaims.find(claim => claim.kind === "ingredient");
+      if (!claim || claim.kind !== "ingredient" || !claim.amount) throw new Error("expected measured claim");
+      const amount = claim.amount;
+      const evidence = occurrence.evidence.find(e => e.evidenceId === amount.evidenceId)!;
+      amount.value = evidence.value = occurrence.identityHints.foodName === "mingau" ? 3 : 5;
+    }
+    expect(parseFoodMaterialObservationBatch(swappedCase.result.observations).ok).toBe(true);
+    const swappedReport = compare(swapped);
+    expect(swappedReport.totals).toMatchObject({ verified: 4, mismatch: 2 });
+    expect(swappedReport.pairResults?.map(row => row.result)).toEqual(["pass", "member-unproved"]);
+  });
+});
