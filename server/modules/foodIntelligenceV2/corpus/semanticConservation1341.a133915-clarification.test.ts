@@ -84,6 +84,34 @@ describe.each(["text", "audio_transcript"] as const)("complete projection %s", m
     const field = "writtenMeasureForClarification";
     const written = affected.flatMap(row => field in row ? [row] : []);
     expect(written).toHaveLength(expectedLiteral ? 1 : 0);
+    if (id === "increment") {
+      // The old field must stay absent. R4 carries this literal only on the
+      // unresolved increment, not as a resolved amount or food identity.
+      expect(affected).toHaveLength(1);
+      const pending = affected[0]?.pendingObservation;
+      const anchor = (literal: string) => {
+        const start = raw.indexOf(literal);
+        expect(start).toBeGreaterThanOrEqual(0);
+        return { sourceRef, region: null, span: { start, end: start + literal.length } };
+      };
+      const proof = pending?.clarificationEvidence;
+      expect(proof).toMatchObject({
+        measure: { literal: "100 ml", value: 100, unit: "ml", anchor: anchor("100 ml") },
+        writtenNominal: { literal: "leite", anchor: anchor("leite") },
+      });
+      expect(pending?.identityHints.foodName).toBeNull();
+      expect(pending?.quantityHints).toMatchObject({ value: null, unit: null, servingText: null });
+      expect(pending?.materialClaims).toHaveLength(1);
+      expect(pending?.materialClaims[0]).toMatchObject({
+        kind: "increment", target: null, ingredient: null, unresolvedAmount: null,
+        binding: { status: "unresolved", reason: "owner_unknown", candidateObservationIds: [] },
+        operatorEvidenceId: proof?.operatorEvidenceId,
+      });
+      expect(pending?.evidence).toContainEqual(expect.objectContaining({
+        evidenceId: proof?.operatorEvidenceId, field: "material.increment", anchor: anchor("mais"),
+      }));
+      expect(JSON.stringify({ previous, unquantified, ordinary })).not.toContain("clarificationEvidence");
+    }
     if (written.length > 0) {
       const row = written[0] as typeof written[number] & {writtenMeasureForClarification:WrittenAffectedMeasure};
       const proof = row.writtenMeasureForClarification;
