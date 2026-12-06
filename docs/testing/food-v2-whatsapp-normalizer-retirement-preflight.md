@@ -1,0 +1,48 @@
+# Pré-voo de retirada do normalizador legado do WhatsApp
+
+Recorte de evidência da #1297 / #1304 / #1313. Base observada: `develop@fc0fb809ba60ce7708e693be35a1f898650ddf64`, árvore `fb001876568e579f03c20cf1c687b8bafe8ba96a`. Este inventário não muda o contrato da ADR, não certifica paridade e não autoriza remover código, reclassificar fontes ou fazer cutover.
+
+## Alcance no build do servidor
+
+O build de [package.json](../../package.json) empacota `server/_core/index.ts` com esbuild. Uma execução local com Node 24.22.3, esbuild 0.25.10 e o lockfile dessa base encontrou 539 arquivos de entrada. A lista inclui `server/whatsappIntentWebhook.ts` e `server/modules/whatsapp/foodClarificationContract.ts`, mas não `inboundNormalizer.ts` nem `informalLanguageNormalizer.ts`. A busca de consumidores no código rastreado encontrou os dois módulos acoplados entre si e usados por testes, sem outra importação direta fora de testes. O arquivo entregue pelo build de teste teve SHA-256 `df8f4860d07109c1ad18fa33e6703a768377076ff56b84c1a67368451c212fd0`.
+
+Como controle, repetir o build com plugin `onResolve` que falha em importações contendo `inboundNormalizer` ou `informalLanguageNormalizer` preservou os bytes. Proibir `foodClarificationContract` com o mesmo mecanismo fez a build falhar, mostrando que o controle detecta uma dependência ativa. Isso vale para o entrypoint e a configuração versionados; não demonstra todos os processos hospedados, usos dinâmicos arbitrários nem comportamento funcional fora desse bundle. O [Vercel](../../vercel.json) encaminha a API ao serviço separado; esta prova não consultou o deploy real.
+
+O [ledger](../../architecture-debt.json) contém três exceções para dois símbolos desse normalizador (`BUILT_IN_REPLACEMENTS` e `UNCERTAIN_PORTION_PATTERNS`). A exceção de `SAFE_TYPO_REPLACEMENTS` pertence ao contrato ativo de esclarecimento e não faz parte deste pré-voo. Em ensaio somente em leitura com essa árvore e [validador](../../scripts/food-architecture-debt.ts), os 13 fingerprints continuam presentes: 12 tornam-se erros em 12/01/2027 (UTC), o último em 16/01 (UTC), se nada mudar. A presença no detector, a alcançabilidade no bundle e a cobertura dos testes são fatos distintos.
+
+Para reproduzir o inventário do build com as dependências do lockfile, sem iniciar servidor:
+
+```sh
+out="$(mktemp -d)"
+pnpm exec esbuild server/_core/index.ts --platform=node --packages=external \
+  --bundle --format=esm --outdir="$out" --metafile="$out/metafile.json"
+node -e 'const m=require(process.argv[1]);const p=Object.keys(m.inputs);console.log(JSON.stringify({total:p.length,targets:p.filter(x=>/inboundNormalizer|informalLanguageNormalizer|foodClarificationContract|whatsappIntentWebhook/.test(x))}))' "$out/metafile.json"
+sha256sum "$out/index.js"
+```
+
+## Mapa das 14 proteções
+
+As linhas abaixo são da base acima; os dois arquivos históricos continuam intactos. “Sucessor parcial” aponta uma propriedade observável, não equivalência de objetos ou substituição de teste. Normalização textual indiscriminada, confiança fixa ou `clarificationQuestion` no módulo de canal não são oráculos para a V2: a ADR exige evidência tipada, autoridade do léxico e decisão de dúvida fora do normalizador.
+
+| Caso no teste histórico | Proteção que importa | Sucessor mais próximo e o que não prova |
+| --- | --- | --- |
+| [Entrada: texto](../../server/modules/whatsapp/inboundNormalizer.test.ts#L5) | Preservar alimento, 100 g e destino da refeição, sem inventar ambiguidade | [Compreensão: posição do comando](../../server/modules/foodIntelligenceV2/linguisticComprehension.test.ts#L54) e [destino operacional](../../server/modules/foodIntelligenceV2/linguisticComprehension.test.ts#L818). Parciais; não substituem metadados da entrada e rota do WhatsApp. |
+| [Entrada: áudio transcrito](../../server/modules/whatsapp/inboundNormalizer.test.ts#L29) | Preservar texto de origem e modalidade até o fluxo alimentar | [Executor textual com ID de ciclo](../../server/modules/whatsapp/intentActions.productionChain.issue855.test.ts#L181) e [evidência com origem de transcrição](../../server/modules/foodIntelligenceV2/linguisticComprehension.test.ts#L654). Não é prova de ASR nem da frase histórica integral. |
+| [Entrada: áudio sem transcrição](../../server/modules/whatsapp/inboundNormalizer.test.ts#L52) | Não inferir alimento nem gravar sem fonte | [Webhook: falha e texto vazio](../../server/whatsappWebhook.audioTranscription.test.ts#L223) verifica zero chamadas de inferência e zero refeições, com aviso. É a propriedade de segurança do caminho atual, não a redação do contrato legado. |
+| [Entrada: foto com legenda](../../server/modules/whatsapp/inboundNormalizer.test.ts#L67) | Manter legenda e quantidade vinculadas sem confundir modalidade | [Webhook: quantidade da legenda](../../server/whatsappWebhook.image.test.ts#L345) e [schema de mídia](../../server/modules/whatsapp/canonicalIntentSchema.test.ts#L107), parciais: não reexecutam a antiga classificação completa da imagem. |
+| [Entrada: rótulo extraído](../../server/modules/whatsapp/inboundNormalizer.test.ts#L89) | Preservar proveniência do OCR sem tratá-lo como fato de alimento | [Schema de mídia](../../server/modules/whatsapp/canonicalIntentSchema.test.ts#L107) e [teste que não transforma linhas de rótulo em alimentos](../../server/modules/foodIntelligenceV2/linguisticComprehension.test.ts#L422). Falta reconciliação do percurso e da confiança. |
+| [Entrada: foto sem evidência suficiente](../../server/modules/whatsapp/inboundNormalizer.test.ts#L116) | Não inventar identidade, encaminhar falta de evidência | [OCR sem região](../../server/modules/foodIntelligenceV2/linguisticComprehension.test.ts#L441) é parcial e não prova a resposta da foto sem texto nem OCR no webhook. |
+| [Entrada: conteúdo hostil em mídia](../../server/modules/whatsapp/inboundNormalizer.test.ts#L132) | Legenda e transcrição tratadas como dados e sem execução da instrução | [Guard testado nas duas origens](../../server/modules/whatsapp/promptInjectionGuard.test.ts#L37). Falta reconciliar com o teste do caminho completo e garantir a preservação dos limites do canal. |
+| [Léxico: quantidade, acento e abreviação](../../server/modules/whatsapp/informalLanguageNormalizer.test.ts#L6) | Conservar número, fatia, pão, relação com ingrediente e texto bruto | [Flexão governada](../../server/modules/foodIntelligenceV2/linguisticComprehension.test.ts#L80) e [alias de unidade com origem](../../server/modules/foodIntelligenceV2/linguisticComprehension.test.ts#L924) são parciais; falta um caso conjunto da frase com abreviação. |
+| [Léxico: marca incompleta de café](../../server/modules/whatsapp/informalLanguageNormalizer.test.ts#L21) | Reter marca sem completar com confiança inventada | [Testes de marca e léxico governado](../../server/modules/foodIntelligenceV2/linguisticComprehension.test.ts#L620). Não foi localizada equivalência V2 para a marca específica; a confiança antiga não autoriza alias global. |
+| [Léxico: bebida zero](../../server/modules/whatsapp/informalLanguageNormalizer.test.ts#L35) | Não apagar o qualificador material ao tratar termo informal | [A-011: qualificador zero](../../server/modules/foodIntelligenceV2/linguisticComprehension.test.ts#L1003) protege a classe. Falta par histórico com expansão autorizada do termo. |
+| [Léxico: marca regional](../../server/modules/whatsapp/informalLanguageNormalizer.test.ts#L44) | Separar a identidade e reter a marca como evidência | [A-009: marcas plurais](../../server/modules/foodIntelligenceV2/linguisticComprehension.test.ts#L859), parcial; não valida marca regional específica ou seu alias. |
+| [Léxico: porção incerta](../../server/modules/whatsapp/informalLanguageNormalizer.test.ts#L53) | Pedir quantidade, sem adivinhar valor ou unidade | [Golden Corpus `c-porcao-tiquinho`](../../server/modules/foodIntelligenceV2/corpus/data.test.fixture.ts#L1539) prova o invariante com outro alimento, não a equivalência lexical e de resposta para o caso de azeite. |
+| [Léxico: alias pessoal e candidato global](../../server/modules/whatsapp/informalLanguageNormalizer.test.ts#L61) | Restringir alias à pessoa certa e não aplicar candidato global | [Léxico pessoal por proprietário](../../server/modules/foodIntelligenceV2/linguisticComprehension.test.ts#L470) e [consulta isolada/revogação](../../server/modules/foodIntelligenceV2/linguisticLexiconRepository.test.ts#L227). Falta um teste conjunto de uso pessoal e encaminhamento privado do candidato para curadoria; não publicar candidato na base global. |
+| [Integração: original e normalizado](../../server/modules/whatsapp/informalLanguageNormalizer.test.ts#L90) | Não apagar texto original, manter ponte de evidência de transformação | [Léxico rastreado sem apagar evidência bruta](../../server/modules/foodIntelligenceV2/linguisticComprehension.test.ts#L462). Não prova equivalência do `routerText` legado nem exige remontar texto no V2. |
+
+O contraste de [dono lexical R1300-03](../../scripts/food-intelligence-architecture.test.ts#L752) também permanece. Ele prova diferença observável em função, não alcance no app. As fontes históricas congeladas usadas pelo inventário não devem ser regeneradas para simular quitação.
+
+## Condição para avançar
+
+Confirmar o alcance pelos caminhos reais de entrega e provar onde cada proteção válida fica coberta, incluindo as lacunas acima. Uma entrada só sai do ledger junto com a retirada da violação real, não por mover módulo para fugir do detector. Quando uma capacidade depende de dados ou de autorização da V2, registrar a decisão na ADR e obter aprovação no fluxo da #1313. Nada neste documento altera V1, corpus, holdout, gates, prazos ou o estudo reservado da #1341.
