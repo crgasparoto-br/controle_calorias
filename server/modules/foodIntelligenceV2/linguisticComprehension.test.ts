@@ -51,6 +51,34 @@ describe("Camada de Compreensão Linguística #1304", () => {
     expect([a, b, c].every(item => item.identityHints.foodName === "mortadela")).toBe(true);
   });
 
+  it.each(["text", "audio_transcript"] as const)(
+    "#1313 preserva entrada informal histórica e quantidade com proveniência (%s)",
+    async modality => {
+      // Public fixture from informalLanguageNormalizer.test.ts. This checks
+      // V2's own observation, not equivalence to the legacy routerText.
+      const sourceRef = `synthetic:1313:informal:${modality}`;
+      const origin = modality === "text" ? "text" : "transcription";
+      for (const [rawText, quantity] of [
+        ["2 fatia pao c queijo", 2],
+        ["3 fatia pao c queijo", 3],
+      ] as const) {
+        const observations = await analyze(rawText, [], { modality, sourceRef });
+        expect(observations).toHaveLength(1);
+        const [observation] = observations;
+        const span = { start: 0, end: rawText.length };
+        expect(observation).toMatchObject({
+          rawInput: rawText, modality,
+          surfaceSpan: { sourceRef, span },
+          quantityHints: { value: quantity, unit: "fatia" },
+        });
+        expect(observation.evidence.filter(item => item.field === "quantity.value"))
+          .toEqual([expect.objectContaining({
+            value: quantity, origin, anchor: expect.objectContaining({ sourceRef, span }),
+          })]);
+      }
+    },
+  );
+
   it("preserva o mesmo alimento quando a operação canônica muda de posição", async () => {
     const phrases = [
       "Adicionar ao café da manhã 1,5 fatias de mortadela",
