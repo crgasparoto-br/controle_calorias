@@ -224,8 +224,8 @@ describe("#1305 Food Intelligence V2 — núcleo", () => {
   it.each(["text", "audio_transcript"] as const)(
     "não mede o 'tiquinho' histórico, mas mantém gramas explícitas na mesma via (%s)",
     async (modality) => {
-      // Public legacy fixture from #427. Exercise real parsing and resolution;
-      // the only substitute is the in-memory governed knowledge boundary.
+      // Public legacy fixture from #427. Use the real parser and resolver
+      // with an empty test lexicon and an in-memory knowledge boundary.
       const profile: GovernedFoodMatch = {
         ...match, variantName: "Azeite", portions: [],
         sourceReference: "https://example.invalid/1313/synthetic-profile",
@@ -258,6 +258,20 @@ describe("#1305 Food Intelligence V2 — núcleo", () => {
         quantity: { value: null, unit: null, grams: null, milliliters: null, evidenceIds: [] },
         nutrition: { consumed: null, verified: false },
       });
+      // Force a match for the same observation as a counterfactual. This
+      // tests quantity independently of the lookup miss, not identity parsing.
+      const availableProfile = fakeStore(profile);
+      const knownButUnmeasured = await resolveFoodObservation(vague[0], context, availableProfile);
+      expect(availableProfile.readLocal).toHaveBeenCalledTimes(1);
+      expect(knownButUnmeasured).toMatchObject({
+        status: "partially_resolved", nextAction: "clarify",
+        identity: { variantId: profile.variantId },
+        reasonCodes: ["quantity_missing"],
+        quantity: { value: null, unit: null, grams: null, milliliters: null, evidenceIds: [] },
+        nutrition: { consumed: null, verified: false },
+      });
+      expect(availableProfile.stagePendingEvidence).not.toHaveBeenCalled();
+      expect(parseFoodResolutionDecision(knownButUnmeasured).ok).toBe(true);
       // No claim that the parser has isolated the food or that the user-facing
       // question asks only about quantity. Use an explicit-quantity control to
       // rule out a fixture that abstains from all inputs.
@@ -268,7 +282,7 @@ describe("#1305 Food Intelligence V2 — núcleo", () => {
       expect(measured).toMatchObject({
         status: "resolved", nextAction: "propose",
         quantity: { value: 5, unit: "g", grams: 5, milliliters: null },
-        nutrition: { verified: true, consumed: expect.any(Object) },
+        nutrition: { verified: true, consumed: { calories: 35, protein: 0, carbs: 0, fat: 4 } },
       });
       expect(knowledge.readLocal).toHaveBeenCalledWith(expect.objectContaining({ normalizedName: "azeite" }));
       expect(knowledge.stagePendingEvidence).not.toHaveBeenCalled();
