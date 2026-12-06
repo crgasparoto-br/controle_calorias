@@ -964,6 +964,14 @@ O auxiliar isolado de projeções compara a transferência por papéis: o fato
 com ingrediente e o irmão sem ingrediente trocam os dois donos originais,
 sem mudar ingrediente, valor, unidade, estado ou os demais fatos. A medida
 do alimento inteiro segue o dono original, não o papel no par. Cada membro
-observado precisa coincidir com sua própria referência. O contrato
-de alinhamento selado e o pré-voo não aceitam esse contraste de vínculo
-neste recorte; os controles do auxiliar não dão crédito no estudo A3.
+observado precisa coincidir com sua própria referência.
+
+Planos e alinhamentos na versão 1 continuam a pontuar somente preservação
+e mudança de valor. Na versão 2, a transferência tem declaração, seleção
+e mínimo de famílias próprios (`transferOwner`), além de resultado em
+`transfer-owner`. A seleção exige índices distintos para o ingrediente
+medido e o irmão independente; trocar o tipo de seleção, ou fornecer dois
+seletores no mesmo par, falha antes de ler os rótulos. Os fatos e as
+medidas integrais são conferidos no oráculo após essa validação. O
+contraste de valor e a transferência não contam um para o piso do outro.
+O diagnóstico não dá crédito no estudo A3 e não demonstra custódia.
