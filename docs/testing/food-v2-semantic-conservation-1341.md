@@ -974,4 +974,11 @@ medido e o irmão independente; trocar o tipo de seleção, ou fornecer dois
 seletores no mesmo par, falha antes de ler os rótulos. Os fatos e as
 medidas integrais são conferidos no oráculo após essa validação. O
 contraste de valor e a transferência não contam um para o piso do outro.
-O diagnóstico não dá crédito no estudo A3 e não demonstra custódia.
+Além das contagens de pares, o relatório v2 traz `pairFamilyStrata`
+por divisão, modalidade, tipo de fato e relação. Ele distingue famílias
+declaradas, famílias com todos os pares daquele estrato aprovados e
+famílias com pelo menos um par não aprovado, sem expor identificadores.
+Vários pares aprovados da mesma família contam uma vez; um par não
+aprovado impede o crédito da família naquele estrato. O relatório v1
+não muda. Isso não mede famílias aprovadas no estudo A3 nem demonstra
+custódia.
