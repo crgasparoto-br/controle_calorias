@@ -1155,9 +1155,14 @@ describe("public coffee and pudding attachment probe", () => {
       { row: input(2, "2 fatias de pudim; 1 copo de café com 2 g de açúcar", modality), measured: "café", sibling: "pudim" },
       { row: input(3, "1 copo de café; 2 fatias de pudim com 2 g de açúcar", modality), measured: "pudim", sibling: "café" },
       { row: input(4, "1 copo de café com 3 g de açúcar; 2 fatias de pudim", modality), measured: "café", sibling: "pudim" },
+      { row: input(5, "1 copo de café com 2 g de açúcar ; 2 fatias de pudim", modality), measured: "café", sibling: "pudim" },
+      { row: { ...input(6, "1 copo de café com 4 g de açúcar; 2 fatias de pudim", modality),
+        semanticGroup: "7".repeat(32) }, measured: "café", sibling: "pudim" },
+      { row: { ...input(7, "1 copo de café com 5 g de açúcar; 2 fatias de pudim", modality),
+        semanticGroup: "7".repeat(32) }, measured: "café", sibling: "pudim" },
     ];
     const labels = cases.map(({ row: { id, text }, measured, sibling }, ordinal) => {
-      const value = ordinal === 3 ? 3 : 2, measure = value + " g";
+      const value = [2, 2, 2, 3, 2, 4, 5][ordinal], measure = value + " g";
       const scoped = (noun: string) => {
         const coffee = noun === "café", literal = coffee ? "1 copo" : "2 fatias";
         return { surface: literal + " de " + noun,
@@ -1180,7 +1185,7 @@ describe("public coffee and pudding attachment probe", () => {
       }, { load: async () => snapshot }) })));
     const packet = seal(cases.map(c => c.row), captured, labels, version);
     expect(compareSealedUnquantifiedMaterialProof(packet).totals).toEqual({
-      verified: 8, abstained: 0, mismatch: 0, missing: 0, duplicate: 0, extra: 0,
+      verified: 14, abstained: 0, mismatch: 0, missing: 0, duplicate: 0, extra: 0,
     });
     const minimum = { split: "holdout", modality, kind: "ingredient-measured",
       families: 1, preserve: 1, change: 1 } as const;
@@ -1196,10 +1201,12 @@ describe("public coffee and pudding attachment probe", () => {
     const alignment = json({ version: 1, planSha256: pinnedPlanSha256, pairs: [
       { aligned, changeValueAt: null }, { aligned, changeValueAt: 0 },
     ] });
-    expect(compareSealedUnquantifiedMaterialPairs(packet, {
+    const legacy = compareSealedUnquantifiedMaterialPairs(packet, {
       plan, pinnedPlanSha256, alignment, pinnedAlignmentSha256: digest(alignment),
       requiredCells: [minimum], protocolExcludedFamilies: [],
-    }).pairStrata).toMatchObject({
+    });
+    expect(legacy).not.toHaveProperty("pairFamilyStrata");
+    expect(legacy.pairStrata).toMatchObject({
       ["holdout/" + modality + "/ingredient-measured/preserve"]: { pass: 1 },
       ["holdout/" + modality + "/ingredient-measured/change"]: { "reference-invalid": 1 },
     });
@@ -1229,6 +1236,23 @@ describe("public coffee and pudding attachment probe", () => {
       ["holdout/" + modality + "/ingredient-measured/change"]: { pass: 1 },
       ["holdout/" + modality + "/ingredient-measured/transfer-owner"]: { pass: 1 },
     });
+
+    const linked = (from: number, to: number) => ({ ...keep, members: [cases[from].row.id, cases[to].row.id] });
+    const key = "holdout/" + modality + "/ingredient-measured/";
+    const twoFamilies = { ...both, families: 2, preserve: 2 };
+    const breadth = compareV2([keep, linked(0, 4), linked(5, 6), numeric, transfer],
+      [noChange, noChange, noChange, valueChange, ownerTransfer], twoFamilies, twoFamilies);
+    expect(breadth.pairStrata?.[key + "preserve"]).toEqual({ pass: 2, "reference-invalid": 1 });
+    expect(breadth.pairFamilyStrata).toEqual({
+      [key + "preserve"]: { declared: 2, allPairsPassed: 1, anyPairFailed: 1 },
+      [key + "change"]: { declared: 1, allPairsPassed: 1, anyPairFailed: 0 },
+      [key + "transfer-owner"]: { declared: 1, allPairsPassed: 1, anyPairFailed: 0 },
+    });
+    const mixed = compareV2([linked(1, 3), keep, linked(0, 4), linked(5, 6), numeric, transfer],
+      [noChange, noChange, noChange, noChange, valueChange, ownerTransfer], twoFamilies, twoFamilies);
+    expect(mixed.pairFamilyStrata?.[key + "preserve"])
+      .toEqual({ declared: 2, allPairsPassed: 0, anyPairFailed: 2 });
+    expect(JSON.stringify(mixed.pairFamilyStrata)).not.toContain(cases[5].row.semanticGroup);
 
     packet.readLabels.mockClear();
     expect(() => compareV2(undefined, [noChange, ownerTransfer, ownerTransfer])).toThrow("pair-alignment-contrast");

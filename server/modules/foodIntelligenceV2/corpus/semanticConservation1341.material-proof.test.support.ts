@@ -1174,6 +1174,7 @@ function compareSealedMaterialProofFor(
     }, alignment ? (fact, observation) => matches.set(fact, observation) : undefined);
   }
   const pairStrata: Record<string, Record<string, number>> = {};
+  const familyPasses = new Map<string, Map<string, boolean>>();
   const pairResults: { ordinal: number; stratum: string; result: ReturnType<typeof evaluateMaterialPair> }[] = [];
   if (plan && alignment) {
     const facts = new Map([...labels].map(([id, row]) => [id, row.facts]));
@@ -1188,6 +1189,13 @@ function compareSealedMaterialProofFor(
       pairResults.push({ ordinal: i + 1, stratum: cell, result });
       const bucket = pairStrata[cell] ??= {};
       bucket[result] = (bucket[result] ?? 0) + 1;
+      // The validated plan binds both members to the same declared family.
+      // A non-pass is sticky: another approved pair cannot rescue this family.
+      if (plan.version === 2 && first) {
+        const families = familyPasses.get(cell) ?? new Map<string, boolean>();
+        families.set(first.semanticGroup, (families.get(first.semanticGroup) ?? true) && result === "pass");
+        familyPasses.set(cell, families);
+      }
     }
   }
   return { authority: "diagnostic-only", profile: version, studyId: manifest.studyId, runId: receipt.runId,
@@ -1199,6 +1207,12 @@ function compareSealedMaterialProofFor(
     ...(alignedBinding && binding && alignment ? {
       pairScoring: "same-modality-diagnostic", planSha256: binding.pinnedPlanSha256,
       alignmentSha256: alignedBinding.pinnedAlignmentSha256, pairStrata, pairResults,
+      ...(plan?.version === 2 ? {
+        pairFamilyStrata: Object.fromEntries([...familyPasses].map(([cell, families]) => {
+          const allPairsPassed = [...families.values()].filter(Boolean).length;
+          return [cell, { declared: families.size, allPairsPassed, anyPairFailed: families.size - allPairsPassed }];
+        })),
+      } : {}),
     } : {}) };
 }
 
