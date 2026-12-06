@@ -800,12 +800,15 @@ export function compareSealedUnquantifiedMaterialProof(config: SealedMaterialPro
 
 const planningKind = z.enum(["ingredient-measured", "negation-local", "pending-increment", "independent-sibling"]);
 const planningPolarity = z.enum(["preserve", "change"]);
-const planningMinima = z.array(z.strictObject({
+const familyFloor = z.number().int().min(1).max(maxCases);
+const planningMinimum = z.strictObject({
   split, modality, kind: planningKind,
-  families: z.number().int().min(1).max(maxCases),
-  preserve: z.number().int().min(1).max(maxCases),
-  change: z.number().int().min(1).max(maxCases),
-})).min(1).max(16);
+  families: familyFloor,
+  preserve: familyFloor,
+  change: familyFloor,
+});
+const planningMinima = z.array(planningMinimum).min(1).max(16);
+const planningMinimaV2 = z.array(planningMinimum.extend({ transferOwner: familyFloor.optional() })).min(1).max(16);
 const planningExcludedFamilies = z.array(id).max(maxCases);
 const planningWire = z.strictObject({
   version: z.literal(1),
@@ -819,7 +822,16 @@ const planningWire = z.strictObject({
 });
 
 type PlanningCell = Pick<Input, "split" | "modality"> & { kind: Fact["kind"] };
-type PlanningMinimum = z.infer<typeof planningMinima>[number];
+const planningWireV2 = planningWire.extend({
+  version: z.literal(2),
+  minima: planningMinimaV2,
+  pairs: z.array(z.strictObject({
+    members: z.tuple([id, id]), kind: planningKind,
+    expectation: z.enum(["preserve", "change", "transfer-owner"]),
+  })).max(maxCases * 4),
+});
+const planningVersions = z.discriminatedUnion("version", [planningWire, planningWireV2]);
+type PlanningMinimum = z.infer<typeof planningMinimaV2>[number];
 const planningKey = ({ split, modality, kind }: PlanningCell) => [split, modality, kind].join("/");
 const rowCell = (row: Input, kind: Fact["kind"]) => planningKey({ ...row, kind });
 const sha256 = (value: Uint8Array) => createHash("sha256").update(value).digest("hex");
@@ -832,7 +844,7 @@ type RegisteredPlanBinding = Readonly<{
 
 function readRegisteredPlan(binding: RegisteredPlanBinding, manifestSha256: string) {
   pin(binding.plan, binding.pinnedPlanSha256, "plan");
-  const plan = decode(binding.plan, planningWire, "plan");
+  const plan = decode(binding.plan, planningVersions, "plan");
   // Requiring the single compact parsed representation also rejects duplicate keys.
   if (sha256(Buffer.from(JSON.stringify(plan))) !== binding.pinnedPlanSha256) fail("plan-noncanonical");
   if (plan.manifestSha256 !== manifestSha256) fail("plan-manifest");
@@ -851,15 +863,27 @@ export function compareSealedUnquantifiedMaterialProofWithPlan(
 }
 
 const factIndex = z.number().int().nonnegative().lt(limits.observations);
+const alignedPair = z.strictObject({
+  aligned: z.array(z.tuple([factIndex, factIndex])).min(1).max(limits.observations),
+  // Contrast is one measured ingredient or one explicit, unattached pending amount.
+  changeValueAt: factIndex.nullable(),
+});
 const alignmentWire = z.strictObject({
   version: z.literal(1), planSha256: digest,
-  pairs: z.array(z.strictObject({
-    aligned: z.array(z.tuple([factIndex, factIndex])).min(1).max(limits.observations),
-    // Contrast is one measured ingredient or one explicit, unattached pending amount.
-    changeValueAt: factIndex.nullable(),
+  pairs: z.array(alignedPair).min(1).max(maxCases * 4),
+});
+const alignmentWireV2 = alignmentWire.extend({
+  version: z.literal(2),
+  pairs: z.array(alignedPair.extend({
+    // Role-aligned positions: measured ingredient, independent sibling.
+    transferOwnerAt: z.tuple([factIndex, factIndex]).nullable(),
   })).min(1).max(maxCases * 4),
 });
-type Alignment = z.infer<typeof alignmentWire>;
+const alignmentVersions = z.discriminatedUnion("version", [alignmentWire, alignmentWireV2]);
+type Alignment = z.infer<typeof alignmentVersions>;
+function ownerTransferAt(pair: Alignment["pairs"][number]) {
+  return "transferOwnerAt" in pair ? pair.transferOwnerAt : null;
+}
 type PlanningPolicy = Readonly<{
   // Both are supplied by the independent preregistration, not the proposed plan.
   requiredCells: readonly PlanningMinimum[];
@@ -917,23 +941,26 @@ function comparableValueFact(fact: Fact, kind: Fact["kind"]) {
 }
 
 function pairOutcome(
-  declaration: z.infer<typeof planningWire>["pairs"][number], alignment: Alignment["pairs"][number],
+  declaration: PairPlan["pairs"][number], alignment: Alignment["pairs"][number],
   inputs: ReadonlyMap<string, Input>, facts: ReadonlyMap<string, Fact[]>,
   proved: ReadonlyMap<string, ReadonlyMap<Fact, ProofObservation>>, incomplete: ReadonlySet<string>,
 ) {
   const [a, b] = declaration.members, left = facts.get(a), right = facts.get(b);
   const inputA = inputs.get(a), inputB = inputs.get(b);
   const { aligned, changeValueAt } = alignment;
+  const transfer = ownerTransferAt(alignment);
   if (!left || !right || !inputA || !inputB || a === b || inputA.semanticGroup !== inputB.semanticGroup ||
     rowCell(inputA, declaration.kind) !== rowCell(inputB, declaration.kind) ||
     aligned.length !== left.length || aligned.length !== right.length ||
     new Set(aligned.map(x => x[0])).size !== left.length || new Set(aligned.map(x => x[1])).size !== right.length ||
     aligned.some(([i, j]) => !left[i] || !right[j] || left[i].kind !== right[j].kind) ||
     !aligned.some(([i]) => left[i].kind === declaration.kind) ||
-    (declaration.expectation === "preserve" ? changeValueAt !== null :
-      changeValueAt === null || !supportsValueContrast(declaration.kind) || !aligned[changeValueAt] ||
+    (declaration.expectation === "change" &&
+      (changeValueAt === null || !supportsValueContrast(declaration.kind) || !aligned[changeValueAt] ||
       !comparableValueFact(left[aligned[changeValueAt][0]], declaration.kind) ||
-      !comparableValueFact(right[aligned[changeValueAt][1]], declaration.kind))) return "reference-invalid";
+      !comparableValueFact(right[aligned[changeValueAt][1]], declaration.kind)))) return "reference-invalid";
+  if (transfer && (left[aligned[transfer[0]][0]].kind !== "ingredient-measured" ||
+    left[aligned[transfer[1]][0]].kind !== "independent-sibling")) return "reference-invalid";
   const member = (side: 0 | 1, id: string, row: Input, labels: Fact[]) => ({
     complete: !incomplete.has(id),
     expected: aligned.map((pair, i) => pairTuple(row, labels[pair[side]], String(i))),
@@ -943,17 +970,19 @@ function pairOutcome(
     }),
   });
   return evaluateMaterialPair(member(0, a, inputA, left), member(1, b, inputB, right),
-    changeValueAt === null ? { relation: "preserve" } :
-      { relation: "change", occurrence: String(changeValueAt), field: "value" });
+    transfer ? { relation: "transfer-owner", measured: String(transfer[0]), sibling: String(transfer[1]) } :
+      changeValueAt === null ? { relation: "preserve" } :
+        { relation: "change", occurrence: String(changeValueAt), field: "value" });
 }
 
-type PairPlan = z.infer<typeof planningWire>;
+type PairPlan = z.infer<typeof planningVersions>;
+const transferFloor = (row: PlanningMinimum) => row.transferOwner ?? 0;
 type PairLabels = ReturnType<typeof labelsFor>;
 
 function validatePlanningInputs(
   plan: PairPlan, inputs: ReadonlyMap<string, Input>, policy: PlanningPolicy,
 ) {
-  const requiredRows = planningMinima.safeParse(policy.requiredCells);
+  const requiredRows = (plan.version === 2 ? planningMinimaV2 : planningMinima).safeParse(policy.requiredCells);
   if (!requiredRows.success) return fail("plan-required-cells");
   const required = new Map(requiredRows.data.map(cell => [planningKey(cell), cell]));
   const declared = new Set(plan.minima.map(planningKey));
@@ -962,7 +991,10 @@ function validatePlanningInputs(
   for (const minimum of plan.minima) {
     const floor = required.get(planningKey(minimum));
     if (!floor) return fail("plan-required-cells");
-    if (minimum.families < floor.families || minimum.preserve < floor.preserve || minimum.change < floor.change) {
+    if ((transferFloor(minimum) > 0) !== (transferFloor(floor) > 0) ||
+      (transferFloor(minimum) > 0 && minimum.kind !== "ingredient-measured")) fail("plan-transfer-unregistered");
+    if (minimum.families < floor.families || minimum.preserve < floor.preserve || minimum.change < floor.change ||
+      transferFloor(minimum) < transferFloor(floor)) {
       fail("plan-below-required-minimum");
     }
   }
@@ -991,7 +1023,10 @@ function validatePlanningInputs(
     used.add(signature);
     const cell = rowCell(a, pair.kind);
     if (cell !== rowCell(b, pair.kind) || a.semanticGroup !== b.semanticGroup) fail("plan-pair-cell");
-    if (!required.has(cell)) fail("plan-pair-unregistered");
+    const floor = required.get(cell);
+    if (!floor) return fail("plan-pair-unregistered");
+    if (pair.expectation === "transfer-owner" &&
+      (pair.kind !== "ingredient-measured" || transferFloor(floor) === 0)) fail("plan-transfer-unregistered");
     register(pairFamilies, cell + "/" + pair.expectation, a.semanticGroup);
   }
   for (const minimum of plan.minima) {
@@ -1000,8 +1035,10 @@ function validatePlanningInputs(
     if ((upperFamilies.get(minimum.split + "/" + minimum.modality)?.size ?? 0) < minimum.families) {
       fail("plan-family-minimum");
     }
-    for (const mode of ["preserve", "change"] as const) {
-      if ((pairFamilies.get(planningKey(minimum) + "/" + mode)?.size ?? 0) < minimum[mode]) fail("plan-pair-minimum");
+    for (const [mode, minimumFamilies] of [
+      ["preserve", minimum.preserve], ["change", minimum.change], ["transfer-owner", transferFloor(minimum)],
+    ] as const) {
+      if ((pairFamilies.get(planningKey(minimum) + "/" + mode)?.size ?? 0) < minimumFamilies) fail("plan-pair-minimum");
     }
   }
   return { checkedCells: required.size, checkedPairDeclarations: used.size };
@@ -1027,7 +1064,8 @@ function validatePlanningLabels(plan: PairPlan, inputs: ReadonlyMap<string, Inpu
 
 function validateAlignmentStructure(plan: PairPlan, alignment: Alignment) {
   const memberCardinalities = new Map<string, number>();
-  for (const [i, { aligned, changeValueAt }] of alignment.pairs.entries()) {
+  for (const [i, selection] of alignment.pairs.entries()) {
+    const { aligned, changeValueAt } = selection, transfer = ownerTransferAt(selection);
     if (new Set(aligned.map(x => x[0])).size !== aligned.length ||
         new Set(aligned.map(x => x[1])).size !== aligned.length) fail("pair-alignment-one-to-one");
     // With one alignment per labeled occurrence, both sides must be permutations
@@ -1041,10 +1079,12 @@ function validateAlignmentStructure(plan: PairPlan, alignment: Alignment) {
       if (previous !== undefined && previous !== aligned.length) fail("pair-alignment-member-cardinality");
       memberCardinalities.set(member, aligned.length);
     }
-    if (declaration.expectation === "preserve" ? changeValueAt !== null :
-        changeValueAt === null || !supportsValueContrast(declaration.kind) || !aligned[changeValueAt]) {
-      fail("pair-alignment-contrast");
-    }
+    const valid = declaration.expectation === "preserve" ? changeValueAt === null && !transfer :
+      declaration.expectation === "change"
+        ? !transfer && changeValueAt !== null && supportsValueContrast(declaration.kind) && !!aligned[changeValueAt]
+        : changeValueAt === null && declaration.kind === "ingredient-measured" && !!transfer &&
+          transfer[0] !== transfer[1] && !!aligned[transfer[0]] && !!aligned[transfer[1]];
+    if (!valid) fail("pair-alignment-contrast");
   }
 }
 
@@ -1096,7 +1136,7 @@ function compareSealedMaterialProofFor(
   const captureLexicon = version === successor ? lexicalRolesFor(config.lexiconSnapshot) : undefined;
   const capture = new Map([...inputs].map(([k, row]) => [k,
     validated(row, manifest.lexiconRevision, outputs.get(k)!.result, version, captureLexicon)]));
-  let plan: z.infer<typeof planningWire> | undefined;
+  let plan: PairPlan | undefined;
   let alignment: Alignment | undefined;
   if (binding) {
     plan = readRegisteredPlan(binding, receipt.manifestSha256);
@@ -1104,8 +1144,9 @@ function compareSealedMaterialProofFor(
     pin(projection, plan.projectionSha256, "plan-projection");
     if (alignedBinding) {
       pin(alignedBinding.alignment, alignedBinding.pinnedAlignmentSha256, "pair-alignment");
-      alignment = decode(alignedBinding.alignment, alignmentWire, "pair-alignment");
-      if (sha256(Buffer.from(JSON.stringify(alignment))) !== alignedBinding.pinnedAlignmentSha256 ||
+      alignment = decode(alignedBinding.alignment, alignmentVersions, "pair-alignment");
+      if (alignment.version !== plan.version ||
+        sha256(Buffer.from(JSON.stringify(alignment))) !== alignedBinding.pinnedAlignmentSha256 ||
         alignment.planSha256 !== binding.pinnedPlanSha256 ||
         alignment.pairs.length !== plan.pairs.length) fail("pair-alignment-identity");
       validateAlignmentStructure(plan, alignment);

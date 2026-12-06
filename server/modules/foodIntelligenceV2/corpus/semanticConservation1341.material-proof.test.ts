@@ -1151,17 +1151,27 @@ describe("public coffee and pudding attachment probe", () => {
   it.each(["text", "audio_transcript"] as const)("proves both anchored facts before scoring the relation in %s", async modality => {
     const version = { profile: "r3-material-proof-v2" };
     const cases = [
-      { row: input(1, "café com 2 g de açúcar; pudim", modality), measured: "café", sibling: "pudim" },
-      { row: input(2, "pudim; café com 2 g de açúcar", modality), measured: "café", sibling: "pudim" },
-      { row: input(3, "café; pudim com 2 g de açúcar", modality), measured: "pudim", sibling: "café" },
+      { row: input(1, "1 copo de café com 2 g de açúcar; 2 fatias de pudim", modality), measured: "café", sibling: "pudim" },
+      { row: input(2, "2 fatias de pudim; 1 copo de café com 2 g de açúcar", modality), measured: "café", sibling: "pudim" },
+      { row: input(3, "1 copo de café; 2 fatias de pudim com 2 g de açúcar", modality), measured: "pudim", sibling: "café" },
+      { row: input(4, "1 copo de café com 3 g de açúcar; 2 fatias de pudim", modality), measured: "café", sibling: "pudim" },
     ];
-    const labels = cases.map(({ row: { id, text }, measured, sibling }) => ({ id, facts: [
-      { kind: "ingredient-measured", scope: at(text, measured + " com 2 g de açúcar"),
-        owner: { name: at(text, measured), nameHint: measured === "café" ? "cafe" : measured, whole: { status: "absent" } },
-        ingredient: at(text, "açúcar"), amount: { value: 2, unit: "g", measure: at(text, "2 g") } },
-      { kind: "independent-sibling", scope: at(text, sibling),
-        owner: { name: at(text, sibling), nameHint: sibling === "café" ? "cafe" : sibling, whole: { status: "absent" } } },
-    ] }));
+    const labels = cases.map(({ row: { id, text }, measured, sibling }, ordinal) => {
+      const value = ordinal === 3 ? 3 : 2, measure = value + " g";
+      const scoped = (noun: string) => {
+        const coffee = noun === "café", literal = coffee ? "1 copo" : "2 fatias";
+        return { surface: literal + " de " + noun,
+          owner: { name: at(text, noun), nameHint: coffee ? "cafe" : noun,
+            whole: { status: "exact", value: coffee ? 1 : 2, unit: coffee ? "copo" : "fatia",
+              measure: at(text, literal), serving: at(text, literal + " de") } } };
+      };
+      const from = scoped(measured), aside = scoped(sibling);
+      return { id, facts: [
+        { kind: "ingredient-measured", scope: at(text, from.surface + " com " + measure + " de açúcar"),
+          owner: from.owner, ingredient: at(text, "açúcar"), amount: { value, unit: "g", measure: at(text, measure) } },
+        { kind: "independent-sibling", scope: at(text, aside.surface), owner: aside.owner },
+      ] };
+    });
     const projected = prepareUnquantifiedMaterialProofInputs(seal(cases.map(c => c.row), [], labels, version));
     const captured = await Promise.all(projected.inputs.map(async ({ id, ...req }) => ({ id,
       result: await diagnoseFoodMaterialUnquantifiedIncrements({
@@ -1170,9 +1180,9 @@ describe("public coffee and pudding attachment probe", () => {
       }, { load: async () => snapshot }) })));
     const packet = seal(cases.map(c => c.row), captured, labels, version);
     expect(compareSealedUnquantifiedMaterialProof(packet).totals).toEqual({
-      verified: 6, abstained: 0, mismatch: 0, missing: 0, duplicate: 0, extra: 0,
+      verified: 8, abstained: 0, mismatch: 0, missing: 0, duplicate: 0, extra: 0,
     });
-     const minimum = { split: "holdout", modality, kind: "ingredient-measured",
+    const minimum = { split: "holdout", modality, kind: "ingredient-measured",
       families: 1, preserve: 1, change: 1 } as const;
     const left = cases[0].row.id;
     const plan = json({
@@ -1193,5 +1203,48 @@ describe("public coffee and pudding attachment probe", () => {
       ["holdout/" + modality + "/ingredient-measured/preserve"]: { pass: 1 },
       ["holdout/" + modality + "/ingredient-measured/change"]: { "reference-invalid": 1 },
     });
+
+    const both = { ...minimum, transferOwner: 1 };
+    const numeric = { members: [left, cases[3].row.id], kind: minimum.kind, expectation: "change" };
+    const transfer = { members: [left, cases[2].row.id], kind: minimum.kind, expectation: "transfer-owner" };
+    const keep = { members: [left, cases[1].row.id], kind: minimum.kind, expectation: "preserve" };
+    const noChange = { aligned, changeValueAt: null, transferOwnerAt: null };
+    const valueChange = { ...noChange, changeValueAt: 0 };
+    const ownerTransfer = { ...noChange, transferOwnerAt: [0, 1] };
+    const compareV2 = (pairs = [keep, numeric, transfer], selected = [noChange, valueChange, ownerTransfer],
+      declared = both, required = both) => {
+      const encodedPlan = json({
+        version: 2, manifestSha256: packet.pinnedManifestSha256, projectionSha256: digest(json(projected)),
+        excludedFamilies: [], minima: [declared], pairs,
+      });
+      const pinnedPlanSha256 = digest(encodedPlan);
+      const encodedAlignment = json({ version: 2, planSha256: pinnedPlanSha256, pairs: selected });
+      return compareSealedUnquantifiedMaterialPairs(packet, {
+        plan: encodedPlan, pinnedPlanSha256, alignment: encodedAlignment, pinnedAlignmentSha256: digest(encodedAlignment),
+        requiredCells: [required], protocolExcludedFamilies: [],
+      });
+    };
+    expect(compareV2().pairStrata).toEqual({
+      ["holdout/" + modality + "/ingredient-measured/preserve"]: { pass: 1 },
+      ["holdout/" + modality + "/ingredient-measured/change"]: { pass: 1 },
+      ["holdout/" + modality + "/ingredient-measured/transfer-owner"]: { pass: 1 },
+    });
+
+    packet.readLabels.mockClear();
+    expect(() => compareV2(undefined, [noChange, ownerTransfer, ownerTransfer])).toThrow("pair-alignment-contrast");
+    expect(() => compareV2(undefined, [noChange, valueChange, valueChange])).toThrow("pair-alignment-contrast");
+    expect(() => compareV2(undefined, [noChange, valueChange, { ...ownerTransfer, changeValueAt: 0 }]))
+      .toThrow("pair-alignment-contrast");
+    expect(() => compareV2(undefined, [noChange, valueChange, { ...ownerTransfer, transferOwnerAt: [0, 0] }]))
+      .toThrow("pair-alignment-contrast");
+    expect(() => compareV2([keep, transfer], [noChange, ownerTransfer])).toThrow("plan-pair-minimum");
+    expect(() => compareV2([keep, numeric], [noChange, valueChange])).toThrow("plan-pair-minimum");
+    expect(() => compareV2(undefined, undefined, { ...both, transferOwner: 2 }, { ...both, transferOwner: 3 }))
+      .toThrow("plan-below-required-minimum");
+    expect(packet.readLabels).not.toHaveBeenCalled();
+
+    // Roles can be structurally valid but point at the wrong authored facts.
+    expect(compareV2(undefined, [noChange, valueChange, { ...ownerTransfer, transferOwnerAt: [1, 0] }]).pairStrata)
+      .toMatchObject({ ["holdout/" + modality + "/ingredient-measured/transfer-owner"]: { "reference-invalid": 1 } });
   });
 });
