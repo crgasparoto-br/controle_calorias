@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from "vitest";
 import { FOOD_CONTRACT_LIMITS } from "../contracts";
 import { diagnoseFoodMaterialPendingIncrements, diagnoseFoodMaterialUnquantifiedIncrements, type GovernedLexiconEntry } from "../linguisticComprehension";
 import { parseFoodMaterialObservationBatch, type FoodMaterialObservation } from "../schemas";
-import { compareSealedMaterialProof, compareSealedUnquantifiedMaterialProof, compareSealedUnquantifiedMaterialProofWithPlan, compareSealedUnquantifiedMaterialPairs, prepareMaterialProofInputs, prepareUnquantifiedMaterialProofInputs, preflightUnquantifiedMaterialProofReference } from "./semanticConservation1341.material-proof.test.support";
+import { comparePublicTextTranscriptPreservation, compareSealedMaterialProof, compareSealedUnquantifiedMaterialProof, compareSealedUnquantifiedMaterialProofWithPlan, compareSealedUnquantifiedMaterialPairs, prepareMaterialProofInputs, prepareUnquantifiedMaterialProofInputs, preflightUnquantifiedMaterialProofReference } from "./semanticConservation1341.material-proof.test.support";
 
 const ref = {
   studyId: "b".repeat(32), parserSha: "c".repeat(40), comparatorSha: "d".repeat(40),
@@ -1366,5 +1366,79 @@ describe("two locally measured occurrences of the same ingredient", () => {
     const swappedReport = compare(swapped);
     expect(swappedReport.totals).toMatchObject({ verified: 4, mismatch: 2 });
     expect(swappedReport.pairResults?.map(row => row.result)).toEqual(["pass", "member-unproved"]);
+  });
+});
+
+describe("sealed equivalence of public text and synthetic transcript", () => {
+  it("requires each modality to prove its own aligned facts", async () => {
+    const profile = { profile: "r3-material-proof-v2" };
+    const rows = [
+      input(1, "crepe com 2 g de mel; fruta com 4 g de mel", "text"),
+      input(2, "fruta com 4 g de mel; crepe com 2 g de mel", "audio_transcript"),
+    ];
+    const expected = [[["crepe", 2], ["fruta", 4]], [["fruta", 4], ["crepe", 2]]] as const;
+    const labels = rows.map(({ id, text }, i) => ({ id, facts: expected[i].map(([owner, value]) => {
+      const measure = value + " g", scope = at(text, owner + " com " + measure + " de mel");
+      return { kind: "ingredient-measured", scope,
+        owner: { name: at(text, owner, scope.start), nameHint: owner, whole: { status: "absent" } },
+        ingredient: at(text, "mel", scope.start), amount: { value, unit: "g", measure: at(text, measure, scope.start) } };
+    }) }));
+    const projection = prepareUnquantifiedMaterialProofInputs(seal(rows, [], labels, profile, []));
+    const outputs = await Promise.all(projection.inputs.map(async ({ id, ...req }) => {
+      const result = await diagnoseFoodMaterialUnquantifiedIncrements({
+        ...req, lexiconRevision: projection.lexiconRevision, locale: "pt-BR", ownerUserId: null,
+        now: new Date("2026-11-25T00:00:00Z"),
+      }, { load: async () => [] });
+      if (!result.ok) throw new Error("public fixture capture failed");
+      return { id, result };
+    }));
+    const packet = seal(rows, outputs, labels, profile, []);
+    const declaration = { profile: "public-cross-modal-preserve-v1", manifestSha256: packet.pinnedManifestSha256,
+      projectionSha256: digest(json(projection)), members: rows.map(row => row.id), aligned: [[0, 1], [1, 0]] };
+    const bind = (value = declaration) => {
+      const bytes = json(value);
+      return { declaration: bytes, pinnedDeclarationSha256: digest(bytes) };
+    };
+    const original = compareSealedUnquantifiedMaterialProof(packet);
+    expect(original).not.toHaveProperty("crossModalPreservation");
+    const report = comparePublicTextTranscriptPreservation(packet, bind());
+    expect(report.totals).toMatchObject({ verified: 4, missing: 0, mismatch: 0 });
+    expect(report.crossModalPreservation).toEqual({ scope: "synthetic-text-transcript-diagnostic",
+      result: "pass", declarationSha256: bind().pinnedDeclarationSha256 });
+    expect(report).not.toHaveProperty("pairFamilyStrata");
+
+    packet.readLabels.mockClear();
+    for (const [value, error] of [
+      [{ ...declaration, members: [rows[1].id, rows[0].id] }, "cross-modal-identity"],
+      [{ ...declaration, members: [rows[0].id, rows[0].id] }, "cross-modal-identity"],
+      [{ ...declaration, manifestSha256: "3".repeat(64) }, "cross-modal-identity"],
+      [{ ...declaration, projectionSha256: "3".repeat(64) }, "cross-modal-projection"],
+      [{ ...declaration, aligned: [[0, 1], [0, 0]] }, "cross-modal-alignment"],
+      [{ ...declaration, aligned: [[0, 2], [1, 0]] }, "cross-modal-alignment"],
+    ] as const) {
+      const bytes = json(value);
+      expect(() => comparePublicTextTranscriptPreservation(packet, {
+        declaration: bytes, pinnedDeclarationSha256: digest(bytes),
+      })).toThrow(error);
+    }
+    expect(packet.readLabels).not.toHaveBeenCalled();
+    expect(comparePublicTextTranscriptPreservation(packet, bind({ ...declaration, aligned: [[0, 0], [1, 1]] }))
+      .crossModalPreservation?.result).toBe("reference-invalid");
+    expect(comparePublicTextTranscriptPreservation(packet, bind({ ...declaration, aligned: [[0, 0]] }))
+      .crossModalPreservation?.result).toBe("reference-invalid");
+
+    const equallyWrong = structuredClone(outputs);
+    for (const entry of equallyWrong) {
+      const row = entry.result.observations.find(row => row.identityHints.foodName === "crepe")!;
+      const claim = row.materialClaims[0];
+      if (claim.kind !== "ingredient" || !claim.amount) throw new Error("expected measure");
+      const measure = claim.amount;
+      const evidence = row.evidence.find(e => e.evidenceId === measure.evidenceId)!;
+      measure.value = evidence.value = 3;
+      expect(parseFoodMaterialObservationBatch(entry.result.observations).ok).toBe(true);
+    }
+    const wrong = comparePublicTextTranscriptPreservation(seal(rows, equallyWrong, labels, profile, []), bind());
+    expect(wrong.totals).toMatchObject({ verified: 2, mismatch: 2 });
+    expect(wrong.crossModalPreservation?.result).toBe("member-unproved");
   });
 });

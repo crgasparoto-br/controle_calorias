@@ -900,6 +900,21 @@ export function compareSealedUnquantifiedMaterialPairs(config: SealedMaterialPro
   return compareSealedMaterialProofFor(config, successor, stable, stable);
 }
 
+const crossModalWire = z.strictObject({
+  profile: z.literal("public-cross-modal-preserve-v1"),
+  manifestSha256: digest,
+  projectionSha256: digest,
+  members: z.tuple([id, id]), // Text, then synthetic transcription.
+  aligned: z.array(z.tuple([factIndex, factIndex])).min(1).max(limits.observations),
+});
+type CrossModalBinding = Readonly<{ declaration: Uint8Array; pinnedDeclarationSha256: string }>;
+
+export function comparePublicTextTranscriptPreservation(config: SealedMaterialProof, binding: CrossModalBinding) {
+  const stable = { declaration: Buffer.from(binding.declaration),
+    pinnedDeclarationSha256: binding.pinnedDeclarationSha256 };
+  return compareSealedMaterialProofFor(config, successor, undefined, undefined, stable);
+}
+
 function pairWhole(gold: Exclude<Fact, { kind: "pending-increment" }>["owner"]["whole"]) {
   if (gold.status === "exact") return JSON.stringify([gold.status, gold.value, gold.unit]);
   if (gold.status === "unit-conflict") return JSON.stringify([gold.status,
@@ -940,6 +955,39 @@ function comparableValueFact(fact: Fact, kind: Fact["kind"]) {
     fact.kind === "pending-increment" && fact.amount !== null);
 }
 
+type ProvenFacts = ReadonlyMap<string, ReadonlyMap<Fact, ProofObservation>>;
+function provedPairMember(
+  side: 0 | 1, id: string, row: Input, labels: Fact[], aligned: readonly [number, number][],
+  proved: ProvenFacts, incomplete: ReadonlySet<string>,
+) {
+  return {
+    complete: !incomplete.has(id),
+    expected: aligned.map((pair, i) => pairTuple(row, labels[pair[side]], String(i))),
+    observed: aligned.flatMap((pair, i) => {
+      const fact = labels[pair[side]], evidence = proved.get(id)?.get(fact);
+      return evidence ? [pairTuple(row, fact, String(i), evidence)] : [];
+    }),
+  };
+}
+
+function readCrossModalDeclaration(config: SealedMaterialProof, inputs: ReadonlyMap<string, Input>, binding: CrossModalBinding) {
+  pin(binding.declaration, binding.pinnedDeclarationSha256, "cross-modal-declaration");
+  const declaration = decode(binding.declaration, crossModalWire, "cross-modal-declaration");
+  const [a, b] = declaration.members, left = inputs.get(a), right = inputs.get(b);
+  if (sha256(Buffer.from(JSON.stringify(declaration))) !== binding.pinnedDeclarationSha256 ||
+    declaration.manifestSha256 !== config.pinnedManifestSha256 ||
+    inputs.size !== 2 || !left || !right || left.modality !== "text" || right.modality !== "audio_transcript" ||
+    left.split !== right.split || left.semanticGroup !== right.semanticGroup) return fail("cross-modal-identity");
+  pin(Buffer.from(JSON.stringify(prepareMaterialProofInputsFor(config, successor))),
+    declaration.projectionSha256, "cross-modal-projection");
+  for (const side of [0, 1] as const) {
+    const selection = new Set(declaration.aligned.map(pair => pair[side]));
+    if (selection.size !== declaration.aligned.length ||
+      [...selection].some(index => index >= declaration.aligned.length)) return fail("cross-modal-alignment");
+  }
+  return { declaration, left, right };
+}
+
 function pairOutcome(
   declaration: PairPlan["pairs"][number], alignment: Alignment["pairs"][number],
   inputs: ReadonlyMap<string, Input>, facts: ReadonlyMap<string, Fact[]>,
@@ -961,15 +1009,9 @@ function pairOutcome(
       !comparableValueFact(right[aligned[changeValueAt][1]], declaration.kind)))) return "reference-invalid";
   if (transfer && (left[aligned[transfer[0]][0]].kind !== "ingredient-measured" ||
     left[aligned[transfer[1]][0]].kind !== "independent-sibling")) return "reference-invalid";
-  const member = (side: 0 | 1, id: string, row: Input, labels: Fact[]) => ({
-    complete: !incomplete.has(id),
-    expected: aligned.map((pair, i) => pairTuple(row, labels[pair[side]], String(i))),
-    observed: aligned.flatMap((pair, i) => {
-      const fact = labels[pair[side]], evidence = proved.get(id)?.get(fact);
-      return evidence ? [pairTuple(row, fact, String(i), evidence)] : [];
-    }),
-  });
-  return evaluateMaterialPair(member(0, a, inputA, left), member(1, b, inputB, right),
+  return evaluateMaterialPair(
+    provedPairMember(0, a, inputA, left, aligned, proved, incomplete),
+    provedPairMember(1, b, inputB, right, aligned, proved, incomplete),
     transfer ? { relation: "transfer-owner", measured: String(transfer[0]), sibling: String(transfer[1]) } :
       changeValueAt === null ? { relation: "preserve" } :
         { relation: "change", occurrence: String(changeValueAt), field: "value" });
@@ -1128,6 +1170,7 @@ function verifyReceiptBytes<T extends {
 
 function compareSealedMaterialProofFor(
   config: SealedMaterialProof, version: Profile, binding?: RegisteredPlanBinding, alignedBinding?: AlignedBinding,
+  crossBinding?: CrossModalBinding,
 ) {
   const { manifest, inputs } = inputsFor(config, version);
   verifyComparatorCheckout(manifest, config.comparatorCheckoutSha);
@@ -1153,6 +1196,7 @@ function compareSealedMaterialProofFor(
       validatePlanningInputs(plan, inputs, alignedBinding);
     }
   }
+  const cross = crossBinding ? readCrossModalDeclaration(config, inputs, crossBinding) : undefined;
   const lexicon = captureLexicon ?? lexicalRolesFor(config.lexiconSnapshot);
   const labels = labelsFor(manifest, inputs, lexicon, config.readLabels());
   if (plan && alignment) validatePlanningLabels(plan, inputs, labels);
@@ -1163,15 +1207,15 @@ function compareSealedMaterialProofFor(
   const incomplete = new Set<string>();
   for (const [k, row] of inputs) {
     const matches = new Map<Fact, ProofObservation>();
-    if (alignment) proved.set(k, matches);
+    if (alignment || cross) proved.set(k, matches);
     tally(row, labels.get(k)!.facts, capture.get(k)!, (kind, event, reason) => {
       totals[event]++;
       const stratum = [row.split, row.modality, kind].join("/");
       (strata[stratum] ??= counts())[event]++;
       const why = stratum + "/" + reason;
       reasons[why] = (reasons[why] ?? 0) + 1;
-      if (alignment && event !== "verified" && event !== "abstained") incomplete.add(k);
-    }, alignment ? (fact, observation) => matches.set(fact, observation) : undefined);
+      if ((alignment || cross) && event !== "verified" && event !== "abstained") incomplete.add(k);
+    }, alignment || cross ? (fact, observation) => matches.set(fact, observation) : undefined);
   }
   const pairStrata: Record<string, Record<string, number>> = {};
   const familyPasses = new Map<string, Map<string, boolean>>();
@@ -1198,12 +1242,24 @@ function compareSealedMaterialProofFor(
       }
     }
   }
+  const crossModalPreservation = cross && crossBinding ? (() => {
+    const { declaration: { aligned, members: [a, b] }, left, right } = cross;
+    const leftFacts = labels.get(a)!.facts, rightFacts = labels.get(b)!.facts;
+    const complete = aligned.length === leftFacts.length && aligned.length === rightFacts.length &&
+      aligned.every(([i, j]) => leftFacts[i]?.kind === rightFacts[j]?.kind);
+    const result = !complete ? "reference-invalid" : evaluateMaterialPair(
+      provedPairMember(0, a, left, leftFacts, aligned, proved, incomplete),
+      provedPairMember(1, b, right, rightFacts, aligned, proved, incomplete), { relation: "preserve" });
+    return { scope: "synthetic-text-transcript-diagnostic" as const,
+      declarationSha256: crossBinding.pinnedDeclarationSha256, result };
+  })() : undefined;
   return { authority: "diagnostic-only", profile: version, studyId: manifest.studyId, runId: receipt.runId,
     parserSha: manifest.parserSha, comparatorSha: manifest.comparatorSha, adrSha256: manifest.adrSha256,
     lockfileSha256: manifest.lockfileSha256, lexiconRevision: manifest.lexiconRevision, lexiconSha256: manifest.lexiconSha256,
     manifestSha256: config.pinnedManifestSha256, receiptSha256: config.pinnedReceiptSha256,
     inputsSha256: manifest.inputsSha256, outputsSha256: receipt.outputsSha256, labelsSha256: manifest.labelsSha256,
     totals, strata, reasons,
+    ...(crossModalPreservation ? { crossModalPreservation } : {}),
     ...(alignedBinding && binding && alignment ? {
       pairScoring: "same-modality-diagnostic", planSha256: binding.pinnedPlanSha256,
       alignmentSha256: alignedBinding.pinnedAlignmentSha256, pairStrata, pairResults,
