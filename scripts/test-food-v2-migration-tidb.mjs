@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import mysql from "mysql2/promise";
 import { prepareCurrentSlotFixtures } from "./test-food-v2-current-slots.mjs";
 import { namedZone, observeNamedOverlap } from "./test-food-v2-deadline-overlap.mjs";
-import { assertDisposableUtcCutoff } from "./test-food-v2-deadline-cutoff.mjs";
+import { assertDisposableUtcCutoff, probeFractionalDeadline } from "./test-food-v2-deadline-cutoff.mjs";
 
 const databaseUrl = process.env.DATABASE_URL;
 const mode = process.env.FOOD_V2_TEST_MODE;
@@ -194,6 +194,11 @@ async function testReviewDeadlineRoundTrip(fixture) {
   await withSession("+00:00", async (conn, id) => {
     requireFresh(id);
     await assertDisposableUtcCutoff(conn, id);
+    const fractional = await probeFractionalDeadline(conn, id);
+    console.log(JSON.stringify({
+      event: "food_v2_deadline_fractional_cutoff_diagnostic.passed",
+      zone: "+00:00", boundEcho: true, ...fractional,
+    }));
   });
   console.log(JSON.stringify({
     event: "food_v2_deadline_utc_cutoff_diagnostic.passed",
