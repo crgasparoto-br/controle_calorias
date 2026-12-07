@@ -205,6 +205,31 @@ describe("política inicial da fila de curadoria V2 (§14), inativa", () => {
     expect(result.capacity.exceedsCapacity).toBe(true);
   });
 
+  it.each([
+    ["omissão", undefined],
+    ["nulo explícito", null],
+    ["texto", "not-assessed"],
+    ["lista", []],
+  ])("mantém pendência quando a estrutura de fatores não é um objeto (%s)", (_kind, factors) => {
+    const decoded = JSON.parse(JSON.stringify({
+      ...activeCase(2, { recordedDeadlineDate: "2026-03-13" }),
+      factors,
+    })) as Case;
+    const result = project([decoded, activeCase(1)], {
+      spentMinutesThisWeek: 61,
+    });
+    expect(result.ranked.map(({ id }) => id)).toEqual([1]);
+    expect(result.pendingAssessment).toMatchObject([
+      {
+        id: 2,
+        deadlineDate: "2026-03-13",
+        overdue: true,
+        evaluation: { status: "pending_assessment" },
+      },
+    ]);
+    expect(result.capacity.exceedsCapacity).toBe(true);
+  });
+
   it("usa calendário local, nunca prorroga metas, permite antecipar e preserva novo ciclo separado", () => {
     const earlier = activeCase(1, { recordedDeadlineDate: "2026-03-12" });
     const later = activeCase(2, { recordedDeadlineDate: "2026-03-25" });
