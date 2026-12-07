@@ -5,6 +5,8 @@ on:
     paths:
       - "drizzle/**"
       - "scripts/test-food-v2-migration-tidb.mjs"
+      - "scripts/test-food-v2-deadline-overlap.mjs"
+      - "scripts/test-food-v2-deadline-cutoff.mjs"
       - "scripts/test-food-v2-current-slots.mjs"
       - "scripts/issue-1301-schema-contract.test.mjs"
       - "scripts/issue-1302-schema-contract.test.mjs"

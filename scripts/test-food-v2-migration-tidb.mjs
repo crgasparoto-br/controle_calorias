@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import mysql from "mysql2/promise";
 import { prepareCurrentSlotFixtures } from "./test-food-v2-current-slots.mjs";
 import { namedZone, observeNamedOverlap } from "./test-food-v2-deadline-overlap.mjs";
+import { assertDisposableUtcCutoff } from "./test-food-v2-deadline-cutoff.mjs";
 
 const databaseUrl = process.env.DATABASE_URL;
 const mode = process.env.FOOD_V2_TEST_MODE;
@@ -173,7 +174,7 @@ async function testReviewDeadlineRoundTrip(fixture) {
     insert: rows => withSession("+00:00", async (conn, id) => {
       requireFresh(id);
       overlapWriterId = id;
-      for (const row of rows) {
+      for (const row of [...rows, { key: "havana-null", utc: null }]) {
         const [result] = await conn.execute(
           "INSERT INTO food_review_cases (case_key, case_type, target_artifact_type, target_artifact_id, target_revision, target_content_hash, priority_score, deadline_at) VALUES (?, 'profile', 'nutrition_profile', ?, 1, ?, 12, ?)",
           [row.key, String(fixture.foodId), "4".repeat(64), row.utc],
@@ -189,6 +190,15 @@ async function testReviewDeadlineRoundTrip(fixture) {
     }),
   });
   console.log(JSON.stringify({ event: "food_v2_deadline_named_overlap.result", ...overlap }));
+  // A separate verified UTC session tests only the selection predicate, not the queue.
+  await withSession("+00:00", async (conn, id) => {
+    requireFresh(id);
+    await assertDisposableUtcCutoff(conn, id);
+  });
+  console.log(JSON.stringify({
+    event: "food_v2_deadline_utc_cutoff_diagnostic.passed",
+    cutoffs: 6, fixtures: 3, zone: "+00:00", nullable: true,
+  }));
   console.log(JSON.stringify({ event: "food_v2_deadline_round_trip.passed", vectors: vectors.map(v => v.key), freshRead: true }));
   console.log(JSON.stringify({
     event: "food_v2_deadline_sql_epoch_diagnostic.passed",
