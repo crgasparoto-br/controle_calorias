@@ -2,7 +2,9 @@
  * Only SQL result pages are doubled; no GovernedFoodMatch is manufactured. */
 import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { MySqlDialect } from "drizzle-orm/mysql-core";
 import { getDb } from "../../db";
+import { aliasLookupResult } from "./personalAliasValidity.test.fixture";
 import { createFoodV2KnowledgeRepository } from "./repository";
 import { resolveFoodObservation } from "./resolver";
 import { buildFoodObservationFixture } from "./fixtures";
@@ -50,7 +52,12 @@ function observation(foodName: string | null = "pao", brand: string | null = nul
 }
 
 type Mode = "brand" | "barcode" | "personal_alias" | "global_alias" | "generic_family";
-function installKnowledge(mode: Mode, invalid?: "brand" | "barcode" | "source" | "commercial_profile") {
+type SqlPage = unknown[] | ((query: ReturnType<MySqlDialect["sqlToQuery"]>) => unknown[]);
+function installKnowledge(
+  mode: Mode,
+  invalid?: "brand" | "barcode" | "source" | "commercial_profile",
+  aliasSnapshot?: { page: SqlPage; hasProfile: boolean }
+) {
   const generic = mode === "global_alias" || mode === "generic_family";
   const row = {
     variant: { id: 22, status: "active", governanceStatus: "verified",
@@ -63,13 +70,17 @@ function installKnowledge(mode: Mode, invalid?: "brand" | "barcode" | "source" |
   const approval = [{ source, grant }];
   const tail = [[row], [profile], approval, [mapping],
     ...(!generic ? [[evidence("nutrition_label", { nutrition })]] : []), []];
-  let pages: unknown[][];
+  let pages: SqlPage[];
   if (mode === "brand") pages = [[{ id: 22 }], [], ...tail];
   else if (mode === "barcode") pages = [
     [{ barcode, foodVariantId: 22, status: "active", sourceId: 7, evidenceId: 17 }],
     approval, [evidence("barcode", { barcode, identity: { barcode } })], [mapping], ...tail,
   ];
-  else if (mode === "personal_alias") pages = [[{ id: 22 }], [], [], [], ...tail];
+  else if (mode === "personal_alias") pages = aliasSnapshot
+    ? [aliasSnapshot.page, [], [], [], ...(
+        aliasSnapshot.hasProfile ? tail : [tail[0], []]
+      )]
+    : [[{ id: 22 }], [], [], [], ...tail];
   else if (mode === "generic_family") pages = [[], [], [], [{ id: 22 }], ...tail];
   else pages = [[], [], [{ foodId: 4, foodVariantId: 22, status: "active",
     governanceStatus: "verified", sourceId: 7, sourceVersion: "v1" }], approval, [], ...tail];
@@ -91,15 +102,21 @@ function installKnowledge(mode: Mode, invalid?: "brand" | "barcode" | "source" |
   return installPages(pages);
 }
 
-function installPages(pages: unknown[][]) {
-  const select = vi.fn(() => ({
-    from() { return this; }, innerJoin() { return this; }, leftJoin() { return this; },
-    where() { return this; },
-    limit: vi.fn(async () => {
-      if (!pages.length) throw new Error("Unexpected governed query");
-      return pages.shift();
-    }),
-  }));
+function installPages(pages: SqlPage[]) {
+  const select = vi.fn(() => {
+    const where = vi.fn().mockReturnThis();
+    return {
+      from() { return this; }, innerJoin() { return this; }, leftJoin() { return this; },
+      where,
+      limit: vi.fn(async () => {
+        if (!pages.length) throw new Error("Unexpected governed query");
+        const page = pages.shift();
+        return typeof page === "function"
+          ? page(new MySqlDialect().sqlToQuery(where.mock.calls[0][0]))
+          : page;
+      }),
+    };
+  });
   vi.mocked(getDb).mockResolvedValue({ select } as never);
   return select;
 }
@@ -291,6 +308,67 @@ describe("A-002: only continuously eligible proof remains authoritative", () => 
     expect(current.nextAction).not.toBe("propose");
     expect(current.nutrition.consumed).toBeNull();
     expect(getDb).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("#1309 §16.1: personal alias read before and after confirmation", () => {
+  it("reuses only the exact confirmed alias for its owner and keeps nutrition separately governed", async () => {
+    const exactAlias = "lanche aurora p";
+    const acceptedRow = {
+      id: 22, userId: context.userId, alias: exactAlias,
+      source: "user_confirmed", status: "active", currentSlot: 1,
+      confirmedAt: now, revokedAt: null,
+    };
+    const queryAt = (confirmedAt: Date | null) =>
+      (query: ReturnType<MySqlDialect["sqlToQuery"]>) =>
+        aliasLookupResult(query, { ...acceptedRow, confirmedAt });
+    const input = observation(exactAlias);
+    const store = createFoodV2KnowledgeRepository();
+    const resolve = (surface: FoodObservation, userId = context.userId) =>
+      resolveFoodObservation(surface, { ...context, userId }, store);
+
+    // Fixed synthetic snapshots across the confirmation boundary; no creation
+    // or persistence is simulated here, only the real governed read.
+    const beforeReads = installPages([queryAt(null), [], [], [], []]);
+    const before = await resolve(input);
+    expect(beforeReads).toHaveBeenCalledTimes(5);
+    expect(before).toMatchObject({
+      status: "unknown", nextAction: "clarify",
+      identity: { variantId: null }, nutrition: { consumed: null },
+    });
+
+    const afterReads = installKnowledge("personal_alias", undefined, {
+      page: queryAt(now), hasProfile: true,
+    });
+    const after = await resolve(input);
+    expect(afterReads).toHaveBeenCalledTimes(10);
+    expect(after).toMatchObject({
+      status: "resolved", nextAction: "propose",
+      identity: { variantId: 22 },
+      nutrition: { consumed: { calories: 75 } },
+    });
+
+    const foreignReads = installPages([queryAt(now), [], [], [], []]);
+    const foreign = await resolve(input, context.userId + 1);
+    expect(foreignReads).toHaveBeenCalledTimes(5);
+    const nearReads = installPages([queryAt(now), [], [], [], []]);
+    const near = await resolve(observation("lanche aurora q"));
+    expect(nearReads).toHaveBeenCalledTimes(5);
+
+    const insufficientReads = installKnowledge("personal_alias", undefined, {
+      page: queryAt(now), hasProfile: false,
+    });
+    const insufficient = await resolve(input);
+    expect(insufficientReads).toHaveBeenCalledTimes(6);
+    for (const result of [foreign, near, insufficient]) {
+      expect(result.nextAction).toBe("clarify");
+      expect(result.identity.variantId).toBeNull();
+      expect(result.nutrition.consumed).toBeNull();
+    }
+    expect(insufficient.reasonCodes).toContain("commercial_nutrition_unverified");
+    for (const result of [before, after, foreign, near, insufficient]) {
+      expect(parseFoodResolutionDecision(result).ok).toBe(true);
+    }
   });
 });
 
