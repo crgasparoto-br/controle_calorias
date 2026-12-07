@@ -81,6 +81,8 @@ function evaluateReviewPriority(review: ReviewQueueCase, asOfMs: number) {
   };
   if (
     source === null ||
+    typeof source !== "object" ||
+    Array.isArray(source) ||
     !nonnegativeCount(source.affectedUsers90d) ||
     !nonnegativeCount(source.occurrences90d) ||
     !source.severity ||
