@@ -56,15 +56,16 @@ type SqlPage = unknown[] | ((query: ReturnType<MySqlDialect["sqlToQuery"]>) => u
 function installKnowledge(
   mode: Mode,
   invalid?: "brand" | "barcode" | "source" | "commercial_profile",
-  aliasSnapshot?: { page: SqlPage; hasProfile: boolean }
+  aliasSnapshot?: { page: SqlPage; hasProfile: boolean; globallyReadable?: boolean }
 ) {
   const generic = mode === "global_alias" || mode === "generic_family";
+  const globalFamily = generic || aliasSnapshot?.globallyReadable === true;
   const row = {
     variant: { id: 22, status: "active", governanceStatus: "verified",
       variantType: generic ? "generic" : "branded",
       normalizedName: "pao de forma", displayName: "Pao de forma" },
-    family: { id: 4, status: "active", scope: generic ? "global" : "user",
-      ownerUserId: generic ? null : 41, normalizedName: "pao" },
+    family: { id: 4, status: "active", scope: globalFamily ? "global" : "user",
+      ownerUserId: globalFamily ? null : 41, normalizedName: "pao" },
     brand: generic ? null : { name: "Panco" },
   };
   const approval = [{ source, grant }];
@@ -329,44 +330,49 @@ describe("#1309 §16.1: personal alias read before and after confirmation", () =
 
     // Fixed synthetic snapshots across the confirmation boundary; no creation
     // or persistence is simulated here, only the real governed read.
-    const beforeReads = installPages([queryAt(null), [], [], [], []]);
+    // Keep the same globally readable variant and verified profile available
+    // even for negative lookups. A wrongly accepted alias must be observable
+    // at the resolver instead of being masked by an empty downstream page.
+    const installSnapshot = (confirmedAt: Date | null, hasProfile = true) =>
+      installKnowledge("personal_alias", undefined, {
+        page: queryAt(confirmedAt), hasProfile, globallyReadable: true,
+      });
+    installSnapshot(null);
     const before = await resolve(input);
-    expect(beforeReads).toHaveBeenCalledTimes(5);
     expect(before).toMatchObject({
       status: "unknown", nextAction: "clarify",
       identity: { variantId: null }, nutrition: { consumed: null },
     });
 
-    const afterReads = installKnowledge("personal_alias", undefined, {
-      page: queryAt(now), hasProfile: true,
-    });
+    installSnapshot(new Date(+now + 1000));
+    const future = await resolve(input);
+
+    installSnapshot(now);
     const after = await resolve(input);
-    expect(afterReads).toHaveBeenCalledTimes(10);
     expect(after).toMatchObject({
       status: "resolved", nextAction: "propose",
       identity: { variantId: 22 },
       nutrition: { consumed: { calories: 75 } },
     });
 
-    const foreignReads = installPages([queryAt(now), [], [], [], []]);
+    installSnapshot(now);
     const foreign = await resolve(input, context.userId + 1);
-    expect(foreignReads).toHaveBeenCalledTimes(5);
-    const nearReads = installPages([queryAt(now), [], [], [], []]);
+    installSnapshot(now);
     const near = await resolve(observation("lanche aurora q"));
-    expect(nearReads).toHaveBeenCalledTimes(5);
 
-    const insufficientReads = installKnowledge("personal_alias", undefined, {
-      page: queryAt(now), hasProfile: false,
-    });
+    installSnapshot(now, false);
     const insufficient = await resolve(input);
-    expect(insufficientReads).toHaveBeenCalledTimes(6);
-    for (const result of [foreign, near, insufficient]) {
-      expect(result.nextAction).toBe("clarify");
+    for (const [scenario, result] of Object.entries({ future, foreign, near, insufficient })) {
+      expect(result.nextAction, scenario).toBe("clarify");
       expect(result.identity.variantId).toBeNull();
       expect(result.nutrition.consumed).toBeNull();
     }
+    for (const result of [before, future, foreign, near]) {
+      expect(result.reasonCodes).toContain("unknown_surface");
+      expect(result.reasonCodes).not.toContain("commercial_nutrition_unverified");
+    }
     expect(insufficient.reasonCodes).toContain("commercial_nutrition_unverified");
-    for (const result of [before, after, foreign, near, insufficient]) {
+    for (const result of [before, future, after, foreign, near, insufficient]) {
       expect(parseFoodResolutionDecision(result).ok).toBe(true);
     }
   });
