@@ -256,6 +256,35 @@ describe("política inicial da fila de curadoria V2 (§14), inativa", () => {
     ).toBe(true);
   });
 
+  it.each([
+    {
+      transition: "avanço",
+      opened: "2026-03-08T04:30:00.000Z", // Mar 7, 23:30 EST.
+      deadline: "2026-03-14",
+      lastInstant: "2026-03-15T03:59:59.999Z", // Mar 14, 23:59:59.999 EDT.
+      nextMidnight: "2026-03-15T04:00:00.000Z",
+    },
+    {
+      transition: "retorno",
+      opened: "2026-11-01T04:30:00.000Z", // Nov 1, 00:30 EDT.
+      deadline: "2026-11-08",
+      lastInstant: "2026-11-09T04:59:59.999Z", // Nov 8, 23:59:59.999 EST.
+      nextMidnight: "2026-11-09T05:00:00.000Z",
+    },
+  ])("mantém o prazo civil inclusivo no $transition do horário de verão", ({
+    opened, deadline, lastInstant, nextMidnight,
+  }) => {
+    // Seven civil days are not always 168 hours. Use fixed expectations for
+    // both offset changes, independent of the queue's date helpers.
+    const cases = [activeCase(1, { cycleOpenedAtMs: Date.parse(opened) })];
+    const at = (instant: string) => project(cases, {
+      timeZone: "America/New_York",
+      asOfMs: Date.parse(instant),
+    }).ranked;
+    expect(at(lastInstant)).toMatchObject([{ id: 1, deadlineDate: deadline, overdue: false }]);
+    expect(at(nextMidnight)).toMatchObject([{ id: 1, deadlineDate: deadline, overdue: true }]);
+  });
+
   it("preserva todo o backlog sob sobrecarga, inclusive apuração, sem confundir limite e alerta", () => {
     const cases = [
       activeCase(1),
