@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import mysql from "mysql2/promise";
 import { prepareCurrentSlotFixtures } from "./test-food-v2-current-slots.mjs";
+import { namedZone, observeNamedOverlap } from "./test-food-v2-deadline-overlap.mjs";
 
 const databaseUrl = process.env.DATABASE_URL;
 const mode = process.env.FOOD_V2_TEST_MODE;
@@ -46,7 +47,14 @@ async function testReviewDeadlineRoundTrip(fixture) {
   const withSession = async (offset, run) => {
     const conn = await mysql.createConnection({ uri: databaseUrl, multipleStatements: false });
     try {
-      await conn.query("SET SESSION time_zone = ?", [offset]);
+      try {
+        await conn.query("SET SESSION time_zone = ?", [offset]);
+      } catch (error) {
+        if (offset !== namedZone || error?.code !== "ER_UNKNOWN_TIME_ZONE") throw error;
+        const unavailable = new Error("Named TiDB session timezone does not exist", { cause: error });
+        unavailable.name = "NamedZoneUnavailable";
+        throw unavailable;
+      }
       const [[session]] = await conn.query("SELECT @@session.time_zone AS zone, CONNECTION_ID() AS id");
       assert.equal(session.zone, offset);
       return await run(conn, String(session.id));
@@ -159,6 +167,28 @@ async function testReviewDeadlineRoundTrip(fixture) {
       assert.equal(await readEpoch(conn, v.key), threshold + v.shiftHours * 3_600_000);
     });
   }
+  const fixedOffsetSessions = sessionIds.size;
+  let overlapWriterId;
+  const overlap = await observeNamedOverlap({
+    insert: rows => withSession("+00:00", async (conn, id) => {
+      requireFresh(id);
+      overlapWriterId = id;
+      for (const row of rows) {
+        const [result] = await conn.execute(
+          "INSERT INTO food_review_cases (case_key, case_type, target_artifact_type, target_artifact_id, target_revision, target_content_hash, priority_score, deadline_at) VALUES (?, 'profile', 'nutrition_profile', ?, 1, ?, 12, ?)",
+          [row.key, String(fixture.foodId), "4".repeat(64), row.utc],
+        );
+        assert.equal(result.affectedRows, 1);
+      }
+      return id;
+    }),
+    withSession: (zone, run) => withSession(zone, async (conn, id) => {
+      assert.notEqual(id, overlapWriterId, "overlap reader must not reuse its writer");
+      requireFresh(id);
+      return run(conn, id);
+    }),
+  });
+  console.log(JSON.stringify({ event: "food_v2_deadline_named_overlap.result", ...overlap }));
   console.log(JSON.stringify({ event: "food_v2_deadline_round_trip.passed", vectors: vectors.map(v => v.key), freshRead: true }));
   console.log(JSON.stringify({
     event: "food_v2_deadline_sql_epoch_diagnostic.passed",
@@ -171,7 +201,7 @@ async function testReviewDeadlineRoundTrip(fixture) {
     utcVectors: vectors.map(v => v.key),
     nonUtcShiftsHours: vectors.map(v => v.shiftHours),
     nullable: true,
-    freshSessions: sessionIds.size,
+    freshSessions: fixedOffsetSessions,
   }));
 }
 
