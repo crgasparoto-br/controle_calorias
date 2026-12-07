@@ -18,6 +18,89 @@ if (checkSetting && String(checkSetting.Value).toUpperCase() !== "ON") {
 }
 const pool = mysql.createPool({ uri: databaseUrl, connectionLimit: 4 });
 
+// #1309, ADR §14.4–14.5: storage-only hypothesis on disposable fixtures.
+// A first-overdue UTC instant can fit the existing column. This does not
+// define that column's production contract or implement a queue consumer.
+async function testReviewDeadlineRoundTrip(fixture) {
+  const endpoint = new URL(databaseUrl);
+  if (mode !== "upgrade" || endpoint.protocol !== "mysql:" ||
+      endpoint.hostname !== "127.0.0.1" || endpoint.port !== "4000" ||
+      endpoint.pathname !== "/ci_foodv2_upgrade" || endpoint.username !== "root" ||
+      endpoint.password || endpoint.search || endpoint.hash) {
+    throw new Error("Deadline round-trip requires the disposable loopback upgrade fixture");
+  }
+  const vectors = [
+    { key: "spring", day: "2026-03-14", nextDay: "2026-03-15", threshold: "2026-03-15 04:00:00", offset: "-04:00", wrong: "2026-03-14 00:00:00", previous: "2026-03-13" },
+    { key: "fall", day: "2026-11-08", nextDay: "2026-11-09", threshold: "2026-11-09 05:00:00", offset: "-05:00", wrong: "2026-11-08 00:00:00", previous: "2026-11-07" },
+  ];
+  const name = key => "ci-foodv2:deadline:" + key;
+  const sqlDate = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
+  });
+  const civilDay = instant => {
+    const parts = Object.fromEntries(sqlDate.formatToParts(instant).map(({ type, value }) => [type, value]));
+    return parts.year + "-" + parts.month + "-" + parts.day;
+  };
+  const utcMillis = value => Date.parse(value.replace(" ", "T") + "Z");
+  const withSession = async (offset, run) => {
+    const conn = await mysql.createConnection({ uri: databaseUrl, multipleStatements: false });
+    try {
+      await conn.query("SET SESSION time_zone = ?", [offset]);
+      const [[session]] = await conn.query("SELECT @@session.time_zone AS zone, CONNECTION_ID() AS id");
+      assert.equal(session.zone, offset);
+      return await run(conn, String(session.id));
+    } finally {
+      await conn.end();
+    }
+  };
+  const read = async (conn, key) => {
+    const [[row]] = await conn.execute(
+      "SELECT DATE_FORMAT(deadline_at, '%Y-%m-%d %H:%i:%s') AS stamp, priority_score AS score FROM food_review_cases WHERE case_key=?",
+      [name(key)],
+    );
+    assert.ok(row);
+    return row;
+  };
+  const writer = await withSession("+00:00", async (conn, id) => {
+    const insert = (key, stamp) => conn.execute(
+      "INSERT INTO food_review_cases (case_key, case_type, target_artifact_type, target_artifact_id, target_revision, target_content_hash, priority_score, deadline_at) VALUES (?, 'profile', 'nutrition_profile', ?, 1, ?, 12, ?)",
+      [name(key), String(fixture.foodId), "4".repeat(64), stamp],
+    );
+    for (const v of vectors) {
+      await insert(v.key, v.threshold);
+      await insert(v.key + "-wrong", v.wrong);
+    }
+    await insert("missing", null);
+    const [result] = await conn.execute("UPDATE food_review_cases SET priority_score=2 WHERE case_key=?", [name("spring")]);
+    assert.equal(result.affectedRows, 1);
+    return id;
+  });
+  await withSession("+00:00", async (conn, id) => {
+    assert.notEqual(id, writer, "expected a new TiDB session");
+    assert.equal((await read(conn, "missing")).stamp, null);
+    for (const v of vectors) {
+      const original = await read(conn, v.key);
+      assert.equal(original.stamp, v.threshold);
+      assert.equal(Number(original.score), v.key === "spring" ? 2 : 12);
+      const last = utcMillis(v.threshold) - 1;
+      const overdue = instant => instant >= utcMillis(original.stamp);
+      assert.equal(civilDay(last), v.day);
+      assert.equal(overdue(last), false);
+      assert.equal(overdue(last + 1), true);
+      const wrong = (await read(conn, v.key + "-wrong")).stamp;
+      assert.equal(wrong, v.wrong);
+      assert.equal(civilDay(utcMillis(wrong)), v.previous);
+    }
+  });
+  for (const v of vectors) {
+    await withSession(v.offset, async conn => {
+      assert.equal(civilDay(utcMillis(v.threshold)), v.nextDay);
+      assert.equal((await read(conn, v.key)).stamp, v.nextDay + " 00:00:00");
+    });
+  }
+  console.log(JSON.stringify({ event: "food_v2_deadline_round_trip.passed", vectors: vectors.map(v => v.key), freshRead: true }));
+}
+
 const seed = async () => {
   const [u] = await connection.query(
     "INSERT INTO users (openId, name, email) VALUES ('ci-foodv2-user', 'Food V2 test', 'ci-foodv2@example.invalid')"
@@ -377,6 +460,7 @@ try {
   await assertLegacyWritesAfterMigration(fixture);
   if (mode === "upgrade") {
     await slotFixtures.verifyCurrentRotation();
+    await testReviewDeadlineRoundTrip(fixture);
     await testUpgrade(fixture);
   } else {
     const revocationReversed = await applyFile("../drizzle/rollback/0058_food_v2_personal_alias_revocation_receipt.sql");
