@@ -31,8 +31,8 @@ async function testReviewDeadlineRoundTrip(fixture) {
     throw new Error("Deadline round-trip requires the disposable loopback upgrade fixture");
   }
   const vectors = [
-    { key: "spring", day: "2026-03-14", nextDay: "2026-03-15", threshold: "2026-03-15 04:00:00", offset: "-04:00", wrong: "2026-03-14 00:00:00", previous: "2026-03-13" },
-    { key: "fall", day: "2026-11-08", nextDay: "2026-11-09", threshold: "2026-11-09 05:00:00", offset: "-05:00", wrong: "2026-11-08 00:00:00", previous: "2026-11-07" },
+    { key: "spring", day: "2026-03-14", nextDay: "2026-03-15", threshold: "2026-03-15 04:00:00", offset: "-04:00", shiftHours: -4, wrong: "2026-03-14 00:00:00", previous: "2026-03-13" },
+    { key: "fall", day: "2026-11-08", nextDay: "2026-11-09", threshold: "2026-11-09 05:00:00", offset: "-05:00", shiftHours: -5, wrong: "2026-11-08 00:00:00", previous: "2026-11-07" },
   ];
   const name = key => "ci-foodv2:deadline:" + key;
   const sqlDate = new Intl.DateTimeFormat("en-CA", {
@@ -62,6 +62,26 @@ async function testReviewDeadlineRoundTrip(fixture) {
     assert.ok(row);
     return row;
   };
+  // CI uses plain Node for this script. Load the actual TypeScript column only
+  // inside the guarded upgrade path, not a second definition of the schema.
+  const [{ drizzle }, { eq }, { tsImport }] = await Promise.all([
+    import("drizzle-orm/mysql2"),
+    import("drizzle-orm"),
+    import("tsx/esm/api"),
+  ]);
+  const { foodReviewCases } = await tsImport("../drizzle/food-intelligence-v2-schema.ts", import.meta.url);
+  const readTypedDeadline = async (conn, key) => {
+    // Pass the same isolated connection whose SQL session zone was verified.
+    const rows = await drizzle(conn).select({ deadlineAt: foodReviewCases.deadlineAt })
+      .from(foodReviewCases).where(eq(foodReviewCases.caseKey, name(key)));
+    assert.equal(rows.length, 1);
+    return rows[0].deadlineAt;
+  };
+  const readEpoch = async (conn, key) => {
+    const value = await readTypedDeadline(conn, key);
+    assert.ok(value instanceof Date && Number.isFinite(value.getTime()), "expected a typed deadline Date");
+    return value.getTime();
+  };
   const writer = await withSession("+00:00", async (conn, id) => {
     const insert = (key, stamp) => conn.execute(
       "INSERT INTO food_review_cases (case_key, case_type, target_artifact_type, target_artifact_id, target_revision, target_content_hash, priority_score, deadline_at) VALUES (?, 'profile', 'nutrition_profile', ?, 1, ?, 12, ?)",
@@ -76,12 +96,19 @@ async function testReviewDeadlineRoundTrip(fixture) {
     assert.equal(result.affectedRows, 1);
     return id;
   });
+  const sessionIds = new Set([writer]);
+  const requireFresh = id => {
+    assert.equal(sessionIds.has(id), false, "expected a new TiDB session");
+    sessionIds.add(id);
+  };
   await withSession("+00:00", async (conn, id) => {
-    assert.notEqual(id, writer, "expected a new TiDB session");
+    requireFresh(id);
     assert.equal((await read(conn, "missing")).stamp, null);
+    assert.equal(await readTypedDeadline(conn, "missing"), null);
     for (const v of vectors) {
       const original = await read(conn, v.key);
       assert.equal(original.stamp, v.threshold);
+      assert.equal(await readEpoch(conn, v.key), utcMillis(v.threshold));
       assert.equal(Number(original.score), v.key === "spring" ? 2 : 12);
       const last = utcMillis(v.threshold) - 1;
       const overdue = instant => instant >= utcMillis(original.stamp);
@@ -94,12 +121,25 @@ async function testReviewDeadlineRoundTrip(fixture) {
     }
   });
   for (const v of vectors) {
-    await withSession(v.offset, async conn => {
-      assert.equal(civilDay(utcMillis(v.threshold)), v.nextDay);
+    await withSession(v.offset, async (conn, id) => {
+      requireFresh(id);
+      const threshold = utcMillis(v.threshold);
+      assert.equal(civilDay(threshold), v.nextDay);
       assert.equal((await read(conn, v.key)).stamp, v.nextDay + " 00:00:00");
+      assert.equal(await readTypedDeadline(conn, "missing"), null);
+      // Diagnostic negative, not a supported non-UTC runtime contract:
+      // the driver text is local to the TiDB session, while Drizzle parses it as UTC.
+      assert.equal(await readEpoch(conn, v.key), threshold + v.shiftHours * 3_600_000);
     });
   }
   console.log(JSON.stringify({ event: "food_v2_deadline_round_trip.passed", vectors: vectors.map(v => v.key), freshRead: true }));
+  console.log(JSON.stringify({
+    event: "food_v2_deadline_drizzle_read_diagnostic.passed",
+    utcVectors: vectors.map(v => v.key),
+    nonUtcShiftsHours: vectors.map(v => v.shiftHours),
+    nullable: true,
+    freshSessions: sessionIds.size,
+  }));
 }
 
 const seed = async () => {
