@@ -96,6 +96,31 @@ async function testReviewDeadlineRoundTrip(fixture) {
     assert.equal(result.affectedRows, 1);
     return id;
   });
+  // SQL-only diagnostic: compare server-side epoch seconds as text, without
+  // the driver's temporal decoder. This is not a runtime adapter or contract.
+  const expectedEpochRows = new Map([
+    ...vectors.flatMap(v => [
+      [name(v.key), String(utcMillis(v.threshold) / 1000)],
+      [name(v.key + "-wrong"), String(utcMillis(v.wrong) / 1000)],
+    ]),
+    [name("missing"), null],
+  ]);
+  const assertSqlEpochProjection = async conn => {
+    const keys = [...expectedEpochRows.keys()];
+    const placeholders = keys.map(() => "?").join(", ");
+    const [rows] = await conn.execute(
+      "SELECT case_key AS fixture_key, CAST(UNIX_TIMESTAMP(deadline_at) AS CHAR) AS epoch_seconds FROM food_review_cases WHERE case_key IN (" + placeholders + ")",
+      keys,
+    );
+    assert.equal(rows.length, keys.length, "epoch projection must include every fixture");
+    const observed = new Map();
+    for (const row of rows) {
+      assert.ok(expectedEpochRows.has(row.fixture_key) && !observed.has(row.fixture_key),
+        "epoch projection returned an unexpected or duplicate fixture");
+      observed.set(row.fixture_key, row.epoch_seconds);
+    }
+    assert.deepEqual(observed, expectedEpochRows, "SQL epoch projection must preserve exact seconds and null");
+  };
   const sessionIds = new Set([writer]);
   const requireFresh = id => {
     assert.equal(sessionIds.has(id), false, "expected a new TiDB session");
@@ -103,6 +128,7 @@ async function testReviewDeadlineRoundTrip(fixture) {
   };
   await withSession("+00:00", async (conn, id) => {
     requireFresh(id);
+    await assertSqlEpochProjection(conn);
     assert.equal((await read(conn, "missing")).stamp, null);
     assert.equal(await readTypedDeadline(conn, "missing"), null);
     for (const v of vectors) {
@@ -123,6 +149,7 @@ async function testReviewDeadlineRoundTrip(fixture) {
   for (const v of vectors) {
     await withSession(v.offset, async (conn, id) => {
       requireFresh(id);
+      await assertSqlEpochProjection(conn);
       const threshold = utcMillis(v.threshold);
       assert.equal(civilDay(threshold), v.nextDay);
       assert.equal((await read(conn, v.key)).stamp, v.nextDay + " 00:00:00");
@@ -133,6 +160,12 @@ async function testReviewDeadlineRoundTrip(fixture) {
     });
   }
   console.log(JSON.stringify({ event: "food_v2_deadline_round_trip.passed", vectors: vectors.map(v => v.key), freshRead: true }));
+  console.log(JSON.stringify({
+    event: "food_v2_deadline_sql_epoch_diagnostic.passed",
+    sessionZones: ["+00:00", ...vectors.map(v => v.offset)],
+    fixturesPerZone: expectedEpochRows.size,
+    nullable: true,
+  }));
   console.log(JSON.stringify({
     event: "food_v2_deadline_drizzle_read_diagnostic.passed",
     utcVectors: vectors.map(v => v.key),
