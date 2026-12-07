@@ -12,15 +12,20 @@ const WEEKLY_MINUTES = 60;
 const DAY_MS = 86_400_000;
 
 type Severity = 1 | 2 | 3 | 4 | 5;
-type EffortCondition =
-  | "ambiguous_identity"
-  | "missing_profile"
-  | "missing_canonical_portion"
-  | "conflicting_sources"
-  | "materiality_judgment";
-type ReadyEvidence =
-  | "associated_useful_label_barcode_or_package"
-  | "unambiguous_useful_official_source";
+const EFFORT_CONDITIONS = [
+  "ambiguous_identity",
+  "missing_profile",
+  "missing_canonical_portion",
+  "conflicting_sources",
+  "materiality_judgment",
+] as const;
+const READY_EVIDENCE = [
+  "associated_useful_label_barcode_or_package",
+  "unambiguous_useful_official_source",
+] as const;
+
+type EffortCondition = (typeof EFFORT_CONDITIONS)[number];
+type ReadyEvidence = (typeof READY_EVIDENCE)[number];
 
 // Null inputs mean not established, not zero (including lists: [] means checked none).
 // This module never derives scope, evidence or severity from a description or a live request.
@@ -48,6 +53,16 @@ function nonnegativeMinutes(value: number | null) {
   return value !== null && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+// Serialized input can omit a factor or supply unknown entries despite the type.
+function isEstablishedList(value: unknown, allowed: readonly string[]) {
+  return (
+    Array.isArray(value) &&
+    Array.from(value).every(
+      entry => typeof entry === "string" && allowed.includes(entry)
+    )
+  );
+}
+
 export function getReviewPriorityBand(score: number) {
   if (!Number.isFinite(score) || score < 0)
     throw new RangeError("Invalid review score");
@@ -72,7 +87,9 @@ function evaluateReviewPriority(review: ReviewQueueCase, asOfMs: number) {
     ![1, 2, 3, 4, 5].includes(source.severity) ||
     (source.scope !== "personal" && source.scope !== "global") ||
     source.effort === null ||
-    source.readyEvidence === null
+    source.readyEvidence === null ||
+    !isEstablishedList(source.effort, EFFORT_CONDITIONS) ||
+    !isEstablishedList(source.readyEvidence, READY_EVIDENCE)
   ) {
     return { ...base, status: "pending_assessment" } as const;
   }
