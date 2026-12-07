@@ -80,3 +80,58 @@ export async function probeFractionalDeadline(conn, connectionId) {
   }
   return { cutoffs: cases.length, precision: 3, deadlinePrecision: 0 };
 }
+
+// Compare the actual bound driver value and selection for the two parameter
+// representations. The worker holds server timezone fixed at UTC and changes
+// only the client timezone. No production connection or Date policy implied.
+const bindFixture = "mysql://root@127.0.0.1:4000/ci_foodv2_upgrade";
+const hostZones = Object.freeze(["UTC", "America/Sao_Paulo"]);
+const shiftClock = (stamp, hours) =>
+  new Date(Date.parse(stamp.replace(" ", "T") + "Z") + hours * 3600000)
+    .toISOString().slice(0,-1).replace("T", " ");
+export async function probeDeadlineDriverBinding(mysql, env) {
+  assert.ok(env.FOOD_V2_TEST_DB_ISOLATED === "1" &&
+    env.FOOD_V2_TEST_MODE === "upgrade" && env.DATABASE_URL === bindFixture,
+  "deadline binding probe requires the exact isolated upgrade fixture");
+  assert.ok(hostZones.includes(env.TZ) && process.env.TZ === env.TZ,
+    "deadline binding probe requires a controlled worker timezone");
+  const hostShift = env.TZ === "America/Sao_Paulo" ? -3 : 0;
+  assert.equal(new Date("2026-11-01T05:00:00.000Z").getTimezoneOffset(), hostShift === 0 ? 0 : -hostShift * 60,
+    "unexpected host offset at the fixture instant");
+  const ids = new Set();
+  for (const clientZone of ["local", "Z"]) {
+    const conn = await mysql.createConnection({ uri: bindFixture, multipleStatements: false, timezone: clientZone });
+    try {
+      await conn.query("SET SESSION time_zone = ?", ["+00:00"]);
+      const [[first]] = await conn.query(sessionSQL);
+      const id = String(first.id);
+      assert.match(id, /^[1-9][0-9]*$/);
+      assert.ok(!ids.has(id), "the driver modes must use distinct sessions");
+      ids.add(id);
+      const verify = async () => {
+        const [rows] = await conn.query(sessionSQL);
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].zone, "+00:00", "database session must remain UTC");
+        assert.equal(String(rows[0].id), id, "database session changed");
+      };
+      for (const [cutoff, selected] of cases) {
+        for (const asDate of [false, true]) {
+          const param = asDate ? new Date(cutoff.replace(" ", "T") + "Z") : cutoff;
+          const shift = asDate && clientZone === "local" ? hostShift : 0;
+          await verify();
+          const [echo] = await conn.execute(echoSQL, [param]);
+          assert.equal(echo.length, 1);
+          assert.equal(echo[0].bound, shiftClock(cutoff, shift) + "000",
+            "wrong cutoff bound for driver mode " + clientZone);
+          const [rows] = await conn.execute(selectSQL, [...keys, param]);
+          await verify();
+          const actual = rows.map(r => r.case_key);
+          assert.equal(new Set(actual).size, actual.length, "duplicate fixture");
+          assert.deepEqual(actual.sort(), (shift === 0 ? selected.slice() : []).sort(),
+            "wrong fixture selection for driver mode " + clientZone);
+        }
+      }
+    } finally { await conn.end(); }
+  }
+  return { hostZone: env.TZ, sessionZone: "+00:00", samples: 12, freshReaders: ids.size };
+}

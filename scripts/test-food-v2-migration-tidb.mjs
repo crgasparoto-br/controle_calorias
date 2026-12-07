@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import mysql from "mysql2/promise";
 import { prepareCurrentSlotFixtures } from "./test-food-v2-current-slots.mjs";
 import { namedZone, observeNamedOverlap } from "./test-food-v2-deadline-overlap.mjs";
@@ -200,6 +201,22 @@ async function testReviewDeadlineRoundTrip(fixture) {
       zone: "+00:00", boundEcho: true, ...fractional,
     }));
   });
+  // Pin the host TZ per child, without changing this process or propagating
+  // its environment wholesale. The child independently checks loopback and mode.
+  const bindProbeModule = new URL("./test-food-v2-deadline-cutoff.mjs", import.meta.url).href;
+  const bindWorker = "import mysql from 'mysql2/promise';" +
+    "const {probeDeadlineDriverBinding}=await import(process.argv[1]);" +
+    "console.log(JSON.stringify(await probeDeadlineDriverBinding(mysql,process.env)));";
+  for (const hostZone of ["UTC", "America/Sao_Paulo"]) {
+    const report = JSON.parse(execFileSync(process.execPath,
+      ["--input-type=module", "-e", bindWorker, bindProbeModule], {
+        env: { TZ: hostZone, DATABASE_URL: databaseUrl,
+          FOOD_V2_TEST_MODE: mode, FOOD_V2_TEST_DB_ISOLATED: process.env.FOOD_V2_TEST_DB_ISOLATED },
+        timeout: 30_000, maxBuffer: 8192, encoding: "utf8",
+      }));
+    assert.deepEqual(report, { hostZone, sessionZone: "+00:00", samples: 12, freshReaders: 2 });
+    console.log(JSON.stringify({ event: "food_v2_deadline_driver_binding_diagnostic.passed", ...report }));
+  }
   console.log(JSON.stringify({
     event: "food_v2_deadline_utc_cutoff_diagnostic.passed",
     cutoffs: 6, fixtures: 3, zone: "+00:00", nullable: true,
