@@ -8,8 +8,13 @@ const mode = process.env.FOOD_V2_TEST_MODE;
 if (process.env.FOOD_V2_TEST_DB_ISOLATED !== "1" || !databaseUrl || !["upgrade", "rollback"].includes(mode)) {
   throw new Error("An isolated database, DATABASE_URL and FOOD_V2_TEST_MODE=upgrade|rollback are required.");
 }
-const dbName = new URL(databaseUrl).pathname.replace(/^\//, "");
-if (dbName !== `ci_foodv2_${mode}`) throw new Error("Refusing to change a database outside the dedicated CI fixture.");
+// The workflow provisions exactly these two disposable loopback URLs.
+// Compare the full literal before creating any connection or pool, including
+// credentials, port and schema. Do not echo a rejected URL into CI logs.
+const fixtureUrl = `mysql://root@127.0.0.1:4000/ci_foodv2_${mode}`;
+if (databaseUrl !== fixtureUrl) {
+  throw new Error("Refusing to connect outside the dedicated loopback TiDB fixture for this mode.");
+}
 const connection = await mysql.createConnection({ uri: databaseUrl, multipleStatements: false });
 const [[checkSetting]] = await connection.query("SHOW GLOBAL VARIABLES LIKE 'tidb_enable_check_constraint'");
 if (checkSetting && String(checkSetting.Value).toUpperCase() !== "ON") {
@@ -22,11 +27,7 @@ const pool = mysql.createPool({ uri: databaseUrl, connectionLimit: 4 });
 // A first-overdue UTC instant can fit the existing column. This does not
 // define that column's production contract or implement a queue consumer.
 async function testReviewDeadlineRoundTrip(fixture) {
-  const endpoint = new URL(databaseUrl);
-  if (mode !== "upgrade" || endpoint.protocol !== "mysql:" ||
-      endpoint.hostname !== "127.0.0.1" || endpoint.port !== "4000" ||
-      endpoint.pathname !== "/ci_foodv2_upgrade" || endpoint.username !== "root" ||
-      endpoint.password || endpoint.search || endpoint.hash) {
+  if (mode !== "upgrade") {
     throw new Error("Deadline round-trip requires the disposable loopback upgrade fixture");
   }
   const vectors = [
