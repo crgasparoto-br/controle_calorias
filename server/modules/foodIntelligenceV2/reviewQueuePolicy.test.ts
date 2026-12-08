@@ -353,6 +353,36 @@ describe("política inicial da fila de curadoria V2 (§14), inativa", () => {
     expect(result.pendingAssessment).toEqual(baseline.pendingAssessment);
   });
 
+  it("não identifica casos afetados a partir da mesma demanda total", () => {
+    const cases = [activeCase(3), activeCase(1), activeCase(2)];
+    const remaining = 50;
+    // Duas distribuições sintéticas no mesmo ranking e na mesma semana.
+    // São contraprovas, não estimativas do esforço ou regra de execução.
+    const effortA = [50, 15, 5];
+    const effortB = [30, 20, 20];
+    const sum = (minutes: number[]) =>
+      minutes.reduce((total, value) => total + value, 0);
+    const capacity = (effort: number[]) => ({
+      spentMinutesThisWeek: 10,
+      outstandingDemandMinutes: sum(effort),
+    });
+    const projectionA = project(cases, capacity(effortA));
+    const projectionB = project(cases, capacity(effortB));
+    expect(projectionA).toEqual(projectionB);
+    expect(projectionA.capacity).toMatchObject({
+      remainingMinutes: remaining,
+      exceedsCapacity: true,
+    });
+    const ids = projectionA.ranked.map(({ id }) => id);
+    expect(ids).toEqual([1, 2, 3]);
+    // Sob a hipótese de prefixo estrito, as distribuições permitem
+    // terminar listas diferentes, apesar de a projeção ser idêntica.
+    const overflow = (effort: number[]) =>
+      ids.filter((_, index) => sum(effort.slice(0, index + 1)) > remaining);
+    expect(overflow(effortA)).toEqual([2, 3]);
+    expect(overflow(effortB)).toEqual([3]);
+  });
+
   it("usa a semana civil configurada e não infere dados quando medições faltam", () => {
     const sundayUtc = Date.parse("2026-03-09T01:00:00.000Z");
     expect(
