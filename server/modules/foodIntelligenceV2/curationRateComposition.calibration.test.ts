@@ -36,9 +36,16 @@ function compareFixture(before: readonly Stratum[], after: readonly Stratum[]) {
         eligible >= 0
     );
   if (!valid(before) || !valid(after)) return "invalid-fixture";
-  const beforeTotal = counts(before).eligible;
-  const afterTotal = counts(after).eligible;
-  if (!Number.isSafeInteger(beforeTotal) || !Number.isSafeInteger(afterTotal)) {
+  const beforeCounts = counts(before);
+  const afterCounts = counts(after);
+  const beforeTotal = beforeCounts.eligible;
+  const afterTotal = afterCounts.eligible;
+  if (
+    !Number.isSafeInteger(beforeTotal) ||
+    !Number.isSafeInteger(afterTotal) ||
+    !Number.isSafeInteger(beforeCounts.cases) ||
+    !Number.isSafeInteger(afterCounts.cases)
+  ) {
     return "invalid-fixture";
   }
   if (!beforeTotal || !afterTotal) return "no-sample";
@@ -97,6 +104,20 @@ describe("#1311: composição de coorte da métrica sintética de curadoria", ()
         changedMix
       )
     ).toBe("invalid-fixture");
+  });
+
+  it("recusa numerador agregado inseguro em qualquer lado da comparação", () => {
+    const safeEdge = [
+      { name: "A", cases: Number.MAX_SAFE_INTEGER - 1, eligible: 1 },
+      { name: "B", cases: 1, eligible: 1 },
+    ];
+    const unsafe = [
+      { ...safeEdge[0], cases: Number.MAX_SAFE_INTEGER },
+      safeEdge[1],
+    ];
+    expect(compareFixture(safeEdge, safeEdge)).toBe("comparable-fixture-only");
+    expect(compareFixture(unsafe, safeEdge)).toBe("invalid-fixture");
+    expect(compareFixture(safeEdge, unsafe)).toBe("invalid-fixture");
   });
 
   it("recusa duplicação de estrato na entrada sintética", () => {
