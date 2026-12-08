@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import mysql from "mysql2/promise";
+import { probeSnapshot } from "./test-food-v2-queue-snapshot.mjs";
 import { prepareCurrentSlotFixtures } from "./test-food-v2-current-slots.mjs";
 import { namedZone, observeNamedOverlap } from "./test-food-v2-deadline-overlap.mjs";
 import { assertDisposableUtcCutoff, probeFractionalDeadline } from "./test-food-v2-deadline-cutoff.mjs";
@@ -619,6 +620,10 @@ try {
   if (mode === "upgrade") {
     await slotFixtures.verifyCurrentRotation();
     await testReviewDeadlineRoundTrip(fixture);
+    const queueSnapshot = await probeSnapshot(process.env, uri =>
+      mysql.createConnection({ uri, multipleStatements: false, connectTimeout: 5000 })
+    );
+    console.log(JSON.stringify({ event: "food_v2_queue_snapshot_diagnostic.passed", ...queueSnapshot }));
     await testUpgrade(fixture);
   } else {
     const revocationReversed = await applyFile("../drizzle/rollback/0058_food_v2_personal_alias_revocation_receipt.sql");
