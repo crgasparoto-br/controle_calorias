@@ -22,6 +22,15 @@ async function verifyFixture(conn) {
 export async function probeSnapshot(env, open) {
   assertFixture(env);
   let reader, writer, created = false, reading = false, writing = false;
+  let releaseUncertain = false, primaryFailed = false, primary;
+  const cleanupErrors = [];
+  async function cleanupStep(label, action) {
+    try { await action(); return true; }
+    catch (cause) {
+      cleanupErrors.push(new Error(label, { cause }));
+      return false;
+    }
+  }
   try {
     reader = await open(fixtureUrl);
     writer = await open(fixtureUrl);
@@ -42,34 +51,44 @@ export async function probeSnapshot(env, open) {
     const old = await readHeader();
     assert.deepEqual(old, [1,null]);
     await reader.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
-    await reader.beginTransaction();
     reading = true;
+    await reader.beginTransaction();
     assert.deepEqual(await readHeader(), old); // Establish the transaction snapshot.
 
-    await writer.beginTransaction();
     writing = true;
+    await writer.beginTransaction();
     await writer.query(`UPDATE ${table} SET revision=2, score=CASE WHEN id=3 THEN 9 ELSE score END, demand=CASE WHEN id=0 THEN 31 ELSE demand END`);
     await writer.commit();
     writing = false;
 
     assert.deepEqual(await readRows(), [[1,1],[2,1],[3,1]]);
     assert.deepEqual(await readHeader(), old);
-    await reader.rollback();
     reading = false;
+    releaseUncertain = true;
+    await reader.rollback();
+    releaseUncertain = false;
     assert.deepEqual(await readHeader(), [2,31]);
     assert.deepEqual(await readRows(), [[3,2],[1,2],[2,2]]);
     return { oldRevision: 1, newRevision: 2, typedNullPreserved: true };
+  } catch (error) {
+    primaryFailed = true;
+    primary = error;
+    throw error;
   } finally {
-    try {
-      if (reading) await reader.rollback();
-    } finally {
-      try {
-        if (writing) await writer.rollback();
-        if (created) await writer.query(`DROP TABLE ${table}`);
-      } finally {
-        try { if (reader) await reader.end(); }
-        finally { if (writer) await writer.end(); }
+    const readerSettled = !reading || await cleanupStep("reader rollback failed", () => reader.rollback());
+    const writerSettled = !writing || await cleanupStep("writer rollback failed", () => writer.rollback());
+    if (created) {
+      if (!readerSettled || !writerSettled || releaseUncertain) {
+        cleanupErrors.push(new Error("fixture cleanup deferred: discard the isolated fixture after uncertain rollback"));
+      } else {
+        await cleanupStep("fixture DROP failed: discard the isolated fixture", () => writer.query(`DROP TABLE ${table}`));
       }
+    }
+    if (reader) await cleanupStep("reader close failed", () => reader.end());
+    if (writer) await cleanupStep("writer close failed", () => writer.end());
+    if (cleanupErrors.length) {
+      const errors = primaryFailed ? [primary, ...cleanupErrors] : cleanupErrors;
+      throw new AggregateError(errors, "disposable queue snapshot cleanup incomplete");
     }
   }
 }
