@@ -216,6 +216,21 @@ async function testReviewDeadlineRoundTrip(fixture) {
       }));
     assert.deepEqual(report, { hostZone, sessionZone: "+00:00", samples: 12, freshReaders: 2 });
     console.log(JSON.stringify({ event: "food_v2_deadline_driver_binding_diagnostic.passed", ...report }));
+    const tag = "FOOD_V2_RUNTIME_ADAPTER_DIAGNOSTIC ";
+    const worker = "const {probeDeadlineRuntimeAdapter}=await import(process.argv[1]);" +
+      "console.log(" + JSON.stringify(tag) + "+JSON.stringify(await probeDeadlineRuntimeAdapter()));";
+    const output = execFileSync(process.execPath,
+      ["--input-type=module", "-e", worker, bindProbeModule], {
+        env: { TZ: hostZone, DATABASE_URL: databaseUrl, FOOD_V2_TEST_MODE: mode,
+          FOOD_V2_TEST_DB_ISOLATED: process.env.FOOD_V2_TEST_DB_ISOLATED, TIDB_ENABLE_SSL: "false" },
+        timeout: 30_000, maxBuffer: 8192, encoding: "utf8",
+      });
+    const reports = output.split("\n").filter(line => line.startsWith(tag));
+    assert.equal(reports.length, 1, "expected one runtime adapter diagnostic");
+    const adapterReport = JSON.parse(reports[0].slice(tag.length));
+    assert.equal(adapterReport.typedNullPreserved, true);
+    console.log(JSON.stringify({ event: "food_v2_deadline_runtime_adapter_diagnostic.passed",
+      hostZone, ...adapterReport }));
   }
   console.log(JSON.stringify({
     event: "food_v2_deadline_utc_cutoff_diagnostic.passed",

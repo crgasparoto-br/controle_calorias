@@ -135,3 +135,95 @@ export async function probeDeadlineDriverBinding(mysql, env) {
   }
   return { hostZone: env.TZ, sessionZone: "+00:00", samples: 12, freshReaders: ids.size };
 }
+
+// Observe the default application adapter, only inside the verified CI worker.
+const runtimeFixtureUrl = "mysql://root@127.0.0.1:4000/ci_foodv2_upgrade";
+const expected = new Map([
+  ["ci-foodv2:deadline:spring", Date.parse("2026-03-15T04:00:00Z")],
+  ["ci-foodv2:deadline:fall", Date.parse("2026-11-09T05:00:00Z")],
+  ["ci-foodv2:deadline:missing", null],
+]);
+function assertRuntimeDeadlineFixture(env) {
+  assert.ok(env.DATABASE_URL === runtimeFixtureUrl && env.FOOD_V2_TEST_DB_ISOLATED === "1" &&
+    env.FOOD_V2_TEST_MODE === "upgrade" && ["UTC", "America/Sao_Paulo"].includes(env.TZ) &&
+    env.TZ === process.env.TZ && env.TIDB_ENABLE_SSL === "false",
+    "runtime diagnostic requires the exact isolated non-TLS upgrade fixture");
+}
+export async function observeRuntimeDeadline(env, openReader) {
+  assertRuntimeDeadlineFixture(env);
+  const reader = await openReader();
+  try {
+    const observations = [];
+    for (let i = 0; i < 2; i += 1) {
+      const snapshot = await reader.readPinnedReadOnly([...expected.keys()]);
+      assert.ok(typeof snapshot.zone === "string" && snapshot.zone.length > 0);
+      assert.match(String(snapshot.connectionId), /^[1-9][0-9]*$/);
+      assert.equal(snapshot.schema, "ci_foodv2_upgrade");
+      assert.equal(snapshot.rows.length, expected.size);
+      const seen = new Set();
+      const samples = [];
+      for (const row of snapshot.rows) {
+        assert.ok(expected.has(row.key) && !seen.has(row.key), "unexpected or duplicate key");
+        seen.add(row.key);
+        const baseline = expected.get(row.key);
+        if (baseline === null) {
+          assert.equal(row.deadline, null);
+          assert.equal(row.serverEpochMs, null);
+          continue;
+        }
+        assert.equal(row.serverEpochMs, baseline);
+        assert.ok(row.deadline instanceof Date && Number.isFinite(row.deadline.getTime()));
+        samples.push(row.deadline.getTime() - baseline);
+      }
+      observations.push({ zone: snapshot.zone, id: String(snapshot.connectionId), shiftsMs: samples });
+    }
+    return { sessionZones: observations.map(x => x.zone), sessionIdsDistinct: observations[0].id !== observations[1].id,
+      shiftsMs: observations.map(x => x.shiftsMs), typedNullPreserved: true };
+  } finally {
+    await reader.close();
+  }
+}
+
+
+export function createRuntimeReader(db, table, sql, inArray) {
+  assert.ok(db && typeof db.select === "function" && typeof db.$client?.end === "function", "unexpected disposable adapter shape");
+  return {
+    async readPinnedReadOnly(keys) {
+      // Observe session metadata in the same typed SELECT as the fixture rows.
+      // Pool reuse is an observation, not a guarantee. Do not set time_zone.
+      const rows = await db.select({
+        key: table.caseKey,
+        deadline: table.deadlineAt,
+        serverEpochMs: sql`CAST(UNIX_TIMESTAMP(${table.deadlineAt}) * 1000 AS CHAR)`,
+        zone: sql`@@session.time_zone`,
+        connectionId: sql`CAST(CONNECTION_ID() AS CHAR)`,
+        schema: sql`DATABASE()`,
+      }).from(table).where(inArray(table.caseKey, keys));
+      assert.ok(rows.length > 0, "missing read-back fixtures");
+      const { zone, connectionId, schema } = rows[0];
+      return { zone, connectionId, schema, rows: rows.map(row => {
+        assert.deepEqual([row.zone, row.connectionId, row.schema], [zone, connectionId, schema]);
+        const stamp = row.serverEpochMs;
+        assert.ok(stamp === null || typeof stamp === "string" && /^-?[0-9]+(?:\.0+)?$/.test(stamp), "expected exact epoch text");
+        const serverEpochMs = stamp === null ? null : Number(stamp);
+        assert.ok(serverEpochMs === null || Number.isSafeInteger(serverEpochMs));
+        return { key: row.key, deadline: row.deadline, serverEpochMs };
+      }) };
+    },
+    close: () => db.$client.end(),
+  };
+}
+
+export async function probeDeadlineRuntimeAdapter(env = process.env) {
+  return observeRuntimeDeadline(env, async () => {
+    assert.equal(env, process.env, "real reader must use the checked worker environment");
+    const [{ inArray, sql }, { tsImport }] = await Promise.all([import("drizzle-orm"), import("tsx/esm/api")]);
+    const { foodReviewCases } = await tsImport("../drizzle/food-intelligence-v2-schema.ts", import.meta.url);
+    const { getConfiguredBillingDbProvider } = await tsImport("../server/repositories/billingRepositorySupport.ts", import.meta.url);
+    const { getDb } = await tsImport("../server/db.ts", import.meta.url);
+    assert.equal(getConfiguredBillingDbProvider(), null, "outside default adapter scope");
+    assertRuntimeDeadlineFixture(process.env); // Recheck after module initialization.
+    const db = await getDb();
+    return createRuntimeReader(db, foodReviewCases, sql, inArray);
+  });
+}
