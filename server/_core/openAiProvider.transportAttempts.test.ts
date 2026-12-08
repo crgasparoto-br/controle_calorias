@@ -91,6 +91,31 @@ describe("OpenAI SDK transport attempts from one application adapter call", () =
     expect(run.counts).toEqual({ adapterCalls: 1, fetchAttempts: 0 });
   });
 
+  it.each([1, 2])("preserves %i already-started fetch attempts after caller cancellation", async (stopAt) => {
+    const controller = new AbortController();
+    let observeFetch!: () => void;
+    const fetchStarted = new Promise<"started">(resolve => {
+      observeFetch = () => resolve("started");
+    });
+    const run = fixture((n, init) => {
+      if (n < stopAt) return unavailable();
+      observeFetch();
+      return waitForSdkAbort(init);
+    });
+
+    const outcome = run.call(controller.signal).then(
+      () => ({ kind: "resolved" as const }),
+      error => ({ kind: "rejected" as const, error }),
+    );
+    expect(await Promise.race([fetchStarted, outcome])).toBe("started");
+    expect(run.counts).toEqual({ adapterCalls: 1, fetchAttempts: stopAt });
+    controller.abort();
+    const result = await outcome;
+    if (result.kind !== "rejected") throw new Error("Expected caller cancellation");
+    expect(result.error).toBeInstanceOf(OpenAI.APIUserAbortError);
+    expect(run.counts).toEqual({ adapterCalls: 1, fetchAttempts: stopAt });
+  });
+
   it("removes the second fetch in the explicit retry-disabled test control", async () => {
     const run = fixture(n => n === 1 ? unavailable() : accepted(), 0);
     await expect(run.call()).rejects.toMatchObject({ status: 503 });
