@@ -110,3 +110,43 @@ describe("#1311: synthetic eligible attempts are not the events received", () =>
     expect(() => reconcileFixture([text], [emit({ ...text, modality: "image" })])).toThrow(/outside-ledger/);
   });
 });
+
+describe("#1311: percentiles are conditional on captured stage samples", () => {
+  it("retains eligible, emitted and measured counts even at identical p95", () => {
+    const ledger = Array.from({ length: 20 }, (_, i) => attempt(i + 1, i < 10 ? "text" : "image"));
+    const text = ledger.slice(0, 10).map(row => emit(row));
+    const image = ledger.slice(10, 18).map((row, i) => emit(row, i !== 0));
+    const report = reconcileFixture(ledger, [...text, ...image]);
+    const textSegment = report.baseline?.segments.find(row => row.modality === "text");
+    const imageSegment = report.baseline?.segments.find(row => row.modality === "image");
+    expect(textSegment).toMatchObject({ languageLatencyP95Ms: 2, resolverLatencyP95Ms: 3,
+      languageLatencySamples: 10, resolverLatencySamples: 10, runs: 10 });
+    expect(imageSegment).toMatchObject({ languageLatencyP95Ms: 2, resolverLatencyP95Ms: 3,
+      languageLatencySamples: 1, resolverLatencySamples: 1, runs: 8, failed: 7 });
+    expect(report.counts?.bySegment).toEqual({
+      "image:web:generic": { eligible: 10, observed: 8, compared: 1 },
+      "text:web:generic": { eligible: 10, observed: 10, compared: 10 },
+    });
+    expect(report.baseline).toMatchObject({ rolloutEligible: false, verifiedAccuracy: null });
+    for (const row of ledger) expect(JSON.stringify(report)).not.toContain(row.traceId);
+  });
+
+  it("does not convert an unmeasured stage into a zero percentile", () => {
+    const ledger = Array.from({ length: 10 }, (_, i) => attempt(i + 1));
+    const report = reconcileFixture(ledger, ledger.slice(0, 8).map(row => emit(row, true)));
+    expect(report.counts?.total).toEqual({ eligible: 10, observed: 8, compared: 0 });
+    expect(report.baseline?.segments[0]).toMatchObject({
+      languageLatencySamples: 0, languageLatencyP95Ms: null,
+      resolverLatencySamples: 0, resolverLatencyP95Ms: null,
+    });
+  });
+
+  it("retains observed timing while leaving an unknown eligible denominator unknown", () => {
+    const report = reconcileFixture(null, [emit(attempt(1))]);
+    expect(report).toMatchObject({ status: "denominator-unknown", counts: null });
+    expect(report.baseline?.segments[0]).toMatchObject({
+      languageLatencySamples: 1, languageLatencyP95Ms: 2,
+      resolverLatencySamples: 1, resolverLatencyP95Ms: 3,
+    });
+  });
+});
