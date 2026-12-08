@@ -138,6 +138,10 @@ export async function probeDeadlineDriverBinding(mysql, env) {
 
 // Observe the default application adapter, only inside the verified CI worker.
 const runtimeFixtureUrl = "mysql://root@127.0.0.1:4000/ci_foodv2_upgrade";
+const runtimeSamples = new Map([
+  ["ci-foodv2:deadline:spring", "spring"],
+  ["ci-foodv2:deadline:fall", "fall"],
+]);
 const expected = new Map([
   ["ci-foodv2:deadline:spring", Date.parse("2026-03-15T04:00:00Z")],
   ["ci-foodv2:deadline:fall", Date.parse("2026-11-09T05:00:00Z")],
@@ -161,7 +165,7 @@ export async function observeRuntimeDeadline(env, openReader) {
       assert.equal(snapshot.schema, "ci_foodv2_upgrade");
       assert.equal(snapshot.rows.length, expected.size);
       const seen = new Set();
-      const samples = [];
+      const samples = new Map();
       for (const row of snapshot.rows) {
         assert.ok(expected.has(row.key) && !seen.has(row.key), "unexpected or duplicate key");
         seen.add(row.key);
@@ -173,12 +177,15 @@ export async function observeRuntimeDeadline(env, openReader) {
         }
         assert.equal(row.serverEpochMs, baseline);
         assert.ok(row.deadline instanceof Date && Number.isFinite(row.deadline.getTime()));
-        samples.push(row.deadline.getTime() - baseline);
+        samples.set(row.key, row.deadline.getTime() - baseline);
       }
-      observations.push({ zone: snapshot.zone, id: String(snapshot.connectionId), shiftsMs: samples });
+      const namedShiftsMs = Object.fromEntries([...runtimeSamples].map(([key, label]) => [label, samples.get(key)]));
+      observations.push({ zone: snapshot.zone, id: String(snapshot.connectionId), namedShiftsMs });
     }
     return { sessionZones: observations.map(x => x.zone), sessionIdsDistinct: observations[0].id !== observations[1].id,
-      shiftsMs: observations.map(x => x.shiftsMs), typedNullPreserved: true };
+      shiftsMs: observations.map(x => Object.values(x.namedShiftsMs)),
+      namedShiftsMs: observations.map(x => x.namedShiftsMs),
+      typedNullPreserved: true };
   } finally {
     await reader.close();
   }

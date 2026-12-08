@@ -229,6 +229,13 @@ async function testReviewDeadlineRoundTrip(fixture) {
     assert.equal(reports.length, 1, "expected one runtime adapter diagnostic");
     const adapterReport = JSON.parse(reports[0].slice(tag.length));
     assert.equal(adapterReport.typedNullPreserved, true);
+    assert.equal(adapterReport.namedShiftsMs.length, 2);
+    const orderedShifts = adapterReport.namedShiftsMs.map(sample => {
+      assert.deepEqual(Object.keys(sample), ["spring", "fall"]);
+      assert.ok(Number.isSafeInteger(sample.spring) && Number.isSafeInteger(sample.fall));
+      return [sample.spring, sample.fall];
+    });
+    assert.deepEqual(adapterReport.shiftsMs, orderedShifts);
     console.log(JSON.stringify({ event: "food_v2_deadline_runtime_adapter_diagnostic.passed",
       hostZone, ...adapterReport }));
   }
