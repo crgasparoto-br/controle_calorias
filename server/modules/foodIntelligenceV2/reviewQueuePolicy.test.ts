@@ -321,6 +321,38 @@ describe("política inicial da fila de curadoria V2 (§14), inativa", () => {
     );
   });
 
+  it.each([
+    { spent: null, demand: 0, remaining: null, exceeds: null },
+    { spent: null, demand: 60, remaining: null, exceeds: null },
+    { spent: null, demand: 61, remaining: null, exceeds: true },
+    { spent: -1, demand: 61, remaining: null, exceeds: true },
+    { spent: 20, demand: -1, remaining: 40, exceeds: null },
+    { spent: 20, demand: Number.NaN, remaining: 40, exceeds: null },
+  ])("mantém a incerteza de capacidade com gasto $spent e demanda $demand", ({
+    spent, demand, remaining, exceeds,
+  }) => {
+    const cases = [
+      activeCase(9),
+      activeCase(7, { factors: null }),
+      activeCase(3),
+      activeCase(2, { factors: null }),
+      activeCase(5, { factors: { ...established, scope: "global" } }),
+    ];
+    const baseline = project(cases);
+    expect(baseline.ranked.map(({ id }) => id)).toEqual([5, 3, 9]);
+    expect(baseline.pendingAssessment.map(({ id }) => id)).toEqual([2, 7]);
+    const result = project(cases, {
+      spentMinutesThisWeek: spent,
+      outstandingDemandMinutes: demand,
+    });
+    expect(result.capacity).toMatchObject({
+      remainingMinutes: remaining,
+      exceedsCapacity: exceeds,
+    });
+    expect(result.ranked).toEqual(baseline.ranked);
+    expect(result.pendingAssessment).toEqual(baseline.pendingAssessment);
+  });
+
   it("usa a semana civil configurada e não infere dados quando medições faltam", () => {
     const sundayUtc = Date.parse("2026-03-09T01:00:00.000Z");
     expect(
