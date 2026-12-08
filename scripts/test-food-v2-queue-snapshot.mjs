@@ -38,7 +38,7 @@ export async function probeSnapshot(env, open) {
 
     await writer.query(`CREATE TABLE ${table} (id INT PRIMARY KEY, revision INT NOT NULL, score INT, demand INT)`);
     created = true;
-    await writer.query(`INSERT INTO ${table} VALUES (0,1,NULL,NULL),(1,1,5,NULL),(2,1,4,NULL),(3,1,3,NULL)`);
+    await writer.query(`INSERT INTO ${table} VALUES (0,1,NULL,NULL),(1,1,5,NULL),(2,1,5,NULL),(3,1,3,NULL)`);
     const readHeader = async () => {
       const [[header]] = await reader.query(`SELECT revision,demand FROM ${table} WHERE id=0`);
       return [header.revision, header.demand];
@@ -48,6 +48,17 @@ export async function probeSnapshot(env, open) {
       return rows.map(row => [row.id, row.revision]);
     };
 
+    const readPage = async (cursor, limit) => {
+      const predicate = cursor ? " AND (score < ? OR (score = ? AND id > ?))" : "";
+      const args = cursor ? [cursor.score, cursor.score, cursor.id, limit] : [limit];
+      const [rows] = await reader.query(
+        `SELECT id,revision,score FROM ${table} WHERE id>0${predicate} ORDER BY score DESC,id ASC LIMIT ?`,
+        args
+      );
+      return rows;
+    };
+    const ids = rows => rows.map(row => row.id);
+
     const old = await readHeader();
     assert.deepEqual(old, [1,null]);
     await reader.query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ");
@@ -55,21 +66,40 @@ export async function probeSnapshot(env, open) {
     await reader.beginTransaction();
     assert.deepEqual(await readHeader(), old); // Establish the transaction snapshot.
 
+    const first = await readPage(null, 1);
+    assert.deepEqual(first.map(row => [row.id, row.revision, row.score]), [[1,1,5]]);
+    const cursor = first[0];
+
     writing = true;
     await writer.beginTransaction();
-    await writer.query(`UPDATE ${table} SET revision=2, score=CASE WHEN id=3 THEN 9 ELSE score END, demand=CASE WHEN id=0 THEN 31 ELSE demand END`);
+    await writer.query(`UPDATE ${table} SET revision=2, score=CASE WHEN id=3 THEN 9 WHEN id=1 THEN 2 ELSE score END, demand=CASE WHEN id=0 THEN 31 ELSE demand END`);
     await writer.commit();
     writing = false;
 
     assert.deepEqual(await readRows(), [[1,1],[2,1],[3,1]]);
     assert.deepEqual(await readHeader(), old);
+    const sameSnapshot = await readPage(cursor, 2);
+    assert.deepEqual(ids(sameSnapshot), [2,3]); // Row 2 ties the cursor's score.
+    assert.ok(sameSnapshot.every(row => row.revision === old[0]));
+    assert.deepEqual(ids([...first, ...sameSnapshot]), [1,2,3]);
     reading = false;
     releaseUncertain = true;
     await reader.rollback();
     releaseUncertain = false;
     assert.deepEqual(await readHeader(), [2,31]);
-    assert.deepEqual(await readRows(), [[3,2],[1,2],[2,2]]);
-    return { oldRevision: 1, newRevision: 2, typedNullPreserved: true };
+    assert.deepEqual(await readRows(), [[3,2],[2,2],[1,2]]);
+    // Negative control: the stale cursor can neither repair a duplicate nor recover
+    // the case that moved before it. Do not present these mixed pages as one view.
+    const mixed = await readPage(cursor, 2);
+    assert.deepEqual(ids([...first, ...mixed]), [1,2,1]);
+    assert.ok(mixed.every(row => row.revision === 2));
+    const restarted = await readPage(null, 1);
+    assert.deepEqual(ids(restarted), [3]);
+    const resumedAfterRestart = await readPage(restarted[0], 2);
+    assert.deepEqual(ids([...restarted, ...resumedAfterRestart]), [3,2,1]);
+    assert.ok([...restarted, ...resumedAfterRestart].every(row => row.revision === 2));
+    return { oldRevision: 1, newRevision: 2, typedNullPreserved: true,
+      pageTiePreserved: true, staleCursorRepeatedAndOmittedCase: true };
   } catch (error) {
     primaryFailed = true;
     primary = error;
