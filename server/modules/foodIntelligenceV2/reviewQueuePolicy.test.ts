@@ -383,6 +383,36 @@ describe("política inicial da fila de curadoria V2 (§14), inativa", () => {
     expect(overflow(effortB)).toEqual([3]);
   });
 
+  it.each([
+    { spent: 40, demand: 21, exceeds: true },
+    { spent: 40, demand: 20, exceeds: false },
+    { spent: null, demand: 20, exceeds: null },
+  ])("separa atraso na data civil de capacidade semanal ($exceeds)", ({
+    spent, demand, exceeds,
+  }) => {
+    const cases = [
+      activeCase(3, { factors: null, recordedDeadlineDate: "2026-03-13" }),
+      activeCase(2, { recordedDeadlineDate: "2026-03-14" }),
+      activeCase(1, { recordedDeadlineDate: "2026-03-13" }),
+      activeCase(4, { cycleOpenedAtMs: Date.parse("2026-03-11T16:00:00.000Z") }),
+    ];
+    const result = project(cases, {
+      spentMinutesThisWeek: spent,
+      outstandingDemandMinutes: demand,
+    });
+    expect(result.capacity.exceedsCapacity).toBe(exceeds);
+    const select = ({ id, deadlineDate, overdue }: (typeof result.ranked)[number]) =>
+      ({ id, deadlineDate, overdue });
+    expect(result.ranked.map(select)).toEqual([
+      { id: 1, deadlineDate: "2026-03-13", overdue: true },
+      { id: 2, deadlineDate: "2026-03-14", overdue: false },
+      { id: 4, deadlineDate: "2026-03-18", overdue: false },
+    ]);
+    expect(result.pendingAssessment).toMatchObject([
+      { id: 3, deadlineDate: "2026-03-13", overdue: true },
+    ]);
+  });
+
   it("usa a semana civil configurada e não infere dados quando medições faltam", () => {
     const sundayUtc = Date.parse("2026-03-09T01:00:00.000Z");
     expect(
