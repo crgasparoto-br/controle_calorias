@@ -331,7 +331,16 @@ describe("política inicial da fila de curadoria V2 (§14), inativa", () => {
   ])("mantém a incerteza de capacidade com gasto $spent e demanda $demand", ({
     spent, demand, remaining, exceeds,
   }) => {
-    const cases = [activeCase(1), activeCase(2, { factors: null })];
+    const cases = [
+      activeCase(9),
+      activeCase(7, { factors: null }),
+      activeCase(3),
+      activeCase(2, { factors: null }),
+      activeCase(5, { factors: { ...established, scope: "global" } }),
+    ];
+    const baseline = project(cases);
+    expect(baseline.ranked.map(({ id }) => id)).toEqual([5, 3, 9]);
+    expect(baseline.pendingAssessment.map(({ id }) => id)).toEqual([2, 7]);
     const result = project(cases, {
       spentMinutesThisWeek: spent,
       outstandingDemandMinutes: demand,
@@ -340,8 +349,8 @@ describe("política inicial da fila de curadoria V2 (§14), inativa", () => {
       remainingMinutes: remaining,
       exceedsCapacity: exceeds,
     });
-    expect(result.ranked).toEqual(project(cases).ranked);
-    expect(result.pendingAssessment).toEqual(project(cases).pendingAssessment);
+    expect(result.ranked).toEqual(baseline.ranked);
+    expect(result.pendingAssessment).toEqual(baseline.pendingAssessment);
   });
 
   it("usa a semana civil configurada e não infere dados quando medições faltam", () => {
