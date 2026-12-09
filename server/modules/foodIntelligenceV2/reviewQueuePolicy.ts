@@ -322,3 +322,55 @@ export function projectEstimatedReviewPrefix(
   }
   return { fitting, outside, unknown: [], pendingAssessment, capacity };
 }
+
+/**
+ * Inactive diagnostic preview, not a notification or an operational decision.
+ * An aggregate alone establishes no case attribution. Disagreeing observations
+ * are exposed rather than converted into a report or silently reconciled.
+ */
+export function projectCapacityAlertPreview(
+  input: Parameters<typeof projectEstimatedReviewPrefix>[0],
+  estimates: Parameters<typeof projectEstimatedReviewPrefix>[1]
+) {
+  const { capacity, fitting, outside, unknown, pendingAssessment } =
+    projectEstimatedReviewPrefix(input, estimates);
+  const { exceedsCapacity } = capacity;
+  // A partial prefix can prove overload but cannot disprove an aggregate.
+  // Require actual estimates for every ranked case and no unassessed cases.
+  const allFit = fitting.length > 0 && outside.length === 0 &&
+    unknown.length === 0 && pendingAssessment.length === 0;
+  if ((exceedsCapacity === false && outside.length > 0) ||
+      (exceedsCapacity === true && allFit)) {
+    return {
+      status: "inconsistent",
+      capacity,
+      evidence: {
+        aggregate: exceedsCapacity ? "overloaded" : "fits",
+        ordered: exceedsCapacity ? "fits" : "overloaded",
+        caseIds: (exceedsCapacity ? fitting : outside).map(row => row.id),
+      },
+    } as const;
+  }
+  if (exceedsCapacity !== true && outside.length === 0) {
+    return {
+      status: exceedsCapacity === false && unknown.length === 0
+        ? "not_overloaded" : "unknown",
+      capacity,
+    } as const;
+  }
+  const cases = outside.map(row => ({
+    ...row,
+    deadlineSignal: row.overdue ? "already_overdue"
+      : row.deadlineDate === null ? "no_target"
+      : row.deadlineDate < capacity.weekEndDateExclusive ? "at_risk_this_week"
+      : "outside_current_week",
+  } as const));
+  return {
+    status: "overload_preview",
+    basis: outside.length > 0 ? "ordered_estimates" : "aggregate_only",
+    capacity,
+    cases,
+    unattributedRankedIds: unknown.map(row => row.id),
+    pendingAssessmentIds: pendingAssessment.map(row => row.id),
+  } as const;
+}
