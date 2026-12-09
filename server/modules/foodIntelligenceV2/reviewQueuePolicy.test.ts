@@ -496,3 +496,45 @@ describe("diagnóstico do instante de referência na ordem da fila (§14.2)", ()
     expect(displayed(after)).toEqual([[2, "24.00"], [1, "24.00"]]);
   });
 });
+
+describe("diagnóstico de identidade da semana de capacidade (§14.5)", () => {
+  const zone = "America/Sao_Paulo";
+  const weekBoundary = Date.parse("2026-03-09T03:00:00.000Z");
+
+  // Witness only: callers of the real projection are responsible for supplying
+  // minutes from the current civil week. This is not a scheduling or TTL policy.
+  it("mostra falsa sobrecarga se os minutos da semana anterior forem reutilizados", () => {
+    const observations = { spentMinutesThisWeek: 58, outstandingDemandMinutes: 3 };
+    const before = project([], { ...observations, asOfMs: weekBoundary - 1, timeZone: zone });
+    const stale = project([], { ...observations, asOfMs: weekBoundary, timeZone: zone });
+    const current = project([], { asOfMs: weekBoundary, timeZone: zone });
+
+    expect(before.capacity).toMatchObject({
+      weekStartDate: "2026-03-02", remainingMinutes: 2, exceedsCapacity: true,
+    });
+    expect(stale.capacity).toMatchObject({
+      weekStartDate: "2026-03-09", remainingMinutes: 2, exceedsCapacity: true,
+    });
+    expect(current.capacity).toMatchObject({
+      weekStartDate: "2026-03-09", remainingMinutes: null, exceedsCapacity: null,
+    });
+  });
+
+  it("não toma zero da semana de outra zona por medição da semana atual", () => {
+    const sameInstant = weekBoundary - 1;
+    const observed = { spentMinutesThisWeek: 0, outstandingDemandMinutes: 0 };
+    const source = project([], { ...observed, asOfMs: sameInstant, timeZone: "UTC" });
+    const stale = project([], { ...observed, asOfMs: sameInstant, timeZone: zone });
+    const current = project([], { asOfMs: sameInstant, timeZone: zone });
+
+    expect(source.capacity).toMatchObject({
+      weekStartDate: "2026-03-09", remainingMinutes: 60, exceedsCapacity: false,
+    });
+    expect(stale.capacity).toMatchObject({
+      weekStartDate: "2026-03-02", remainingMinutes: 60, exceedsCapacity: false,
+    });
+    expect(current.capacity).toMatchObject({
+      weekStartDate: "2026-03-02", remainingMinutes: null, exceedsCapacity: null,
+    });
+  });
+});
