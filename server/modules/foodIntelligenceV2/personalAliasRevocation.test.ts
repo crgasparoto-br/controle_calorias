@@ -158,50 +158,58 @@ describe.runIf(Boolean(databaseUrl))("TiDB descartável: revogação explícita,
   });
 
   type Problem = "legacy" | "wrong_owner" | "wrong_variant" | "wrong_alias" | "expired" | "inherited";
-  async function seed(label: string, problem?: Problem) {
+  async function seedTarget(label: string, holder: number | null, calories: number) {
     const name = `revocation fixture ${label}`;
-    const normalizedAlias = `alias fixture ${label}`;
     const foodId = await insert(`INSERT INTO foods
       (name, normalized_name, canonical_key, canonical_name, scope, owner_user_id,
        calories_kcal_per_100g, protein_grams_per_100g, carbs_grams_per_100g, fat_grams_per_100g)
-      VALUES (?, ?, ?, ?, 'user', ?, 100, 1, 2, 3)`, [name, name, `ci:revoke:food:${label}`, name, owner]);
+      VALUES (?, ?, ?, ?, ?, ?, ?, 1, 2, 3)`, [name, name, `ci:revoke:food:${label}`, name, holder === null ? 'global' : 'user', holder, calories]);
     const variantId = await insert(`INSERT INTO food_variants
       (food_id, variant_type, display_name, normalized_name, identity_key, status, governance_status)
       VALUES (?, 'generic', ?, ?, ?, 'active', 'verified')`, [foodId, name, name, `ci:revoke:variant:${label}`]);
     const sourceId = await insert(`INSERT INTO food_sources (slug, name, version, source_url)
       VALUES (?, ?, 'v1', 'https://food-revocation.example.invalid/source')`, [`ci-revoke-${label}`, name]);
     await insert(`INSERT INTO food_source_read_grants
-      (source_id, source_version, status, allow_read, license_reference, approval_reference, approved_at)
-      VALUES (?, 'v1', 'approved', 1, 'https://food-revocation.example.invalid/license', 'fixture', NOW())`, [sourceId]);
+      (source_id, source_version, status, allow_read, allow_global_publication, license_reference, approval_reference, approved_at)
+      VALUES (?, 'v1', 'approved', 1, ?, 'https://food-revocation.example.invalid/license', 'fixture', NOW())`, [sourceId, holder === null ? 1 : 0]);
     await insert(`INSERT INTO food_nutrition_profiles (food_variant_id, source_id, source_version, profile_key,
       version, status, basis_quantity, basis_unit, calories_kcal, protein_g, carb_g, fat_g, content_hash, current_slot)
-      VALUES (?, ?, 'v1', ?, 1, 'verified', 100, 'g', 100, 1, 2, 3, ?, 1)`,
-    [variantId, sourceId, `ci:revoke:profile:${label}`, digest(label)]);
+      VALUES (?, ?, 'v1', ?, 1, 'verified', 100, 'g', ?, 1, 2, 3, ?, 1)`,
+    [variantId, sourceId, `ci:revoke:profile:${label}`, calories, digest(label)]);
 
+    return { foodId, variantId, sourceId };
+  }
+
+  async function seed(label: string, problem?: Problem, options: {
+    holder?: number; normalizedAlias?: string; calories?: number;
+  } = {}) {
+    const holder = options.holder ?? owner;
+    const normalizedAlias = options.normalizedAlias ?? `alias fixture ${label}`;
+    const { foodId, variantId } = await seedTarget(label, holder, options.calories ?? 100);
     const confirmedAt = new Date(Math.floor(Date.now() / 1000 - 60) * 1000);
     const [alias] = await db.insert(userFoodAliases).values({
-      userId: owner, foodVariantId: variantId, alias: normalizedAlias, normalizedAlias, source: "user_confirmed", confirmedAt,
+      userId: holder, foodVariantId: variantId, alias: normalizedAlias, normalizedAlias, source: "user_confirmed", confirmedAt,
     });
     const aliasId = alias.insertId;
     const readAlias = async () => (await db.select().from(userFoodAliases).where(eq(userFoodAliases.id, aliasId)))[0];
     const aliasRevision = personalAliasRevision(await readAlias())!;
     const payloadJson = problem === "inherited" ? JSON.stringify({ sourceHistoryId: 21, sourceFeedbackId: 51 }) :
       JSON.stringify({ purpose: "personal_alias_confirmation", schemaVersion: 1,
-        aliasId: problem === "wrong_alias" ? aliasId + 1 : aliasId, userId: owner, variantId, aliasRevision });
+        aliasId: problem === "wrong_alias" ? aliasId + 1 : aliasId, userId: holder, variantId, aliasRevision });
     const confirmationHash = digest(payloadJson);
     const [proof] = problem === "legacy" ? [{ insertId: 2147483647 }] : await db.insert(foodEvidence).values({
       subjectKey: personalAliasConfirmationSubject(aliasId), foodVariantId: problem === "wrong_variant" ? null : variantId,
-      ownerUserId: problem === "wrong_owner" ? other : owner, evidenceType: "user_correction", contentHash: confirmationHash,
+      ownerUserId: problem === "wrong_owner" ? other : holder, evidenceType: "user_correction", contentHash: confirmationHash,
       payloadJson, capturedAt: confirmedAt, retentionUntil: new Date(Date.now() + (problem === "expired" ? -1000 : 2 * 60 * 60 * 1000)),
     });
     const input = { aliasId, variantId, aliasRevision, confirmationId: proof.insertId, confirmationHash,
       requestKey: "fixture_revocation_request_01" };
     const issuer: Dependencies["lockConfirmationAuthority"] = async (_read, bound) => (
-      bound.userId === owner && bound.aliasId === aliasId && bound.variantId === variantId &&
+      bound.userId === holder && bound.aliasId === aliasId && bound.variantId === variantId &&
       bound.aliasRevision === aliasRevision && bound.confirmationId === proof.insertId && bound.confirmationHash === confirmationHash
     ) ? { ...bound, authority: "personal_alias_confirmation" } : null;
-    const revoke = (holder = owner, lockConfirmationAuthority = issuer, txDb: Dependencies["db"] = db) =>
-      createPersonalAliasRevocation({ db: txDb, authenticateHolder: async () => holder, lockConfirmationAuthority });
+    const revoke = (actor = holder, lockConfirmationAuthority = issuer, txDb: Dependencies["db"] = db) =>
+      createPersonalAliasRevocation({ db: txDb, authenticateHolder: async () => actor, lockConfirmationAuthority });
     const readProof = async () => (await db.select().from(foodEvidence).where(eq(foodEvidence.id, proof.insertId)))[0];
     const observe = (userId: number) => observeAlias(normalizedAlias, userId);
     return { input, normalizedAlias, revoke, readAlias, readProof, observe, issuer, foodId };
@@ -579,6 +587,69 @@ describe.runIf(Boolean(databaseUrl))("TiDB descartável: revogação explícita,
     const retired = await onFreshDatabaseSession(() => resolve(owner));
     assertNoResolution(retired.result);
     expect(new Set([before.id, after.id, retired.id]).size).toBe(3);
+  });
+
+  it("revoga só o alias do titular e preserva o outro alias e a alternativa global", async () => {
+    const alias = "expressao comum de escopo fixture";
+    const g = await seedTarget("scope-fallback-global", null, 100);
+    const globalAliasId = await insert(`INSERT INTO food_aliases
+      (food_id, food_variant_id, alias, normalized_alias, status, governance_status, source_id, source_version)
+      VALUES (?, ?, ?, ?, 'active', 'verified', ?, 'v1')`, [g.foodId, g.variantId, alias, alias, g.sourceId]);
+    const literal = `50 g de ${alias}`;
+    const first = buildFoodObservationFixture({
+      observationId: "obs-scope-fixture", rawInput: literal, normalizedInput: literal,
+      identityHints: { foodName: alias }, quantityHints: { value: 50, unit: "g", servingText: null },
+      surfaceSpan: { span: { start: 0, end: literal.length } }, evidence: [],
+    });
+    const follow = buildFoodObservationFixture({
+      observationId: first.observationId, rawInput: "50 g", normalizedInput: "50 g",
+      surfaceSpan: { span: { start: 0, end: 4 } }, normalizationPath: [], evidence: [],
+      identityHints: { foodName: null }, quantityHints: { value: 50, unit: "g", servingText: null },
+    });
+    type Decision = Awaited<ReturnType<typeof resolveFoodObservation>>;
+    const run = (userId: number, previousDecision?: Decision) => resolveFoodObservation(previousDecision ? follow : first, {
+      userId, traceId: "fixture:scope", knowledgeRevision: "fixture:fixed-catalog",
+      policyVersion: "fixture:policy", resolverVersion: "fixture:resolver", previousDecision,
+    }, createFoodV2KnowledgeRepository());
+    const ex = (value: Decision, variantId: number, calories: number, origin: "catalog" | "memory") => {
+      expect(value).toMatchObject({
+        nextAction: "propose", identity: { variantId }, quantity: { grams: 50 },
+        nutrition: { consumed: { calories } },
+      });
+      expect(value.evidence).toContainEqual(expect.objectContaining({
+        field: "identity.foodName", origin, value: alias,
+        anchor: expect.objectContaining({ sourceRef: `food-lookup:${value.decisionId}` }),
+      }));
+    };
+    const baseline = await onFreshDatabaseSession(async () => [await run(owner), await run(other)] as const);
+    for (const result of baseline.result) ex(result, g.variantId, 50, "catalog");
+    // These two personal authorities are seeded: this witnesses coexistence
+    // and selective revocation, not the separate first-acquisition flow.
+    const a = await seed("scope-holder-a", undefined, { normalizedAlias: alias, calories: 180 });
+    const b = await seed("scope-holder-b", undefined, { holder: other, normalizedAlias: alias, calories: 260 });
+    const active = await onFreshDatabaseSession(async () => [await run(owner), await run(other)] as const);
+    ex(active.result[0], a.input.variantId, 90, "memory");
+    ex(active.result[1], b.input.variantId, 130, "memory");
+
+    expect(await a.revoke()(a.input)).toMatchObject({ kind: "revoked" });
+    const next = await onFreshDatabaseSession(async () => ({
+      freshA: await run(owner), freshB: await run(other),
+      continuedA: await run(owner, active.result[0]), continuedB: await run(other, active.result[1]),
+    }));
+    expect(new Set([baseline.id, active.id, next.id]).size).toBe(3);
+    ex(next.result.freshA, g.variantId, 50, "catalog");
+    ex(next.result.freshB, b.input.variantId, 130, "memory");
+    ex(next.result.continuedB, b.input.variantId, 130, "memory");
+    expect(next.result.continuedA).toMatchObject({
+      nextAction: "clarify", identity: { variantId: null }, nutrition: { consumed: null },
+    });
+    expect(next.result.continuedA.evidence).not.toContainEqual(expect.objectContaining({
+      field: "variant.variantId", value: a.input.variantId,
+    }));
+    expect(await b.readAlias()).toMatchObject({ userId: other, status: "active", currentSlot: 1 });
+    const [globalRows] = await pool.execute<RowDataPacket[]>(`SELECT id, food_variant_id, status FROM food_aliases
+      WHERE normalized_alias=?`, [alias]);
+    expect(globalRows).toEqual([expect.objectContaining({ id: globalAliasId, food_variant_id: g.variantId, status: "active" })]);
   });
 
   it("primeira confirmação serializa dois escritores e desfaz falha entre gravações", async () => {
