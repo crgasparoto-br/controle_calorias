@@ -593,6 +593,53 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     expect(await f.rows()).toEqual(revoked);
   });
 
+  it("primeira aquisição preserva o alias global homônimo e não publica outra linha global", async () => {
+    const f = await firstAliasFixture("global-write-boundary");
+    const catalog = await seedTarget("acquisition-global-control", null, 200);
+    const aliasId = await insert(`INSERT INTO food_aliases
+      (food_id, food_variant_id, alias, normalized_alias, status, governance_status, source_id, source_version)
+      VALUES (?, ?, ?, ?, 'active', 'verified', ?, 'v1')`,
+    [catalog.foodId, catalog.variantId, f.command.alias, f.normalizedAlias, catalog.sourceId]);
+
+    // An ineligible row may be invisible to the resolver. The SQL oracle
+    // deliberately includes every status, locale and governance state.
+    const globalRows = async () => (await pool.execute<RowDataPacket[]>(`SELECT
+      id, food_id, food_variant_id, alias, normalized_alias, locale, status,
+      governance_status, revision, source_id, source_version, created_at, updated_at
+      FROM food_aliases WHERE normalized_alias=? ORDER BY id`, [f.normalizedAlias]))[0];
+    const globalBefore = await globalRows();
+    expect(globalBefore).toEqual([expect.objectContaining({
+      id: aliasId, food_variant_id: catalog.variantId, status: "active", governance_status: "verified",
+    })]);
+    const asGlobal = {action: "propose", variantId: catalog.variantId, grams: 65, calories: 130, origin: "catalog"};
+    const resolvePair = () => onFreshDatabaseSession(async () => ({
+      own: await resolveRestartFixture(f.normalizedAlias, owner),
+      foreign: await resolveRestartFixture(f.normalizedAlias, other),
+    }));
+    const baseline = await resolvePair();
+    expect(baseline.result.own).toEqual(asGlobal);
+    expect(baseline.result.foreign).toEqual(asGlobal);
+
+    const create = f.service();
+    const created = await create(f.command);
+    if (created.kind !== "created") throw new Error("fixture: missing personal acquisition");
+    expect(created.receipt.variantId).not.toBe(catalog.variantId);
+    expect(await globalRows()).toEqual(globalBefore);
+    const written = await f.rows();
+    expect(written).toMatchObject({
+      aliases: [{id: created.receipt.aliasId, status: "active", current_slot: 1}], operations: 1,
+    });
+
+    expect(await create(f.command)).toEqual({kind: "replayed", receipt: created.receipt});
+    const after = await resolvePair();
+    expect(after.result.own).toEqual({
+      action: "propose", variantId: created.receipt.variantId, grams: 65, calories: 65, origin: "memory",
+    });
+    expect(after.result.foreign).toEqual(asGlobal);
+    expect(await globalRows()).toEqual(globalBefore);
+    expect(await f.rows()).toEqual(written);
+  });
+
   it("mede reuso literal no resolvedor após a primeira aquisição e antes e depois da revogação", async () => {
     const f = await firstAliasFixture("resolver-literal");
     const literal = `65 g de ${f.normalizedAlias}`;
