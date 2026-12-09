@@ -671,7 +671,38 @@ describe("prévia inativa de alerta consolidado de capacidade", () => {
 
   it("não mascara conflito entre folga agregada e fila estimada", () => {
     expect(projectCapacityAlertPreview({...input,outstandingDemandMinutes:minute(0)},estimates))
-      .toMatchObject({status:"inconsistent"});
+      .toMatchObject({status:"inconsistent",
+        evidence:{aggregate:"fits",ordered:"overloaded",caseIds:[1,2,3,4]}});
+  });
+
+  const rankedOnly = cases.slice(0, 4);
+  const fullSnapshot = {
+    ...estimates,
+    cases: rankedOnly.map(row => ({
+      id: row.id, cycleOpenedAtMs: row.cycleOpenedAtMs, minutes: 0.25,
+    })),
+  };
+
+  it("expõe sobrecarga agregada em conflito com fila completamente estimada que cabe", () => {
+    expect(projectCapacityAlertPreview({
+      ...input, cases: rankedOnly, outstandingDemandMinutes: minute(2),
+    }, fullSnapshot)).toMatchObject({
+      status: "inconsistent",
+      evidence: { aggregate: "overloaded", ordered: "fits", caseIds: [1, 2, 3, 4] },
+    });
+  });
+
+  it("não infere conflito inverso se a fila, a estimativa ou o vínculo ainda são incompletos", () => {
+    const aggregate = { ...input, outstandingDemandMinutes: minute(2) };
+    for (const [queue, snapshot] of [
+      [cases, fullSnapshot],
+      [rankedOnly, { ...fullSnapshot, cases: fullSnapshot.cases.slice(0, 3) }],
+      [rankedOnly, { ...fullSnapshot, asOfMs: asOfMs - 1 }],
+      [[], null],
+    ] as const) {
+      expect(projectCapacityAlertPreview({ ...aggregate, cases: queue }, snapshot))
+        .toMatchObject({ status: "overload_preview", basis: "aggregate_only", cases: [] });
+    }
   });
 
   it("não gera prévia de alerta quando demanda e saldo apurados são iguais", () => {

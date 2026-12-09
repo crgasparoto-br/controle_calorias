@@ -332,11 +332,24 @@ export function projectCapacityAlertPreview(
   input: Parameters<typeof projectEstimatedReviewPrefix>[0],
   estimates: Parameters<typeof projectEstimatedReviewPrefix>[1]
 ) {
-  const { capacity, outside, unknown, pendingAssessment } =
+  const { capacity, fitting, outside, unknown, pendingAssessment } =
     projectEstimatedReviewPrefix(input, estimates);
   const { exceedsCapacity } = capacity;
-  if (exceedsCapacity === false && outside.length > 0) {
-    return { status: "inconsistent", capacity } as const;
+  // A partial prefix can prove overload but cannot disprove an aggregate.
+  // Require actual estimates for every ranked case and no unassessed cases.
+  const allFit = fitting.length > 0 && outside.length === 0 &&
+    unknown.length === 0 && pendingAssessment.length === 0;
+  if ((exceedsCapacity === false && outside.length > 0) ||
+      (exceedsCapacity === true && allFit)) {
+    return {
+      status: "inconsistent",
+      capacity,
+      evidence: {
+        aggregate: exceedsCapacity ? "overloaded" : "fits",
+        ordered: exceedsCapacity ? "fits" : "overloaded",
+        caseIds: (exceedsCapacity ? fitting : outside).map(row => row.id),
+      },
+    } as const;
   }
   if (exceedsCapacity !== true && outside.length === 0) {
     return {
