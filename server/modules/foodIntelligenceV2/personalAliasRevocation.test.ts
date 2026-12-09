@@ -533,6 +533,54 @@ describe.runIf(Boolean(databaseUrl))("TiDB descartável: revogação explícita,
     expect(await f.rows()).toEqual(revoked);
   });
 
+  it("mede reuso literal no resolvedor após a primeira aquisição e antes e depois da revogação", async () => {
+    const f = await firstAliasFixture("resolver-literal");
+    const literal = `65 g de ${f.normalizedAlias}`;
+    const observation = buildFoodObservationFixture({
+      observationId: "fixture-alias-literal",
+      rawInput: literal,
+      normalizedInput: literal,
+      identityHints: { foodName: f.normalizedAlias },
+      quantityHints: { value: 65, unit: "g", servingText: null },
+      surfaceSpan: { span: { start: 0, end: literal.length } },
+      evidence: [],
+    });
+    // Fresh independent reads, with no previous decision or stored nutrition
+    // injected into the resolver. Only the holder and knowledge state vary.
+    const resolve = (userId: number) => resolveFoodObservation(observation, {
+      userId, traceId: "fixture:alias-literal", knowledgeRevision: "fixture:fixed-catalog",
+      policyVersion: "fixture:policy", resolverVersion: "fixture:resolver",
+    }, createFoodV2KnowledgeRepository());
+    const assertNoResolution = (decision: Awaited<ReturnType<typeof resolve>>) => {
+      expect(decision.nextAction).not.toBe("propose");
+      expect(decision.identity.variantId).toBeNull();
+      expect(decision.nutrition.consumed).toBeNull();
+    };
+
+    const before = await onFreshDatabaseSession(() => resolve(owner));
+    assertNoResolution(before.result);
+    const created = await f.service()(f.command);
+    if (created.kind !== "created") throw new Error("fixture: missing acquisition");
+    const { receipt } = created;
+
+    const after = await onFreshDatabaseSession(async () => ({
+      own: await resolve(owner),
+      other: await resolve(other),
+    }));
+    expect(after.result.own).toMatchObject({
+      nextAction: "propose", identity: { variantId: receipt.variantId },
+      quantity: { value: 65, unit: "g", grams: 65 },
+      nutrition: { consumed: { calories: 65 } },
+    });
+    assertNoResolution(after.result.other);
+
+    expect(await f.revoker(receipt, db)({...receipt, requestKey: "ci_exact_resolver_literal"}))
+      .toMatchObject({kind: "revoked"});
+    const retired = await onFreshDatabaseSession(() => resolve(owner));
+    assertNoResolution(retired.result);
+    expect(new Set([before.id, after.id, retired.id]).size).toBe(3);
+  });
+
   it("primeira confirmação serializa dois escritores e desfaz falha entre gravações", async () => {
     const f = await firstAliasFixture("race");
     const baseline = await f.rows();
