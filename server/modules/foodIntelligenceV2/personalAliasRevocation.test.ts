@@ -1,4 +1,10 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { and, eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import type { ResultSetHeader, RowDataPacket } from "mysql2";
@@ -114,7 +120,53 @@ function isolatedUrl() {
 const databaseUrl = isolatedUrl();
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 
-describe.runIf(Boolean(databaseUrl))("TiDB descartável: revogação explícita, atomicidade e leitura canônica", () => {
+const restartReader = process.env.FOOD_V2_ALIAS_FIXTURE_READER === "1";
+const restartReaderTitle = "reads committed alias in the isolated child process";
+
+// Both parent and child use the production resolver/repository. Only the DB
+// provider is substituted with the isolated connection from the TiDB CI step.
+async function resolveRestartFixture(alias: string, userId: number) {
+  const literal = `65 g de ${alias}`;
+  const observation = buildFoodObservationFixture({
+    observationId: "obs-alias-restart", rawInput: literal, normalizedInput: literal,
+    identityHints: { foodName: alias }, quantityHints: { value: 65, unit: "g", servingText: null },
+    surfaceSpan: { span: { start: 0, end: literal.length } }, evidence: [],
+  });
+  const decision = await resolveFoodObservation(observation, {
+    userId, traceId: "fixture:alias-restart", knowledgeRevision: "fixture:fixed-catalog",
+    policyVersion: "fixture:policy", resolverVersion: "fixture:resolver",
+  }, createFoodV2KnowledgeRepository());
+  return {
+    action: decision.nextAction, variantId: decision.identity.variantId,
+    grams: decision.quantity.grams, calories: decision.nutrition.consumed?.calories ?? null,
+    origin: decision.evidence.find(e => e.field === "identity.foodName")?.origin ?? null,
+  };
+}
+
+describe.runIf(restartReader)(restartReaderTitle, () => {
+  it("uses a real resolver with no previous decision", async () => {
+    if (!databaseUrl || process.env.DATABASE_URL) throw new Error("Invalid isolated reader environment");
+    const holder = Number(process.env.FOOD_V2_ALIAS_FIXTURE_HOLDER);
+    const other = Number(process.env.FOOD_V2_ALIAS_FIXTURE_OTHER);
+    const outputDir = process.env.FOOD_V2_ALIAS_FIXTURE_DIRECTORY;
+    if (!Number.isSafeInteger(holder) || holder <= 0 || !Number.isSafeInteger(other) ||
+        other <= 0 || holder === other || !outputDir) throw new Error("Invalid isolated reader input");
+    const pool = createPool({ uri: databaseUrl, connectionLimit: 1, timezone: "Z" });
+    try {
+      const [[session]] = await pool.query<RowDataPacket[]>("SELECT CONNECTION_ID() AS id");
+      vi.mocked(getDb).mockResolvedValue(drizzle(pool) as unknown as Awaited<ReturnType<typeof getDb>>);
+      const alias = normalizeFoodName("Apelido inaugural process-restart");
+      const own = await resolveRestartFixture(alias, holder);
+      const foreign = await resolveRestartFixture(alias, other);
+      writeFileSync(join(outputDir, "result.json"), JSON.stringify({
+        pid: process.pid, session: String(session.id), own, foreign,
+      }), { flag: "wx", mode: 0o600 });
+    } finally { await pool.end(); }
+  });
+});
+
+
+describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revogação explícita, atomicidade e leitura canônica", () => {
   const pool = databaseUrl ? createPool({ uri: databaseUrl, connectionLimit: 8, timezone: "Z" }) : undefined!;
   const db = databaseUrl ? drizzle(pool) : undefined!;
   let owner: number;
@@ -588,6 +640,53 @@ describe.runIf(Boolean(databaseUrl))("TiDB descartável: revogação explícita,
     assertNoResolution(retired.result);
     expect(new Set([before.id, after.id, retired.id]).size).toBe(3);
   });
+
+  it("relê o alias confirmado após commit em outro processo sem vazar para outro titular", async () => {
+    const f = await firstAliasFixture("process-restart");
+    const before = await onFreshDatabaseSession(async () => ({
+      own: await resolveRestartFixture(f.normalizedAlias, owner),
+      foreign: await resolveRestartFixture(f.normalizedAlias, other),
+    }));
+    for (const result of Object.values(before.result)) {
+      expect(result.action).not.toBe("propose");
+      expect(result).toMatchObject({variantId: null, calories: null});
+    }
+    const created = await f.service()(f.command);
+    if (created.kind !== "created") throw new Error("fixture: missing committed acquisition");
+    const stored = await f.rows();
+    expect(stored).toMatchObject({aliases: [{id: created.receipt.aliasId, status: "active", current_slot: 1}], operations: 1});
+
+    const exchange = mkdtempSync(join(tmpdir(), "food-v2-alias-restart-"));
+    try {
+      const require = createRequire(import.meta.url);
+      const runner = join(dirname(require.resolve("vitest/package.json")), "vitest.mjs");
+      const child = spawnSync(process.execPath, [runner, "run", fileURLToPath(import.meta.url),
+        "--testNamePattern", restartReaderTitle, "--pool=threads", "--maxWorkers=1", "--minWorkers=1"], {
+        env: {
+          PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+          NODE_ENV: "test",
+          FOOD_V2_TEST_DB_ISOLATED: "1", FOOD_V2_TEST_MODE: "upgrade",
+          FOOD_V2_REVOCATION_TEST_DB: databaseUrl!, FOOD_V2_ALIAS_FIXTURE_READER: "1",
+          FOOD_V2_ALIAS_FIXTURE_HOLDER: String(owner), FOOD_V2_ALIAS_FIXTURE_OTHER: String(other),
+          FOOD_V2_ALIAS_FIXTURE_DIRECTORY: exchange,
+        },
+        encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024,
+      });
+      if (child.error) throw child.error;
+      expect(child.status, child.stderr || child.stdout).toBe(0);
+      const after = JSON.parse(readFileSync(join(exchange, "result.json"), "utf8"));
+      expect(after.pid).toBe(child.pid);
+      expect(after.pid).not.toBe(process.pid);
+      expect(after.session).toMatch(/^[1-9][0-9]*$/);
+      expect(after.session).not.toBe(before.id);
+      expect(after.own).toMatchObject({
+        action: "propose", variantId: created.receipt.variantId, grams: 65, calories: 65, origin: "memory",
+      });
+      expect(after.foreign.action).not.toBe("propose");
+      expect(after.foreign).toMatchObject({variantId: null, calories: null});
+      expect(await f.rows()).toEqual(stored);
+    } finally { rmSync(exchange, {recursive: true, force: true}); }
+  }, 45_000);
 
   it("revoga só o alias do titular e preserva o outro alias e a alternativa global", async () => {
     const alias = "expressao comum de escopo fixture";
