@@ -374,3 +374,38 @@ export function projectCapacityAlertPreview(
     pendingAssessmentIds: pendingAssessment.map(row => row.id),
   } as const;
 }
+
+type CapacitySnapshotIdentity = Readonly<{
+  snapshotId: string;
+  asOfMs: number;
+}>;
+
+type SnapshotCapacityPreviewInput = Omit<
+  Parameters<typeof projectCapacityAlertPreview>[0],
+  "spentMinutesThisWeek" | "outstandingDemandMinutes"
+> & Readonly<{
+  snapshotId: string;
+  spentMinutesThisWeek: (WeeklyMinutesObservation & CapacitySnapshotIdentity) | null;
+  outstandingDemandMinutes: (WeeklyMinutesObservation & CapacitySnapshotIdentity) | null;
+}>;
+
+/**
+ * Opt-in diagnostic for one explicitly identified snapshot. The caller must
+ * get the identity from its trusted read boundary; equality does not prove
+ * source authenticity, live freshness or a policy for accepting old data.
+ */
+export function projectCapacityAlertPreviewForSnapshot(
+  input: SnapshotCapacityPreviewInput,
+  estimates: (RankedEstimateSnapshot & CapacitySnapshotIdentity) | null
+) {
+  const hasIdentity = typeof input.snapshotId === "string" &&
+    input.snapshotId.trim() !== "" && Number.isSafeInteger(input.asOfMs);
+  const sameSnapshot = <T extends CapacitySnapshotIdentity>(source: T | null): T | null =>
+    hasIdentity && source != null && source.snapshotId === input.snapshotId &&
+      source.asOfMs === input.asOfMs ? source : null;
+  return projectCapacityAlertPreview({
+    ...input,
+    spentMinutesThisWeek: sameSnapshot(input.spentMinutesThisWeek),
+    outstandingDemandMinutes: sameSnapshot(input.outstandingDemandMinutes),
+  }, sameSnapshot(estimates));
+}

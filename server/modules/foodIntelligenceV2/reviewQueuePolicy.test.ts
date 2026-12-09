@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { getWeekDateKeys } from "../../../shared/timeZone";
-import { getReviewPriorityBand, projectCapacityAlertPreview, projectEstimatedReviewPrefix, projectReviewQueue } from "./reviewQueuePolicy";
+import { getReviewPriorityBand, projectCapacityAlertPreview, projectCapacityAlertPreviewForSnapshot, projectEstimatedReviewPrefix, projectReviewQueue } from "./reviewQueuePolicy";
 
 type Request = Parameters<typeof projectReviewQueue>[0];
 type Case = Request["cases"][number];
@@ -711,5 +711,70 @@ describe("prévia inativa de alerta consolidado de capacidade", () => {
     }))};
     expect(projectCapacityAlertPreview({...input,outstandingDemandMinutes:minute(1)},complete).status)
       .toBe("not_overloaded");
+  });
+
+  describe("projeção vinculada a um snapshot, sem política de validade temporal", () => {
+    const snapshotId = "synthetic-revision-001";
+    const bind = (minutes: number) => ({...minute(minutes), snapshotId, asOfMs});
+    const snapshot = {
+      ...input, snapshotId, spentMinutesThisWeek: bind(59), outstandingDemandMinutes: bind(2),
+    };
+    const byCase = {...estimates, snapshotId};
+
+    it("combina agregado e estimativas apenas sob a mesma identidade explícita", () => {
+      expect(projectCapacityAlertPreviewForSnapshot(snapshot, byCase))
+        .toMatchObject({status: "overload_preview", basis: "ordered_estimates", capacity: {remainingMinutes: 1}});
+    });
+
+    it.each([-1, 1])("não reutiliza gasto de outro instante da mesma semana (%d)", offset => {
+      expect(projectCapacityAlertPreviewForSnapshot({
+        ...snapshot, spentMinutesThisWeek: {...bind(59), asOfMs: asOfMs + offset},
+      }, byCase)).toMatchObject({
+        status: "unknown", capacity: {remainingMinutes: null, exceedsCapacity: null},
+      });
+    });
+
+    it("não mistura demanda de outro snapshot com o gasto no mesmo instante", () => {
+      expect(projectCapacityAlertPreviewForSnapshot({
+        ...snapshot, outstandingDemandMinutes: {...bind(2), snapshotId: "different-revision"},
+      }, null)).toMatchObject({status: "unknown", capacity: {remainingMinutes: 1, exceedsCapacity: null}});
+    });
+
+    it("não atribui casos a uma sobrecarga agregada usando estimativas de outro snapshot", () => {
+      expect(projectCapacityAlertPreviewForSnapshot(snapshot, {...byCase, snapshotId: "different-revision"}))
+        .toMatchObject({status: "overload_preview", basis: "aggregate_only", cases: []});
+    });
+
+    it("não transforma uma identidade vazia em observação válida", () => {
+      expect(projectCapacityAlertPreviewForSnapshot({
+        ...snapshot, snapshotId: " ",
+        spentMinutesThisWeek: {...bind(59), snapshotId: " "},
+        outstandingDemandMinutes: {...bind(2), snapshotId: " "},
+      }, null)).toMatchObject({status: "unknown", capacity: {remainingMinutes: null}});
+    });
+
+    it("preserva zero atual e não transforma ausência de gasto em zero", () => {
+      const current = {...snapshot, spentMinutesThisWeek: bind(0)};
+      expect(projectCapacityAlertPreviewForSnapshot(current, null).capacity.remainingMinutes).toBe(60);
+      expect(projectCapacityAlertPreviewForSnapshot({...current, spentMinutesThisWeek: null}, null))
+        .toMatchObject({status: "unknown", capacity: {remainingMinutes: null}});
+    });
+
+    it("preserva sobrecarga sustentada pela fila quando só a demanda agregada diverge", () => {
+      expect(projectCapacityAlertPreviewForSnapshot({
+        ...snapshot, outstandingDemandMinutes: {...bind(0), asOfMs: asOfMs - 1},
+      }, byCase)).toMatchObject({
+        status: "overload_preview", basis: "ordered_estimates", capacity: {exceedsCapacity: null},
+      });
+    });
+
+    it("mantém a validação independente de fuso, semana e valores", () => {
+      const mismatches = [{timeZone: "UTC"}, {weekStartDate: "2026-03-02"}, {minutes: Number.NaN}];
+      for (const field of mismatches) {
+        expect(projectCapacityAlertPreviewForSnapshot({
+          ...snapshot, outstandingDemandMinutes: {...bind(2), ...field},
+        }, null)).toMatchObject({status: "unknown", capacity: {remainingMinutes: 1, exceedsCapacity: null}});
+      }
+    });
   });
 });
