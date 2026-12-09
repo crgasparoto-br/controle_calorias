@@ -254,3 +254,71 @@ export function projectReviewQueue(
     },
   };
 }
+
+type RankedCaseEstimate = Readonly<{
+  id: number;
+  cycleOpenedAtMs: number;
+  minutes: number;
+}>;
+
+type RankedEstimateSnapshot = Readonly<{
+  timeZone: string;
+  weekStartDate: string;
+  asOfMs: number;
+  cases: readonly RankedCaseEstimate[];
+}>;
+
+/**
+ * Inactive diagnostic for an estimated, contiguous prefix of ranked cases.
+ * It does not select work, estimate missing minutes, or emit alerts.
+ */
+export function projectEstimatedReviewPrefix(
+  input: Parameters<typeof projectReviewQueue>[0],
+  estimates: RankedEstimateSnapshot | null
+) {
+  const { ranked, pendingAssessment, capacity } = projectReviewQueue(input);
+  const caseRows = ranked.map(({ id, cycleOpenedAtMs, deadlineDate, overdue }) => ({
+    id, cycleOpenedAtMs, deadlineDate, overdue,
+  }));
+  const fitting: typeof caseRows = [];
+  const outside: typeof caseRows = [];
+  const unknown = () => ({
+    fitting, outside, unknown: caseRows.slice(fitting.length),
+    pendingAssessment, capacity,
+  });
+  if (
+    capacity.remainingMinutes === null ||
+    estimates?.timeZone !== capacity.timeZone ||
+    estimates.weekStartDate !== capacity.weekStartDate ||
+    estimates.asOfMs !== input.asOfMs ||
+    !Array.isArray(estimates.cases)
+  ) return unknown();
+
+  const byId = new Map<number, RankedCaseEstimate>();
+  for (const row of estimates.cases) {
+    if (
+      !row ||
+      !Number.isSafeInteger(row.id) ||
+      row.id <= 0 ||
+      byId.has(row.id)
+    ) return unknown();
+    byId.set(row.id, row);
+  }
+  let remaining = capacity.remainingMinutes;
+  for (const [index, row] of caseRows.entries()) {
+    const estimate = byId.get(row.id);
+    if (!estimate || estimate.cycleOpenedAtMs !== row.cycleOpenedAtMs)
+      return unknown();
+
+    const minutes = nonnegativeMinutes(estimate.minutes);
+    if (minutes === null) return unknown();
+    if (minutes > remaining) {
+      return {
+        fitting, outside: caseRows.slice(index), unknown: [], pendingAssessment, capacity,
+      };
+    }
+    remaining -= minutes;
+    fitting.push(row);
+  }
+  return { fitting, outside, unknown: [], pendingAssessment, capacity };
+}
