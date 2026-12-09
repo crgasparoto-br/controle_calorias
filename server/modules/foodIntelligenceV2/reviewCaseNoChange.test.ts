@@ -560,6 +560,62 @@ describe.skipIf(fixtureSetting === undefined)("E1 sem efeito material: TiDB desc
     }
   });
 
+  it("recupera a decisão já gravada quando a resposta se perde depois do commit", async () => {
+    const input = await seed("lost-commit-reply", "in_review");
+    const original = await read(input.caseId);
+    expect(original.events).toHaveLength(0);
+    expect(original.current).toMatchObject({ status: "in_review", version: 3 });
+
+    const lostReply: Pick<typeof db, "transaction"> = {
+      transaction: async work => {
+        // The real TiDB transaction commits before this test seam loses its
+        // response. This is not a TCP disconnect or an injected SQL error.
+        await db.transaction(work);
+        throw new Error("fixture: response discarded after commit");
+      },
+    };
+    expect(await applyAssignedFoodReview(dependencies(lostReply), reviewer, input))
+      .toStrictEqual({ kind: "unavailable" });
+
+    const committed = await read(input.caseId);
+    expect(committed.current).toMatchObject({
+      status: "closed", outcome: "no_change", cycle: 1, version: 4, hasClosedAt: 1,
+    });
+    expect(committed.events).toHaveLength(1);
+    const [event] = committed.events;
+    expect(event).toMatchObject({
+      id: expect.any(Number), cycle: 1, requestKey: input.requestKey,
+      action: "close_no_change", previousStatus: "in_review", outcome: "no_change",
+      policyVersion: "fixture:policy-v1",
+    });
+
+    const retryPool = createPool(fixtureUri);
+    const retryDb = drizzle(retryPool);
+    try {
+      const currentGrant = vi.fn<FoodLock>(async (tx, scope) => {
+        const grant = await lockFoodReviewGrant(tx, scope);
+        return grant && { ...grant, policyVersion: "fixture:policy-v2" };
+      });
+      expect(await applyAssignedFoodReview(dependencies(retryDb, deniedGrant), reviewer, input))
+        .toStrictEqual({ kind: "denied" });
+      expect(await applyAssignedFoodReview(dependencies(retryDb, currentGrant), reviewer, input))
+        .toStrictEqual({
+          kind: "applied", receipt: {
+            action: "close_no_change", status: "closed", outcome: "no_change",
+            eventId: event.id, caseId: input.caseId, reviewCycle: 1,
+            stateVersion: 4, policyVersion: "fixture:policy-v1",
+          },
+        });
+      expect(currentGrant).toHaveBeenCalledTimes(1);
+      expect(currentGrant.mock.calls[0][1]).toMatchObject({
+        actorUserId: reviewer, caseId: input.caseId, reviewCycle: 1, stateVersion: 4,
+      });
+      expect(await read(input.caseId)).toStrictEqual(committed);
+    } finally {
+      await retryPool.end();
+    }
+  });
+
   it("serializa reentregas e rejeita reuso incompatível, versão e alvo defasados", async () => {
     const input = await seed("same-key");
     const close = (candidate = input, actorId = reviewer) => apply(candidate, actorId);
