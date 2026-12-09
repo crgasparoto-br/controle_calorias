@@ -541,8 +541,8 @@ describe.runIf(Boolean(databaseUrl))("TiDB descartável: revogação explícita,
       rawInput: literal,
       normalizedInput: literal,
       identityHints: { foodName: f.normalizedAlias },
-      quantityHints: { value: 65, unit: "g" },
-      surfaceSpan: { span: { start: 0, end: literal.length }, servingText: null },
+      quantityHints: { value: 65, unit: "g", servingText: null },
+      surfaceSpan: { span: { start: 0, end: literal.length } },
       evidence: [],
     });
     // Fresh independent reads, with no previous decision or stored nutrition
