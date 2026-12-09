@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { getWeekDateKeys } from "../../../shared/timeZone";
-import { getReviewPriorityBand, projectReviewQueue } from "./reviewQueuePolicy";
+import { getReviewPriorityBand, projectEstimatedReviewPrefix, projectReviewQueue } from "./reviewQueuePolicy";
 
 type Request = Parameters<typeof projectReviewQueue>[0];
 type Case = Request["cases"][number];
@@ -553,5 +553,72 @@ describe("identidade da semana de capacidade (§14.5)", () => {
     expect(assess(future, current(5))).toMatchObject({
       remainingMinutes: null, exceedsCapacity: null,
     });
+  });
+});
+
+describe("prefixo estimado da fila, exclusivamente diagnóstico", () => {
+  const timeZone = "America/Sao_Paulo";
+  const weekStartDate = "2026-03-09";
+  const asOfMs = Date.parse("2026-03-12T12:00:00.000Z");
+  const caseRows = [
+    activeCase(3), activeCase(2), activeCase(1, {recordedDeadlineDate:"2026-03-11"}),
+    activeCase(4, {factors: null}),
+  ];
+  const input = {
+    cases: caseRows, asOfMs, timeZone,
+    spentMinutesThisWeek: {timeZone, weekStartDate, minutes: 50},
+    outstandingDemandMinutes: null,
+  };
+  const estimates = (minutes: readonly number[]) => ({
+    timeZone, weekStartDate, asOfMs,
+    cases: minutes.map((m, index) => ({id:index+1, cycleOpenedAtMs:OPENED, minutes:m})),
+  });
+  const ids = (cases: readonly {id:number}[]) => cases.map(c => c.id);
+
+  it("não pula um caso anterior para encaixar o seguinte e conserva a data", () => {
+    const result = projectEstimatedReviewPrefix(input, estimates([11, 1, 0]));
+    expect(ids(result.fitting)).toEqual([]);
+    expect(ids(result.outside)).toEqual([1,2,3]);
+    expect(result.outside[0]).toMatchObject({deadlineDate:"2026-03-11",overdue:true});
+    expect(ids(result.pendingAssessment)).toEqual([4]);
+  });
+
+  it("inclui a igualdade ao limite e discrimina distribuições do mesmo total", () => {
+    const a = projectEstimatedReviewPrefix(input, estimates([10, 1, 1]));
+    const b = projectEstimatedReviewPrefix(input, estimates([4, 4, 4]));
+    expect(ids(a.fitting)).toEqual([1]);
+    expect(ids(a.outside)).toEqual([2,3]);
+    expect(ids(b.fitting)).toEqual([1,2]);
+    expect(ids(b.outside)).toEqual([3]);
+  });
+
+  it("não converte falta de estimativa nem mudança de ciclo em zero", () => {
+    const partial = estimates([4]);
+    const changedCycle = estimates([4, 0, 0]);
+    changedCycle.cases[1].cycleOpenedAtMs += 1;
+    for (const batch of [partial, changedCycle, estimates([4, Number.NaN, 0])]) {
+      const result = projectEstimatedReviewPrefix(input, batch);
+      expect(ids(result.fitting)).toEqual([1]);
+      expect(ids(result.unknown)).toEqual([2,3]);
+      expect(result.outside).toEqual([]);
+    }
+  });
+
+  it("não atribui capacidade se fuso, semana, instante ou gasto divergem", () => {
+    const valid = estimates([3,3,3]);
+    for (const batch of [
+      {...valid, timeZone:"UTC"}, {...valid, weekStartDate:"2026-03-02"},
+      {...valid, asOfMs:asOfMs-1},
+    ]) {
+      expect(ids(projectEstimatedReviewPrefix(input, batch).unknown)).toEqual([1,2,3]);
+    }
+    expect(ids(projectEstimatedReviewPrefix({...input,spentMinutesThisWeek:null}, valid).unknown))
+      .toEqual([1,2,3]);
+  });
+
+  it("não resolve observações duplicadas pela ordem de entrega", () => {
+    const original = estimates([1,1,1]);
+    const duplicate = {...original, cases:[...original.cases, {...original.cases[0],minutes:22}]};
+    expect(ids(projectEstimatedReviewPrefix(input, duplicate).unknown)).toEqual([1,2,3]);
   });
 });
