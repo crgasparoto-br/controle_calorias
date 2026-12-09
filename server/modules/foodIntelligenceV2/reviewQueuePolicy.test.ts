@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { getWeekDateKeys } from "../../../shared/timeZone";
 import { getReviewPriorityBand, projectReviewQueue } from "./reviewQueuePolicy";
 
 type Request = Parameters<typeof projectReviewQueue>[0];
@@ -25,17 +26,23 @@ function activeCase(id: number, changes: Partial<Case> = {}): Case {
   };
 }
 
+type CapacityKey = "spentMinutesThisWeek" | "outstandingDemandMinutes";
 function project(
   cases: readonly Case[],
-  changes: Partial<Omit<Request, "cases">> = {}
+  changes: Partial<Omit<Request, "cases" | CapacityKey>> &
+    Partial<Record<CapacityKey, number | null>> = {}
 ) {
+  const {
+    asOfMs = AS_OF, timeZone = "America/Sao_Paulo",
+    spentMinutesThisWeek = null, outstandingDemandMinutes = null,
+  } = changes;
+  const current = (minutes: number | null) => minutes === null ? null : {
+    timeZone, weekStartDate: getWeekDateKeys(asOfMs, timeZone)[0], minutes,
+  };
   return projectReviewQueue({
-    cases,
-    asOfMs: AS_OF,
-    timeZone: "America/Sao_Paulo",
-    spentMinutesThisWeek: null,
-    outstandingDemandMinutes: null,
-    ...changes,
+    cases, asOfMs, timeZone,
+    spentMinutesThisWeek: current(spentMinutesThisWeek),
+    outstandingDemandMinutes: current(outstandingDemandMinutes),
   });
 }
 
@@ -497,44 +504,54 @@ describe("diagnóstico do instante de referência na ordem da fila (§14.2)", ()
   });
 });
 
-describe("diagnóstico de identidade da semana de capacidade (§14.5)", () => {
-  const zone = "America/Sao_Paulo";
-  const weekBoundary = Date.parse("2026-03-09T03:00:00.000Z");
+describe("identidade da semana de capacidade (§14.5)", () => {
+  const timeZone = "America/Sao_Paulo";
+  const boundary = Date.parse("2026-03-09T03:00:00.000Z");
+  const old = (minutes: number) => ({ timeZone, weekStartDate: "2026-03-02", minutes });
+  const current = (minutes: number) => ({ ...old(minutes), weekStartDate: "2026-03-09" });
+  const assess = (
+    spentMinutesThisWeek: Request["spentMinutesThisWeek"],
+    outstandingDemandMinutes: Request["outstandingDemandMinutes"],
+    asOfMs = boundary,
+  ) => projectReviewQueue({
+    cases: [], asOfMs, timeZone, spentMinutesThisWeek, outstandingDemandMinutes,
+  }).capacity;
 
-  // Witness only: callers of the real projection are responsible for supplying
-  // minutes from the current civil week. This is not a scheduling or TTL policy.
-  it("mostra falsa sobrecarga se os minutos da semana anterior forem reutilizados", () => {
-    const observations = { spentMinutesThisWeek: 58, outstandingDemandMinutes: 3 };
-    const before = project([], { ...observations, asOfMs: weekBoundary - 1, timeZone: zone });
-    const stale = project([], { ...observations, asOfMs: weekBoundary, timeZone: zone });
-    const current = project([], { asOfMs: weekBoundary, timeZone: zone });
-
-    expect(before.capacity).toMatchObject({
+  it("recusa reutilizar minutos anteriores no instante exato da virada", () => {
+    expect(assess(old(58), old(3), boundary - 1)).toMatchObject({
       weekStartDate: "2026-03-02", remainingMinutes: 2, exceedsCapacity: true,
     });
-    expect(stale.capacity).toMatchObject({
-      weekStartDate: "2026-03-09", remainingMinutes: 2, exceedsCapacity: true,
-    });
-    expect(current.capacity).toMatchObject({
+    expect(assess(old(58), old(3))).toMatchObject({
       weekStartDate: "2026-03-09", remainingMinutes: null, exceedsCapacity: null,
+    });
+    expect(assess(current(58), current(3))).toMatchObject({
+      weekStartDate: "2026-03-09", remainingMinutes: 2, exceedsCapacity: true,
     });
   });
 
-  it("não toma zero da semana de outra zona por medição da semana atual", () => {
-    const sameInstant = weekBoundary - 1;
-    const observed = { spentMinutesThisWeek: 0, outstandingDemandMinutes: 0 };
-    const source = project([], { ...observed, asOfMs: sameInstant, timeZone: "UTC" });
-    const stale = project([], { ...observed, asOfMs: sameInstant, timeZone: zone });
-    const current = project([], { asOfMs: sameInstant, timeZone: zone });
+  it("não aceita outra zona mesmo quando o rótulo da semana coincide", () => {
+    const foreign = { ...current(0), timeZone: "UTC" };
+    expect(assess(foreign, foreign)).toMatchObject({
+      remainingMinutes: null, exceedsCapacity: null,
+    });
+    expect(assess(current(0), current(0))).toMatchObject({
+      remainingMinutes: 60, exceedsCapacity: false,
+    });
+  });
 
-    expect(source.capacity).toMatchObject({
-      weekStartDate: "2026-03-09", remainingMinutes: 60, exceedsCapacity: false,
+  it("preserva evidência válida de cada componente sem herdar a outra", () => {
+    expect(assess(old(0), current(61))).toMatchObject({
+      remainingMinutes: null, exceedsCapacity: true,
     });
-    expect(stale.capacity).toMatchObject({
-      weekStartDate: "2026-03-02", remainingMinutes: 60, exceedsCapacity: false,
+    expect(assess(current(12), old(0))).toMatchObject({
+      remainingMinutes: 48, exceedsCapacity: null,
     });
-    expect(current.capacity).toMatchObject({
-      weekStartDate: "2026-03-02", remainingMinutes: null, exceedsCapacity: null,
+  });
+
+  it("não confunde observação futura com ausência ou zero apurado", () => {
+    const future = { ...current(0), weekStartDate: "2026-03-16" };
+    expect(assess(future, current(5))).toMatchObject({
+      remainingMinutes: null, exceedsCapacity: null,
     });
   });
 });
