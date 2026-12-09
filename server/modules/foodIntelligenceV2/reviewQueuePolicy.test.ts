@@ -443,3 +443,56 @@ describe("política inicial da fila de curadoria V2 (§14), inativa", () => {
     );
   });
 });
+
+describe("diagnóstico do instante de referência na ordem da fila (§14.2)", () => {
+  const day = 86_400_000;
+  const cycle = Date.UTC(2026, 11, 1);
+  const firstAsOf = cycle + 28 * day;
+  const laterAsOf = firstAsOf + 2 * day;
+
+  // Todos os dados e fatores permanecem os mesmos; só o fator de idade muda.
+  const cases = [
+    activeCase(1, { cycleOpenedAtMs: firstAsOf - 31 * day }),
+    activeCase(2, {
+      cycleOpenedAtMs: cycle,
+      factors: { ...established, occurrences90d: 109 },
+    }),
+    activeCase(3, {
+      cycleOpenedAtMs: cycle,
+      factors: { ...established, occurrences90d: 10 },
+    }),
+  ];
+  const rankedAt = (asOfMs: number) =>
+    project(cases, { asOfMs, timeZone: "UTC" }).ranked;
+  type Ranked = ReturnType<typeof rankedAt>[number];
+
+  // Comparador apenas da testemunha, não uma implementação de paginação.
+  const comesAfter = (row: Ranked, first: Ranked) =>
+    (first.evaluation.score - row.evaluation.score ||
+      first.evaluation.factors.G - row.evaluation.factors.G ||
+      row.cycleOpenedAtMs - first.cycleOpenedAtMs ||
+      row.id - first.id) > 0;
+
+  it("omite um caso ao misturar novo instante e limite antigo, sem mudar os registros", () => {
+    const firstRanking = rankedAt(firstAsOf);
+    const first = firstRanking[0];
+    const continuingAt = (instant: number) =>
+      [first.id, ...rankedAt(instant).filter(row => comesAfter(row, first)).map(row => row.id)];
+
+    expect(firstRanking.map(row => row.id)).toEqual([1, 2, 3]);
+    expect(continuingAt(firstAsOf)).toEqual([1, 2, 3]);
+    expect(continuingAt(laterAsOf)).toEqual([1, 3]);
+    expect(rankedAt(laterAsOf).map(row => row.id)).toEqual([2, 1, 3]);
+  });
+
+  it("muda a ordem real quando as notas exibidas continuam iguais", () => {
+    const before = rankedAt(Date.parse("2026-12-29T18:48:04.642Z"));
+    const after = rankedAt(Date.parse("2026-12-29T18:48:06.642Z"));
+    const displayed = (ranked: Ranked[]) =>
+      ranked.slice(0, 2).map(row => [row.id, row.evaluation.score.toFixed(2)]);
+    expect(before[0].evaluation.score).toBeGreaterThan(before[1].evaluation.score);
+    expect(after[0].evaluation.score).toBeGreaterThan(after[1].evaluation.score);
+    expect(displayed(before)).toEqual([[1, "24.00"], [2, "24.00"]]);
+    expect(displayed(after)).toEqual([[2, "24.00"], [1, "24.00"]]);
+  });
+});
