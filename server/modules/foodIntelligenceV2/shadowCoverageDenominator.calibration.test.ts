@@ -150,3 +150,60 @@ describe("#1311: percentiles are conditional on captured stage samples", () => {
     });
   });
 });
+
+describe("#1311: tempo de chegada no replay sintético", () => {
+  type Arrival = { observedAt: number; event: FoodShadowEvent };
+
+  function viewAt(
+    ledger: EligibleAttempt[],
+    arrivals: Arrival[],
+    cutoff: number,
+    eligibleThrough: number | null,
+    observedThrough: number | null
+  ) {
+    // Two independent fixture attestations, not a wait window or a rule for
+    // production. An event's timestamp is not proof of a complete source.
+    const complete = (through: number | null) =>
+      through !== null && through >= cutoff;
+    const visible = arrivals
+      .filter(row => row.observedAt <= cutoff)
+      .map(row => row.event);
+    const replay = reconcileFixture(complete(eligibleThrough) ? ledger : null, visible);
+    return {
+      ...replay,
+      unobservedAtCutoff:
+        complete(eligibleThrough) && complete(observedThrough) && replay.counts
+          ? replay.counts.total.eligible - replay.counts.total.observed
+          : null,
+    };
+  }
+
+  it.each([
+    [100, null],
+    [100, 99],
+    [null, 100],
+    [99, 100],
+  ])("não afirma ausência com fonte incompleta (%s, %s)", (eligible, observation) => {
+    const ledger = [attempt(201), attempt(202, "image")];
+    const report = viewAt(
+      ledger, [{ observedAt: 99, event: emit(ledger[0]) }], 100, eligible, observation
+    );
+    expect(report.unobservedAtCutoff).toBeNull();
+    expect(report.baseline).toMatchObject({ totalRuns: 1, rolloutEligible: false });
+    if (eligible === null || eligible < 100) expect(report.counts).toBeNull();
+  });
+
+  it("distingue ausência até o corte e chegada tardia sem reescrever a leitura antiga", () => {
+    const ledger = [attempt(203), attempt(204, "image")];
+    const early = { observedAt: 100, event: emit(ledger[0]) };
+    const late = { observedAt: 101, event: emit(ledger[1], true) };
+    const frozen = viewAt(ledger, [early], 100, 100, 100);
+    expect(frozen.unobservedAtCutoff).toBe(1);
+    expect(frozen.counts?.total).toEqual({ eligible: 2, observed: 1, compared: 1 });
+    expect(viewAt(ledger, [early, late], 100, 100, 100)).toEqual(frozen);
+    const later = viewAt(ledger, [early, late], 101, 101, 101);
+    expect(later.unobservedAtCutoff).toBe(0);
+    expect(later.counts?.total).toEqual({ eligible: 2, observed: 2, compared: 1 });
+    expect(later.baseline).toMatchObject({ totalRuns: 2, rolloutEligible: false });
+  });
+});
