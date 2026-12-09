@@ -63,6 +63,27 @@ function isEstablishedList(value: unknown, allowed: readonly string[]) {
   );
 }
 
+type WeeklyMinutesObservation = Readonly<{
+  timeZone: string;
+  weekStartDate: string;
+  minutes: number;
+}>;
+
+function minutesForWeek(
+  observation: WeeklyMinutesObservation | null,
+  timeZone: string,
+  weekStartDate: string
+) {
+  if (
+    observation == null ||
+    observation.timeZone !== timeZone ||
+    observation.weekStartDate !== weekStartDate
+  ) {
+    return null;
+  }
+  return nonnegativeMinutes(observation.minutes);
+}
+
 export function getReviewPriorityBand(score: number) {
   if (!Number.isFinite(score) || score < 0)
     throw new RangeError("Invalid review score");
@@ -132,16 +153,16 @@ function assertValidInstant(ms: number) {
 /**
  * Projects active case cycles from caller-supplied evidence, exclusively as data.
  * Local calendar target dates are inclusive, not promised SLAs or storage timestamps.
- * Capacity is observed/estimated minutes supplied for the current civil week,
- * never inferred from effort points; this function neither selects nor completes work.
+ * Capacity observations must identify the current civil week and configured zone.
+ * Unmatched observations stay unknown; this neither measures nor completes work.
  */
 export function projectReviewQueue(
   input: Readonly<{
     cases: readonly ReviewQueueCase[];
     asOfMs: number;
     timeZone: string;
-    spentMinutesThisWeek: number | null;
-    outstandingDemandMinutes: number | null;
+    spentMinutesThisWeek: WeeklyMinutesObservation | null;
+    outstandingDemandMinutes: WeeklyMinutesObservation | null;
   }>
 ) {
   const { asOfMs, timeZone, spentMinutesThisWeek, outstandingDemandMinutes } =
@@ -208,8 +229,8 @@ export function projectReviewQueue(
     )
     .sort((a, b) => a.id - b.id);
 
-  const spent = nonnegativeMinutes(spentMinutesThisWeek);
-  const outstanding = nonnegativeMinutes(outstandingDemandMinutes);
+  const spent = minutesForWeek(spentMinutesThisWeek, timeZone, weekStartDate);
+  const outstanding = minutesForWeek(outstandingDemandMinutes, timeZone, weekStartDate);
   const remainingMinutes =
     spent === null ? null : Math.max(0, WEEKLY_MINUTES - spent);
   // Either known component alone can establish overload; lack of evidence cannot clear it.
