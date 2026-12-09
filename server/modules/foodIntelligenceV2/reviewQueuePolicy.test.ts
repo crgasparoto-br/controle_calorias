@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { getWeekDateKeys } from "../../../shared/timeZone";
-import { getReviewPriorityBand, projectEstimatedReviewPrefix, projectReviewQueue } from "./reviewQueuePolicy";
+import { getReviewPriorityBand, projectCapacityAlertPreview, projectEstimatedReviewPrefix, projectReviewQueue } from "./reviewQueuePolicy";
 
 type Request = Parameters<typeof projectReviewQueue>[0];
 type Case = Request["cases"][number];
@@ -620,5 +620,65 @@ describe("prefixo estimado da fila, exclusivamente diagnóstico", () => {
     const original = estimates([1,1,1]);
     const duplicate = {...original, cases:[...original.cases, {...original.cases[0],minutes:22}]};
     expect(ids(projectEstimatedReviewPrefix(input, duplicate).unknown)).toEqual([1,2,3]);
+  });
+});
+
+describe("prévia inativa de alerta consolidado de capacidade", () => {
+  const timeZone = "America/Sao_Paulo";
+  const weekStartDate = "2026-03-09";
+  const asOfMs = Date.parse("2026-03-12T12:00:00.000Z");
+  const minute = (minutes: number) => ({timeZone, weekStartDate, minutes});
+  const cases = [
+    activeCase(1, {recordedDeadlineDate:"2026-03-11"}),
+    activeCase(2, {recordedDeadlineDate:"2026-03-12"}),
+    activeCase(3, {
+      recordedDeadlineDate:"2026-03-16", factors:{...established,affectedUsers90d:0},
+    }),
+    activeCase(4, {factors:{...established,affectedUsers90d:0}}),
+    activeCase(5, {factors:null}),
+  ];
+  const input = {
+    cases, asOfMs, timeZone, spentMinutesThisWeek:minute(59),
+    outstandingDemandMinutes:null,
+  };
+  const estimates = {
+    asOfMs, timeZone, weekStartDate,
+    cases: [{id:1, cycleOpenedAtMs:OPENED, minutes:2}],
+  };
+
+  it("separa atraso, risco na semana, prazo posterior e ausência de meta", () => {
+    expect(projectCapacityAlertPreview(input,estimates)).toMatchObject({
+      status:"overload_preview",basis:"ordered_estimates",
+      capacity:{remainingMinutes:1},pendingAssessmentIds:[5],
+      cases:[
+        {id:1, deadlineSignal:"already_overdue", deadlineDate:"2026-03-11"},
+        {id:2, deadlineSignal:"at_risk_this_week", deadlineDate:"2026-03-12"},
+        {id:3, deadlineSignal:"outside_current_week", deadlineDate:"2026-03-16"},
+        {id:4, deadlineSignal:"no_target", deadlineDate:null},
+      ],
+    });
+  });
+
+  it("uma sobrecarga agregada não inventa casos afetados", () => {
+    expect(projectCapacityAlertPreview({...input,outstandingDemandMinutes:minute(2)},null))
+      .toMatchObject({status:"overload_preview",basis:"aggregate_only",cases:[],
+        unattributedRankedIds:[1,2,3,4],pendingAssessmentIds:[5]});
+  });
+
+  it("a ausência de prova de sobrecarga não equivale a folga", () => {
+    expect(projectCapacityAlertPreview(input,null).status).toBe("unknown");
+  });
+
+  it("não mascara conflito entre folga agregada e fila estimada", () => {
+    expect(projectCapacityAlertPreview({...input,outstandingDemandMinutes:minute(0)},estimates))
+      .toMatchObject({status:"inconsistent"});
+  });
+
+  it("não gera prévia de alerta quando demanda e saldo apurados são iguais", () => {
+    const complete = {...estimates,cases:cases.slice(0,4).map(row=>({
+      id:row.id,cycleOpenedAtMs:row.cycleOpenedAtMs,minutes:row.id===1?1:0,
+    }))};
+    expect(projectCapacityAlertPreview({...input,outstandingDemandMinutes:minute(1)},complete).status)
+      .toBe("not_overloaded");
   });
 });
