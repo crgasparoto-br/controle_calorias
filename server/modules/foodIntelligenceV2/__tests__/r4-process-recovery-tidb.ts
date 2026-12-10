@@ -449,7 +449,41 @@ async function main() {
         controllerSession,readerSession:observed.sessionId,reconnectSession:reconnect.sessionId,
         outcome:observed.proposal?.status,reservations:observed.reservations,reconnect:reconnect.reservations,markers:after.length});
     }
-    const result = JSON.stringify({outcomes,concurrent,revocation,expiry},null,2);
+    const expiryReplay = [];
+    for (const modality of ["text","audio_transcript"] as const) for (const offset of [0,125] as const) {
+      await c.query("DELETE FROM observations");
+      await c.query("DELETE FROM questions");
+      assert.equal(await authority(),1);
+      const fixture = [modality,"lose-ack",String(expiryRequestMs)];
+      const beforeExpiry = [...fixture,"-125"];
+      const registered = runChild(["--phase","register",...beforeExpiry]);
+      const snapshot = await questions();
+      assert.deepEqual(snapshot.map(row=>+row.expiry).sort((a,b)=>a-b),[expiryCutoffMs,expiryCutoffMs+120000]);
+      assert.deepEqual(await markers(),[]);
+      const [accepted] = await runConcurrent(beforeExpiry, {
+        count:1, phase:"expiry",
+        async beforeRelease() {
+          assert.deepEqual(await questions(),snapshot);
+          assert.equal(await authority(),1);
+        },
+      });
+      assert.deepEqual(accepted.reservations,["recorded"]);
+      const acceptedMarkers = await markers();
+      assert.equal(acceptedMarkers.length,1);
+      assert.deepEqual(await questions(),snapshot);
+      const reconnect = runChild(["--phase","expiry-reconnect",...fixture,String(offset)]);
+      assert.equal(new Set([controllerSession,registered.sessionId,accepted.sessionId,reconnect.sessionId]).size,4);
+      assert.equal(new Set([process.pid,registered.pid,accepted.pid,reconnect.pid]).size,4);
+      assert.deepEqual(reconnect.reservations,["not-reserved"]);
+      assert.deepEqual(await markers(),acceptedMarkers);
+      assert.deepEqual(await questions(),snapshot);
+      assert.equal(await authority(),1);
+      expiryReplay.push({modality,offset,cutoffMs:expiryCutoffMs,firstClockMs:accepted.observedDbClocks?.[0],
+        reconnectClockMs:reconnect.observedDbClocks?.[0],sessions:[controllerSession,registered.sessionId,accepted.sessionId,reconnect.sessionId],
+        firstOutcome:accepted.proposal?.status,reconnectOutcome:reconnect.proposal?.status,first:accepted.reservations,
+        reconnect:reconnect.reservations,markers:acceptedMarkers.length,markersUnchanged:true,questionsUnchanged:true});
+    }
+    const result = JSON.stringify({outcomes,concurrent,revocation,expiry,expiryReplay},null,2);
     if (process.env.EVIDENCE_DIR) writeFileSync(process.env.EVIDENCE_DIR+"/result.json", result);
     else console.log(result);
   } finally { await c.end(); }
