@@ -152,12 +152,13 @@ async function register(c: Conn, f: ReturnType<typeof transportFixture>) {
   for (const sample of [f.old, f.newest]) {
     const dispatch = {dispatchRef:"fixture:dispatch:"+sample.snapshot.questionSourceRef,
       scope:sample.snapshot.scope,questionSourceRef:sample.snapshot.questionSourceRef,target:sample.target};
-    const receipt = await readInactiveR4OriginalQuestionReceipt({
+    const registrationTransport: R4TrustedTransportRead = {
       async readOriginalPrimaryDispatch(){return {...dispatch,primary:true,authorized:true,
         attempt:"original",providerMessageId:sample.receipt.providerMessageId,recordedAt:sample.receipt.recordedAt};},
       async readAuthenticatedEnvelope(){throw new Error("envelope unavailable during registration");},
       async readAcceptedTranscript(){throw new Error("transcript unavailable during registration");},
-    }, dispatch);
+    };
+    const receipt = await readInactiveR4OriginalQuestionReceipt(registrationTransport, dispatch);
     assert.equal(receipt.status, "receipt-confirmed");
     if (receipt.status !== "receipt-confirmed") throw new Error("receipt not verified");
     assert.equal(await register.recordWithClarificationTarget({snapshot:sample.snapshot,
