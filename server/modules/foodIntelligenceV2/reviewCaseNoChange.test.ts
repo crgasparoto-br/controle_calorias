@@ -770,6 +770,86 @@ describe.skipIf(fixtureSetting === undefined)("E1 sem efeito material: TiDB desc
     }
   });
 
+  it("recupera aprovação exata após perda da confirmação sem publicar o perfil", async () => {
+    const f = await seedProfile("approval-lost-commit-reply");
+    const beforeProfiles = await f.statuses();
+    expect(beforeProfiles[1]).toMatchObject({ status: "pending_review", current_slot: null });
+    expect(await read(f.input.caseId)).toMatchObject({
+      current: { status: "in_review", version: 3 }, events: [],
+    });
+
+    const first = await pool.getConnection();
+    const retryPool = createPool({ uri: fixtureUri, connectionLimit: 1 });
+    try {
+      const retry = await retryPool.getConnection();
+      vi.mocked(getDb).mockResolvedValue(db as never);
+      try {
+        const sessionId = async (conn: typeof first) => {
+          const [rows] = await conn.query<import("mysql2").RowDataPacket[]>(
+            "SELECT CONNECTION_ID() AS id",
+          );
+          return rows[0].id;
+        };
+        expect(await sessionId(first)).not.toEqual(await sessionId(retry));
+        expect(await f.observe()).toMatchObject({ kind: "match", profileId: f.previous });
+
+        const losingDb = drizzle(first);
+        const lostReply: Db = {
+          transaction: async work => {
+            // TiDB commits the approval before the fixture discards the reply.
+            await losingDb.transaction(work);
+            throw new Error("fixture: approval reply lost after commit");
+          },
+        };
+        expect(await applyAssignedFoodReview({
+          ...singleReviewerPolicy(lostReply), lockProfileApprovalEvidence: f.lockProfileApprovalEvidence,
+        }, reviewer, f.input)).toStrictEqual({ kind: "unavailable" });
+
+        const committed = await read(f.input.caseId);
+        expect(committed.current).toMatchObject({
+          status: "closed", outcome: "approved", cycle: 1, version: 4, hasClosedAt: 1,
+        });
+        expect(committed.events).toHaveLength(1);
+        const [event] = committed.events;
+        expect(event).toMatchObject({
+          id: expect.any(Number), requestKey: f.input.requestKey, action: "approve_profile",
+          evidence: JSON.stringify(f.input.evidence.map(item => item.id)),
+          targetHash: f.input.target.contentHash, policyVersion: "fixture:policy-v1",
+        });
+        const committedProfiles = await f.statuses();
+        expect(committedProfiles[0]).toStrictEqual(beforeProfiles[0]);
+        expect(committedProfiles[1]).toMatchObject({
+          status: "verified", current_slot: null, verified_at: expect.any(Date),
+        });
+
+        const currentGrant = vi.fn<FoodLock>(lockFoodReviewGrant);
+        expect(await applyAssignedFoodReview({
+          ...singleReviewerPolicy(drizzle(retry), currentGrant),
+          lockProfileApprovalEvidence: f.lockProfileApprovalEvidence,
+        }, reviewer, f.input)).toStrictEqual({
+          kind: "applied", receipt: {
+            action: "approve_profile", status: "closed", outcome: "approved",
+            eventId: event.id, caseId: f.input.caseId, reviewCycle: 1,
+            stateVersion: 4, policyVersion: "fixture:policy-v1",
+          },
+        });
+        expect(currentGrant).toHaveBeenCalledTimes(1);
+        expect(currentGrant.mock.calls[0][1]).toMatchObject({
+          actorUserId: reviewer, caseId: f.input.caseId, action: "approve_profile", stateVersion: 4,
+        });
+        expect(await read(f.input.caseId)).toStrictEqual(committed);
+        expect(await f.statuses()).toStrictEqual(committedProfiles);
+        expect(await f.observe()).toMatchObject({ kind: "match", profileId: f.previous });
+      } finally {
+        vi.mocked(getDb).mockReset();
+        retry.release();
+      }
+    } finally {
+      first.release();
+      await retryPool.end();
+    }
+  });
+
   it("nega aprovação sem evidência e não publica ao encerrar sem alteração", async () => {
     const f = await seedProfile("approval-denials");
     const before = await f.statuses();
