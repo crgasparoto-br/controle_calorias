@@ -3,12 +3,12 @@ import {writeFileSync} from "node:fs";
 import type MySql from "mysql2/promise";
 import { spawnSync } from "node:child_process";
 let mysql: typeof MySql;
-import { FOOD_OBSERVATION_SCHEMA_VERSION } from "../server/modules/foodIntelligenceV2/contracts";
-import { createInactiveR4ClarificationProposals } from "../server/modules/foodIntelligenceV2/whatsappR4ClarificationProposal";
-import { createInactiveR4QuestionClaims } from "../server/modules/foodIntelligenceV2/whatsappR4QuestionClaim";
-import type { R4ClarificationTargetProof, R4QuestionClaimRow, R4QuestionClaimStorage } from "../server/modules/foodIntelligenceV2/whatsappR4QuestionClaim";
-import type { R4WhatsAppBindingInput, R4WhatsAppQuotedReply } from "../server/modules/foodIntelligenceV2/whatsappR4QuestionBinding";
-import { bindInactiveR4Transport, readInactiveR4OriginalQuestionReceipt, type R4TrustedTransportRead, type R4TransportCandidate } from "../server/modules/foodIntelligenceV2/whatsappR4TransportContract";
+import { FOOD_OBSERVATION_SCHEMA_VERSION } from "../contracts";
+import { createInactiveR4ClarificationProposals } from "../whatsappR4ClarificationProposal";
+import { createInactiveR4QuestionClaims } from "../whatsappR4QuestionClaim";
+import type { R4ClarificationTargetProof, R4QuestionClaimRow, R4QuestionClaimStorage } from "../whatsappR4QuestionClaim";
+import type { R4WhatsAppBindingInput, R4WhatsAppQuotedReply } from "../whatsappR4QuestionBinding";
+import { bindInactiveR4Transport, readInactiveR4OriginalQuestionReceipt, type R4TrustedTransportRead, type R4TransportCandidate } from "../whatsappR4TransportContract";
 type Conn = Awaited<ReturnType<typeof MySql.createConnection>>;
 const opt = {host:'127.0.0.1', port:4000, user:'root', connectTimeout:4000};
 async function rows(c:Conn, sql:string, args:unknown[] = []): Promise<any[]> {
