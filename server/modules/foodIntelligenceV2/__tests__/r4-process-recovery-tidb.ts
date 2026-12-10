@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import {writeFileSync} from "node:fs";
 import type MySql from "mysql2/promise";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 let mysql: typeof MySql;
 import { FOOD_OBSERVATION_SCHEMA_VERSION } from "../contracts";
 import { createInactiveR4ClarificationProposals } from "../whatsappR4ClarificationProposal";
@@ -166,7 +166,7 @@ async function register(c: Conn, f: ReturnType<typeof transportFixture>) {
   }
 }
 async function executePhase(phase: string, modality: Mode, scenario: Scenario, clock: number) {
-  assert.ok(phase === "record-and-interrupt" || phase === "recover");
+  assert.ok(phase === "record-and-interrupt" || phase === "recover" || phase === "register" || phase === "concurrent");
   assert.ok(modality === "text" || modality === "audio_transcript");
   assert.ok(scenario === "lose-ack" || scenario === "rollback");
   assert.ok(Number.isSafeInteger(clock) && clock > 0);
@@ -176,14 +176,35 @@ async function executePhase(phase: string, modality: Mode, scenario: Scenario, c
     assert.ok(Number.isSafeInteger(sessionId) && sessionId > 0);
     const f = transportFixture(modality, clock, scenario);
     const first = phase === "record-and-interrupt";
-    if (first) await register(c, f);
+    if (first || phase === "register") await register(c, f);
+    if (phase === "register") return {pid:process.pid,sessionId,phase};
     const questionRows = () => rows(c, "SELECT op_key, version_no, q_state, owner_id, expiry, HEX(payload) AS payload FROM questions ORDER BY op_key");
     const beforeProposal = await questionRows();
     const bound = await bindInactiveR4Transport(f.getPort("none"), f.candidate);
     assert.equal(bound.status, "bound");
     if (bound.status !== "bound") throw new Error("transport not bound");
+    const afterRead = phase === "concurrent" ? () => new Promise<void>((resolve,reject) => {
+      if (!process.send) return reject(new Error("missing test IPC"));
+      const timer = setTimeout(() => reject(new Error("concurrency barrier timed out")), 8000);
+      process.once("message", message => {
+        clearTimeout(timer);
+        if (message !== "release") return reject(new Error("invalid concurrency release"));
+        resolve();
+      });
+      process.send("read-complete");
+    }) : undefined;
+    const durable = storage(c, first ? scenario : undefined, afterRead);
+    const reservations: string[] = [];
+    const instrumented: R4QuestionClaimStorage = {
+      ...durable,
+      async reserveReplyObservation(input) {
+        const result = await durable.reserveReplyObservation(input);
+        reservations.push(result?.kind ?? "not-reserved");
+        return result;
+      },
+    };
     const proposal = await createInactiveR4ClarificationProposals(
-      storage(c, first ? scenario : undefined), bound.authenticatedInput, {async load(){return [];}},
+      instrumented, bound.authenticatedInput, {async load(){return [];}},
     ).propose({request:f.old.request, reply:bound.reply, deliveredBytes:f.candidate.deliveredBytes});
     if (first) {
       assert.deepEqual(proposal, {status:"pending", reason:"storage-unavailable"});
@@ -197,8 +218,43 @@ async function executePhase(phase: string, modality: Mode, scenario: Scenario, c
       assert.ok(typeof evidenceId === "string" && evidenceId.length > 0);
     }
     assert.deepEqual(await questionRows(), beforeProposal);
-    return {pid:process.pid,sessionId,phase,proposal};
+    return {pid:process.pid,sessionId,phase,proposal,reservations};
   } finally { await c.end(); }
+}
+async function runConcurrent(a: string[]) {
+  type PhaseOutcome = Awaited<ReturnType<typeof executePhase>>;
+  const peers = [0,1].map(() => spawn(process.execPath, [...process.execArgv,program,"--phase","concurrent",...a], {
+    stdio:["ignore","pipe","pipe","ipc"],env:{R4_DISPOSABLE_TIDB:"1"},
+  }));
+  let reads = 0;
+  try {
+    return await Promise.all(peers.map(child => new Promise<PhaseOutcome>((resolve,reject) => {
+      let ready = false, stdout = "", stderr = "";
+      const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error("concurrent child timed out")); }, 18000);
+      assert.ok(child.stdout && child.stderr);
+      child.stdout.setEncoding("utf8").on("data", chunk => { stdout += chunk; });
+      child.stderr.setEncoding("utf8").on("data", chunk => { stderr += chunk; });
+      child.on("message", msg => {
+        if (msg !== "read-complete" || ready) return reject(new Error("unexpected concurrency barrier event"));
+        ready = true;
+        if (++reads === peers.length) for (const peer of peers) peer.send("release", e => { if (e) reject(e); });
+      });
+      child.once("error", e => { clearTimeout(timer); reject(e); });
+      child.once("close", (code, signal) => {
+        clearTimeout(timer);
+        try {
+          assert.equal(signal,null);
+          assert.equal(code,0,stderr);
+          assert.equal(ready,true);
+          const outcome = JSON.parse(stdout) as PhaseOutcome;
+          assert.equal(outcome.pid,child.pid);
+          resolve(outcome);
+        } catch (e) { reject(e); }
+      });
+    })));
+  } finally {
+    for (const peer of peers) if (peer.exitCode === null && peer.signalCode === null) peer.kill("SIGKILL");
+  }
 }
 async function main() {
   const [mode, phase, modality, scenario, clock] = process.argv.slice(2);
@@ -220,6 +276,7 @@ async function main() {
   mysql = (await import("mysql2/promise")).default;
   if (mode === "--phase") {
     console.log(JSON.stringify(await executePhase(phase, modality as Mode, scenario as Scenario, Number(clock))));
+    if (process.connected) process.disconnect?.();
     return;
   }
   const c = await connect();
@@ -258,8 +315,37 @@ async function main() {
       outcomes.push({modality:m,scenario:s,processes:[a.pid,b.pid,d.pid],sessions:[a.sessionId,b.sessionId,d.sessionId],
         countBefore:beforeMarks.length,countInterrupted:interrupted.length,countAfter:recovered.length});
     }
-    if (process.env.EVIDENCE_DIR) writeFileSync(process.env.EVIDENCE_DIR+"/result.json", JSON.stringify({outcomes},null,2));
-    else console.log(JSON.stringify({outcomes}));
+    const concurrent = [];
+    for (const m of ["text","audio_transcript"] as const) {
+      // Independent fixture after the recovery cases; keep the accepted recovery evidence above intact.
+      await c.query("DELETE FROM observations");
+      await c.query("DELETE FROM questions");
+      const [now] = await rows(c, "SELECT FLOOR(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))) * 1000 AS ms");
+      const inputs = [m,"lose-ack",String(now.ms)];
+      const registered = runChild(["--phase","register",...inputs]);
+      assert.equal(registered.phase,"register");
+      const before = await questions();
+      assert.equal(before.length,2);
+      assert.deepEqual(await markers(),[]);
+      const [a,b] = await runConcurrent(inputs);
+      assert.notEqual(a.pid,b.pid);
+      assert.notEqual(a.sessionId,b.sessionId);
+      assert.deepEqual([a.reservations,b.reservations].sort(),[["recorded"],["replayed"]]);
+      assert.deepEqual(a.proposal,b.proposal);
+      assert.deepEqual(await questions(),before);
+      const after = await markers();
+      assert.equal(after.length,1);
+      const reconnect = runChild(["--phase","recover",...inputs]);
+      assert.equal(new Set([a.sessionId,b.sessionId,reconnect.sessionId]).size,3);
+      assert.deepEqual(reconnect.reservations,["replayed"]);
+      assert.deepEqual(reconnect.proposal,a.proposal);
+      assert.deepEqual(await markers(),after);
+      assert.deepEqual(await questions(),before);
+      concurrent.push({modality:m,processes:[a.pid,b.pid,reconnect.pid],sessions:[a.sessionId,b.sessionId,reconnect.sessionId],
+        outcomes:[a.reservations?.[0],b.reservations?.[0]],reconnect:reconnect.reservations[0],markers:after.length});
+    }
+    if (process.env.EVIDENCE_DIR) writeFileSync(process.env.EVIDENCE_DIR+"/result.json", JSON.stringify({outcomes,concurrent},null,2));
+    else console.log(JSON.stringify({outcomes,concurrent}));
   } finally { await c.end(); }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });
