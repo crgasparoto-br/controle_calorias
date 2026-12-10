@@ -35,7 +35,7 @@ jobs:
         with:
           node-version: '20.20.2'
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - name: Run recovery, concurrency and revocation cases in isolated TiDB
+      - name: Run recovery, concurrency, revocation and expiration cases in isolated TiDB
         run: |
           set -euo pipefail
           image=pingcap/tidb@sha256:a40b5b4fe4c08ed9dae0ccf7c7d15f50aae9aa5613189e8991ec55e22b55717c
@@ -52,7 +52,7 @@ jobs:
           sudo nsenter --target "$pid" --net runuser -u "$user" -- env -i \
             HOME="$evidence" PATH="$(dirname "$nodebin"):/usr/bin:/bin" R4_DISPOSABLE_TIDB=1 EVIDENCE_DIR="$evidence" \
             "$nodebin" --import "$PWD/node_modules/tsx/dist/loader.mjs" "$PWD/server/modules/foodIntelligenceV2/__tests__/r4-process-recovery-tidb.ts" --exercise
-          jq -e '(.outcomes | length == 4) and (.concurrent | length == 2) and (.revocation | length == 4)' "$evidence/result.json"
+          jq -e '(.outcomes | length == 4) and (.concurrent | length == 2) and (.revocation | length == 4) and (.expiry | length == 6)' "$evidence/result.json"
           jq -n --arg head "$PR_HEAD" --arg base "$PR_BASE" --arg preview "$MERGE_PREVIEW" \
             --arg tree "$(git rev-parse HEAD^{tree})" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
             --arg driver "$(git rev-parse HEAD:server/modules/foodIntelligenceV2/__tests__/r4-process-recovery-tidb.ts)" --arg image "$image" \

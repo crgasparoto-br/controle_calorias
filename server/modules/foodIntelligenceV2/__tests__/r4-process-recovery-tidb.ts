@@ -22,7 +22,7 @@ async function connect() {
   }
   throw new Error('TiDB did not start');
 }
-function storage(c:Conn, fault?:'lose-ack'|'rollback', afterRead?:()=>Promise<void>): R4QuestionClaimStorage {
+function storage(c:Conn, fault?:'lose-ack'|'rollback', afterRead?:()=>Promise<void>, recordClock?:(now:number)=>void): R4QuestionClaimStorage {
   return {
     async insertIfAbsent(key, row) {
       try {
@@ -44,6 +44,7 @@ function storage(c:Conn, fault?:'lose-ack'|'rollback', afterRead?:()=>Promise<vo
         if (!q || q.version_no!==expectedVersion || q.q_state!=='available') return null;
         const [authority]=await rows(c,'SELECT active FROM authority WHERE owner_id=? FOR UPDATE',[q.owner_id]);
         const [clock]=await rows(c,'SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED) AS now_ms');
+        recordClock?.(+clock.now_ms);
         if (!authority || +authority.active!==1 || +q.expiry<=Math.max(Date.parse(now),+clock.now_ms)) return null;
         const readBy = async (index:'source_key'|'message_key', value:string) =>
           (await rows(c,'SELECT op_key AS k, version_no AS v, source_key AS s, message_key AS m, fingerprint AS f FROM observations WHERE '+index+'=? FOR UPDATE',[value]))[0];
@@ -130,6 +131,9 @@ function transportFixture(modality: Mode, now: number, scenario:string) {
   return {old,newest,dispatch,candidate,getPort};
 }
 type Scenario = "lose-ack" | "rollback";
+const expiryRequestMs = 1780000000000;
+const expiryCutoffMs = expiryRequestMs + 120250;
+const expiryOffsets = [-125, 0, 125] as const;
 const database = "ci_r4_process_recovery";
 const program = process.argv[1];
 const runChild = (args: string[]) => {
@@ -165,8 +169,8 @@ async function register(c: Conn, f: ReturnType<typeof transportFixture>) {
       request:sample.request, receipt:receipt.receipt, target:receipt.target}), true);
   }
 }
-async function executePhase(phase: string, modality: Mode, scenario: Scenario, clock: number) {
-  assert.ok(phase === "record-and-interrupt" || phase === "recover" || phase === "register" || phase === "concurrent" || phase === "revocation" || phase === "denied-reconnect");
+async function executePhase(phase: string, modality: Mode, scenario: Scenario, clock: number, expiryOffset?: number) {
+  assert.ok(phase === "record-and-interrupt" || phase === "recover" || phase === "register" || phase === "concurrent" || phase === "revocation" || phase === "denied-reconnect" || phase === "expiry" || phase === "expiry-reconnect");
   assert.ok(modality === "text" || modality === "audio_transcript");
   assert.ok(scenario === "lose-ack" || scenario === "rollback");
   assert.ok(Number.isSafeInteger(clock) && clock > 0);
@@ -175,6 +179,13 @@ async function executePhase(phase: string, modality: Mode, scenario: Scenario, c
     const sessionId = Number((await rows(c, "SELECT CONNECTION_ID() AS id"))[0].id);
     assert.ok(Number.isSafeInteger(sessionId) && sessionId > 0);
     const f = transportFixture(modality, clock, scenario);
+    if (expiryOffset !== undefined) {
+      assert.ok(expiryOffsets.some(offset => offset === expiryOffset));
+      assert.equal(clock,expiryRequestMs);
+      f.old.snapshot.pending.expiresAt = new Date(expiryCutoffMs).toISOString();
+      f.newest.snapshot.pending.expiresAt = new Date(expiryCutoffMs + 120000).toISOString();
+      await c.query("SET SESSION timestamp = ?",[expiryRequestMs / 1000]);
+    }
     const first = phase === "record-and-interrupt";
     if (first || phase === "register") await register(c, f);
     if (phase === "register") return {pid:process.pid,sessionId,phase};
@@ -183,7 +194,7 @@ async function executePhase(phase: string, modality: Mode, scenario: Scenario, c
     const bound = await bindInactiveR4Transport(f.getPort("none"), f.candidate);
     assert.equal(bound.status, "bound");
     if (bound.status !== "bound") throw new Error("transport not bound");
-    const afterRead = phase === "concurrent" || phase === "revocation" ? () => new Promise<void>((resolve,reject) => {
+    const waitAtRead = phase === "concurrent" || phase === "revocation" || phase === "expiry" ? () => new Promise<void>((resolve,reject) => {
       if (!process.send) return reject(new Error("missing test IPC"));
       const timer = setTimeout(() => reject(new Error("concurrency barrier timed out")), 8000);
       process.once("message", message => {
@@ -193,7 +204,16 @@ async function executePhase(phase: string, modality: Mode, scenario: Scenario, c
       });
       process.send("read-complete");
     }) : undefined;
-    const durable = storage(c, first ? scenario : undefined, afterRead);
+    const expectedDbClock = expiryOffset === undefined ? undefined : expiryCutoffMs + expiryOffset;
+    const observedDbClocks: number[] = [];
+    const afterRead = expectedDbClock === undefined ? waitAtRead : async () => {
+      const [beforeClock] = await rows(c,"SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))*1000 AS SIGNED) AS now_ms");
+      assert.equal(+beforeClock.now_ms,expiryRequestMs);
+      await waitAtRead?.();
+      await c.query("SET SESSION timestamp = ?",[expectedDbClock / 1000]);
+    };
+    const durable = storage(c, first ? scenario : undefined, afterRead,
+      expectedDbClock === undefined ? undefined : value => observedDbClocks.push(value));
     const reservations: string[] = [];
     const instrumented: R4QuestionClaimStorage = {
       ...durable,
@@ -208,7 +228,7 @@ async function executePhase(phase: string, modality: Mode, scenario: Scenario, c
     ).propose({request:f.old.request, reply:bound.reply, deliveredBytes:f.candidate.deliveredBytes});
     if (first) {
       assert.deepEqual(proposal, {status:"pending", reason:"storage-unavailable"});
-    } else if (phase === "revocation" || phase === "denied-reconnect") {
+    } else if (phase === "revocation" || phase === "denied-reconnect" || (expiryOffset !== undefined && expiryOffset >= 0)) {
       assert.deepEqual(proposal, {status:"pending", reason:"observation-not-confirmed"});
     } else {
       assert.equal(proposal.status, "proposal");
@@ -220,11 +240,12 @@ async function executePhase(phase: string, modality: Mode, scenario: Scenario, c
       assert.ok(typeof evidenceId === "string" && evidenceId.length > 0);
     }
     assert.deepEqual(await questionRows(), beforeProposal);
-    return {pid:process.pid,sessionId,phase,proposal,reservations};
+    if (expectedDbClock !== undefined) assert.deepEqual(observedDbClocks,[expectedDbClock]);
+    return {pid:process.pid,sessionId,phase,proposal,reservations,observedDbClocks};
   } finally { await c.end(); }
 }
 async function runConcurrent(a: string[], options: {
-  count: 1; phase: "concurrent" | "revocation"; beforeRelease: () => Promise<void>;
+  count: 1; phase: "concurrent" | "revocation" | "expiry"; beforeRelease: () => Promise<void>;
 } | undefined = undefined) {
   type PhaseOutcome = Awaited<ReturnType<typeof executePhase>>;
   const peers = Array.from({length: options?.count ?? 2}, () => spawn(process.execPath,
@@ -266,7 +287,7 @@ async function runConcurrent(a: string[], options: {
   }
 }
 async function main() {
-  const [mode, phase, modality, scenario, clock] = process.argv.slice(2);
+  const [mode, phase, modality, scenario, clock, offset] = process.argv.slice(2);
   if (mode === "--echo-fixture") {
     const sample = transportFixture("text", 1770000000000, "lose-ack");
     console.log(JSON.stringify({pid:process.pid, target:sample.old.target, bytes:sample.candidate.deliveredBytes.toString()}));
@@ -284,7 +305,7 @@ async function main() {
   assert.ok(mode === "--phase" || mode === "--exercise");
   mysql = (await import("mysql2/promise")).default;
   if (mode === "--phase") {
-    console.log(JSON.stringify(await executePhase(phase, modality as Mode, scenario as Scenario, Number(clock))));
+    console.log(JSON.stringify(await executePhase(phase, modality as Mode, scenario as Scenario, Number(clock), offset === undefined ? undefined : Number(offset))));
     if (process.connected) process.disconnect?.();
     return;
   }
@@ -394,7 +415,41 @@ async function main() {
         readerSession:observed.sessionId,reconnectSession:reconnect.sessionId,outcome:observed.proposal?.status,
         reservations:observed.reservations,reconnect:reconnect.reservations,markers:after.length});
     }
-    const result = JSON.stringify({outcomes,concurrent,revocation},null,2);
+    const expiry = [];
+    await c.query("UPDATE authority SET active=1 WHERE owner_id=17");
+    for (const modality of ["text","audio_transcript"] as const) for (const offset of expiryOffsets) {
+      await c.query("DELETE FROM observations");
+      await c.query("DELETE FROM questions");
+      assert.equal(await authority(),1);
+      const inputs = [modality,"lose-ack",String(expiryRequestMs),String(offset)];
+      const registered = runChild(["--phase","register",...inputs]);
+      const before = await questions();
+      assert.deepEqual(before.map(row=>+row.expiry).sort((a,b)=>a-b),[expiryCutoffMs,expiryCutoffMs+120000]);
+      const [observed] = await runConcurrent(inputs, {
+        count:1, phase:"expiry",
+        async beforeRelease() {
+          assert.equal(await authority(),1);
+          assert.deepEqual(await questions(),before);
+          assert.deepEqual(await markers(),[]);
+        },
+      });
+      const after = await markers();
+      const expired = offset >= 0;
+      assert.deepEqual(observed.reservations,expired ? ["not-reserved"] : ["recorded"]);
+      assert.equal(after.length,expired ? 0 : 1);
+      const reconnect = runChild(["--phase","expiry-reconnect",...inputs]);
+      assert.equal(new Set([controllerSession,registered.sessionId,observed.sessionId,reconnect.sessionId]).size,4);
+      assert.deepEqual(reconnect.reservations,expired ? ["not-reserved"] : ["replayed"]);
+      assert.deepEqual(reconnect.proposal,observed.proposal);
+      assert.deepEqual(await questions(),before);
+      assert.deepEqual(await markers(),after);
+      assert.equal(await authority(),1);
+      expiry.push({modality,offset,cutoffMs:expiryCutoffMs,requestMs:expiryRequestMs,
+        readerClockMs:observed.observedDbClocks?.[0],reconnectClockMs:reconnect.observedDbClocks?.[0],
+        controllerSession,readerSession:observed.sessionId,reconnectSession:reconnect.sessionId,
+        outcome:observed.proposal?.status,reservations:observed.reservations,reconnect:reconnect.reservations,markers:after.length});
+    }
+    const result = JSON.stringify({outcomes,concurrent,revocation,expiry},null,2);
     if (process.env.EVIDENCE_DIR) writeFileSync(process.env.EVIDENCE_DIR+"/result.json", result);
     else console.log(result);
   } finally { await c.end(); }
