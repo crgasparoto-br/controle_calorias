@@ -122,6 +122,8 @@ const digest = (value: string) => createHash("sha256").update(value).digest("hex
 
 const restartReader = process.env.FOOD_V2_ALIAS_FIXTURE_READER === "1";
 const restartReaderTitle = "reads committed alias in the isolated child process";
+const precommitChild = process.env.FOOD_V2_ALIAS_FIXTURE_PRECOMMIT === "1";
+const precommitChildTitle = "stages confirmation effects in the isolated precommit child";
 
 // Both parent and child use the production resolver/repository. Only the DB
 // provider is substituted with the isolated connection from the TiDB CI step.
@@ -178,6 +180,15 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
 
   beforeAll(async () => {
     vi.mocked(getDb).mockResolvedValue(db as unknown as Awaited<ReturnType<typeof getDb>>);
+    if (precommitChild) {
+      if (!databaseUrl || process.env.DATABASE_URL) throw new Error("Invalid isolated precommit environment");
+      owner = Number(process.env.FOOD_V2_ALIAS_FIXTURE_HOLDER);
+      other = Number(process.env.FOOD_V2_ALIAS_FIXTURE_OTHER);
+      if (!Number.isSafeInteger(owner) || owner <= 0 || !Number.isSafeInteger(other) || other <= 0 || owner === other) {
+        throw new Error("Invalid precommit fixture users");
+      }
+      return;
+    }
     for (const suffix of ["owner", "other"]) {
       const id = await insert("INSERT INTO users (openId, name) VALUES (?, 'Fixture revocation')", [`revocation:${suffix}`]);
       if (suffix === "owner") owner = id;
@@ -441,13 +452,13 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
   // Test-only adapter: the operation relation and authority below are fixtures,
   // not a migration, a product issuer, or an approved data-retention policy.
   const fixtureOperationTable = "ci_first_private_alias_operation";
-  async function firstAliasFixture(label: string) {
-    const f = await seed("acquisition-target-" + label);
+  const fixtureProofTable = "ci_first_private_alias_proof";
+  async function firstAliasFixture(label: string, existingVariantId?: number) {
+    const variantId = existingVariantId ?? (await seed("acquisition-target-" + label)).input.variantId;
     await pool.query(`CREATE TABLE IF NOT EXISTS ${fixtureOperationTable} (
       holder INT NOT NULL, request_key VARBINARY(128) NOT NULL, fingerprint CHAR(64) NOT NULL,
       alias_id INT NOT NULL, receipt_json TEXT NOT NULL, PRIMARY KEY(holder, request_key)
     )`);
-    const variantId = f.input.variantId;
     const variantRevision = digest("ci:known-eligible:" + variantId);
     const command = {
       alias: "Apelido inaugural " + label, variantId, variantRevision,
@@ -456,13 +467,30 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     const normalizedAlias = normalizeFoodName(command.alias);
     const failure = new Error("fixture: fail between alias and evidence write");
 
-    function service(options: { holder?: number; approved?: Omit<typeof command, "requestKey"> & { requestKey: string }; fail?: boolean } = {}) {
+    async function freezeSyntheticProof(now: number) {
+      await pool.query(`CREATE TABLE IF NOT EXISTS ${fixtureProofTable} (
+        holder INT NOT NULL, request_key VARBINARY(128) NOT NULL, full_alias VARBINARY(512) NOT NULL,
+        normalized_alias VARBINARY(512) NOT NULL, variant_id INT NOT NULL, variant_revision BINARY(64) NOT NULL,
+        confirmed_ms BIGINT NOT NULL, valid_until_ms BIGINT NOT NULL, evidence_until_ms BIGINT NOT NULL,
+        PRIMARY KEY(holder, request_key)
+      )`);
+      const timestamps = {confirmedAtMs: now - 1000, validUntilMs: now + 60_000, evidenceUntilMs: now + 120_000};
+      await pool.execute(`INSERT INTO ${fixtureProofTable} VALUES (?,?,?,?,?,?,?,?,?)`,
+        [owner, command.requestKey, command.alias, normalizedAlias, variantId, variantRevision,
+          timestamps.confirmedAtMs, timestamps.validUntilMs, timestamps.evidenceUntilMs]);
+      return timestamps;
+    }
+
+    function service(options: {
+      holder?: number; approved?: Omit<typeof command, "requestKey"> & { requestKey: string }; fail?: boolean;
+      fixedClock?: number; staged?: (receipt: CreationReceipt) => never;
+    } = {}) {
       const holder = options.holder ?? owner;
       const approved = options.approved ?? command;
       return createFirstPrivateAlias({
         authenticateHolder: async () => holder,
         normalizeAlias: normalizeFoodName,
-        nowMs: Date.now,
+        nowMs: options.fixedClock === undefined ? Date.now : () => options.fixedClock!,
         transact: async work => {
           const c = await pool.getConnection();
           try {
@@ -483,6 +511,15 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
                 return !!r;
               },
               async readProof(target) {
+                if (options.fixedClock !== undefined) {
+                  const [[proof]] = await c.execute<RowDataPacket[]>(`SELECT confirmed_ms, valid_until_ms, evidence_until_ms
+                    FROM ${fixtureProofTable} WHERE holder=? AND request_key=? AND full_alias=? AND normalized_alias=?
+                      AND variant_id=? AND variant_revision=? FOR UPDATE`,
+                    [target.holderId, target.requestKey, target.alias, target.normalizedAlias, target.variantId, target.variantRevision]);
+                  if (!proof) return null;
+                  return { ...target, purpose: "first_private_alias", confirmedAtMs: Number(proof.confirmed_ms),
+                    validUntilMs: Number(proof.valid_until_ms), evidenceUntilMs: Number(proof.evidence_until_ms) };
+                }
                 if (holder !== owner || target.holderId !== owner || target.normalizedAlias !== normalizedAlias ||
                     target.alias !== approved.alias || target.requestKey !== approved.requestKey ||
                     target.variantId !== approved.variantId || target.variantRevision !== approved.variantRevision) return null;
@@ -521,6 +558,7 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
                 await c.execute(`INSERT INTO ${fixtureOperationTable}
                   (holder,request_key,fingerprint,alias_id,receipt_json) VALUES(?,?,?,?,?)`,
                 [user,key,fingerprint,receipt.aliasId,JSON.stringify(receipt)]);
+                if (options.staged) options.staged(receipt);
               },
             };
             const result = await work(tx);
@@ -556,7 +594,7 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
         WHERE holder=? AND request_key=?`, [owner,command.requestKey]);
       return { aliases, evidence:Number(e.total), operations:Number(o.total) };
     }
-    return { command, failure, normalizedAlias, revoker, rows, service };
+    return { command, failure, freezeSyntheticProof, normalizedAlias, revoker, rows, service };
   }
 
   it("primeira confirmação deixa recibo legível; retry após revogação não ressuscita", async () => {
@@ -797,6 +835,74 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
       WHERE normalized_alias=?`, [alias]);
     expect(globalRows).toEqual([expect.objectContaining({ id: globalAliasId, food_variant_id: g.variantId, status: "active" })]);
   });
+
+  it.runIf(precommitChild)(precommitChildTitle, async () => {
+    const variantId = Number(process.env.FOOD_V2_ALIAS_FIXTURE_VARIANT);
+    const fixedClock = Number(process.env.FOOD_V2_ALIAS_FIXTURE_CLOCK);
+    const outputDir = process.env.FOOD_V2_ALIAS_FIXTURE_DIRECTORY;
+    if (!Number.isSafeInteger(variantId) || variantId <= 0 ||
+        !Number.isSafeInteger(fixedClock) || fixedClock <= 0 || !outputDir) {
+      throw new Error("Invalid isolated precommit staging input");
+    }
+    const f = await firstAliasFixture("process-precommit", variantId);
+    await f.service({
+      fixedClock, staged: receipt => {
+        writeFileSync(join(outputDir, "staged.json"), JSON.stringify({pid: process.pid, receipt}),
+          {flag: "wx", mode: 0o600});
+        process.kill(process.pid, "SIGKILL");
+        throw new Error("precommit process survived termination");
+      },
+    })(f.command);
+    throw new Error("precommit child returned from the isolated attempt");
+  });
+
+  it.skipIf(precommitChild)("retoma confirmação persistida após queda antes do commit", async () => {
+    const f = await firstAliasFixture("process-precommit");
+    const fixedClock = Date.now();
+    const frozen = await f.freezeSyntheticProof(fixedClock);
+    const baseline = await f.rows();
+    const exchange = mkdtempSync(join(tmpdir(), "food-v2-alias-precommit-"));
+    try {
+      const require = createRequire(import.meta.url);
+      const runner = join(dirname(require.resolve("vitest/package.json")), "vitest.mjs");
+      const child = spawnSync(process.execPath, [runner, "run", fileURLToPath(import.meta.url),
+        "--testNamePattern", precommitChildTitle, "--pool=threads", "--maxWorkers=1", "--minWorkers=1"], {
+        env: {
+          PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, NODE_ENV: "test",
+          FOOD_V2_TEST_DB_ISOLATED: "1", FOOD_V2_TEST_MODE: "upgrade",
+          FOOD_V2_REVOCATION_TEST_DB: databaseUrl!, FOOD_V2_ALIAS_FIXTURE_PRECOMMIT: "1",
+          FOOD_V2_ALIAS_FIXTURE_HOLDER: String(owner), FOOD_V2_ALIAS_FIXTURE_OTHER: String(other),
+          FOOD_V2_ALIAS_FIXTURE_VARIANT: String(f.command.variantId),
+          FOOD_V2_ALIAS_FIXTURE_CLOCK: String(fixedClock), FOOD_V2_ALIAS_FIXTURE_DIRECTORY: exchange,
+        },
+        encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024,
+      });
+      if (child.error) throw child.error;
+      expect(child.signal, child.stderr || child.stdout).toBe("SIGKILL");
+      const staged = JSON.parse(readFileSync(join(exchange, "staged.json"), "utf8"));
+      expect(staged.pid).toBe(child.pid);
+      expect(staged.pid).not.toBe(process.pid);
+      expect(staged.receipt).toMatchObject({variantId: f.command.variantId});
+      expect(await f.rows()).toEqual(baseline);
+      expect(await f.service({holder: other, fixedClock})(f.command)).toEqual(denied);
+      expect(await f.service({fixedClock})({...f.command, variantRevision: digest("other revision")})).toEqual(denied);
+      expect(await f.rows()).toEqual(baseline);
+
+      const created = await f.service({fixedClock: fixedClock + 1})(f.command);
+      if (created.kind !== "created") throw new Error("fixture: confirmation not recoverable");
+      expect(await f.service({fixedClock: fixedClock + 2})(f.command)).toEqual({
+        kind: "replayed", receipt: created.receipt,
+      });
+      expect(await f.rows()).toMatchObject({aliases: [{id: created.receipt.aliasId, status: "active"}],
+        evidence: baseline.evidence + 1, operations: baseline.operations + 1});
+
+      const expired = await firstAliasFixture("process-precommit-expired");
+      await expired.freezeSyntheticProof(fixedClock);
+      const expiredBaseline = await expired.rows();
+      expect(await expired.service({fixedClock: frozen.validUntilMs})(expired.command)).toEqual(denied);
+      expect(await expired.rows()).toEqual(expiredBaseline);
+    } finally { rmSync(exchange, {recursive: true, force: true}); }
+  }, 45_000);
 
   it("primeira confirmação serializa dois escritores e desfaz falha entre gravações", async () => {
     const f = await firstAliasFixture("race");
