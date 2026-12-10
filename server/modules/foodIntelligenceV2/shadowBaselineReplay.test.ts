@@ -982,6 +982,39 @@ describe("#1307 / A-004: bounded C4 baseline diagnostics, never operational appr
     expect(() => replaySanitizedFoodShadowEvents(envelope(partialUnmeasured))).not.toThrow();
   });
 
+  it("#1311 distinguishes measured zero, no calls and unavailable cost coverage", () => {
+    const make = (n: number, entrypoint: FoodShadowEvent["entrypoint"],
+      capabilityUsage: FoodShadowEvent["capabilityUsage"]): FoodShadowEvent => ({
+      ...event({ entrypoint, traceId: `b4e590ab-35bd-44cd-932a-${String(n).padStart(12, "0")}` }),
+      capabilityUsage,
+    });
+    const measuredZero = { capability: "MEAL_TEXT" as const, calls: 1, retries: 0,
+      totalLatencyMs: 2, costMeasuredCalls: 1, estimatedCostUsd: 0 };
+    const partial = { ...measuredZero, calls: 2, costMeasuredCalls: 1, estimatedCostUsd: null };
+    const events = [
+      make(1, "web", [measuredZero]),
+      make(2, "web", []),
+      make(3, "web", null),
+      make(4, "whatsapp", [measuredZero]),
+      make(5, "whatsapp", [partial]),
+    ];
+    const report = replaySanitizedFoodShadowEvents(envelope(...events));
+    expect(report).toMatchObject({ status: "diagnostic-only", gateAApproved: false,
+      sampleProvenanceVerified: false, baseline: { rolloutEligible: false, verifiedAccuracy: null } });
+    expect(report.baseline.segments.find(s => s.entrypoint === "web")).toMatchObject({
+      runs: 3, capabilityUsageObservedRuns: 2, capabilityUsageUnavailableRuns: 1,
+      external: [{ calls: 1, costMeasuredCalls: 1, estimatedCostUsd: 0 }],
+    });
+    expect(report.baseline.segments.find(s => s.entrypoint === "whatsapp")).toMatchObject({
+      runs: 2, capabilityUsageObservedRuns: 2, capabilityUsageUnavailableRuns: 0,
+      external: [{ calls: 3, costMeasuredCalls: 2, estimatedCostUsd: null }],
+    });
+    const none = replaySanitizedFoodShadowEvents(envelope(make(6, "web", []))).baseline.segments[0];
+    const unknown = replaySanitizedFoodShadowEvents(envelope(make(7, "web", null))).baseline.segments[0];
+    expect(none).toMatchObject({ capabilityUsageObservedRuns: 1, capabilityUsageUnavailableRuns: 0, external: [] });
+    expect(unknown).toMatchObject({ capabilityUsageObservedRuns: 0, capabilityUsageUnavailableRuns: 1, external: null });
+  });
+
   it("does not accept an empty/oversized or malformed replay as a measured population", () => {
     expect(() => replaySanitizedFoodShadowEvents(envelope())).toThrow("invalid-sanitized-shadow-events");
     expect(() => replaySanitizedFoodShadowEvents({ schemaVersion: 1, kind: "food-v2-sanitized-shadow-events",
