@@ -7,6 +7,7 @@ import type { LinguisticLexiconStore } from "./linguisticComprehension";
 import { buildFoodShadowBaseline, buildFoodShadowEvent, summarizeFoodShadowCapabilityUsage, type FoodShadowEvent } from "./shadowComparison";
 import { readOnlyFoodKnowledge, runMealWithFoodV2Shadow } from "./shadowRunner";
 import { MAX_SHADOW_EVENT_COST_USD } from "./shadowPairing";
+import { replaySanitizedFoodShadowEvents } from "./shadowBaselineReplay";
 import { snapshotFoodV1ForShadow } from "./shadowV1Snapshot";
 
 const traceId = "b4e590ab-35bd-44cd-932a-e895e51ec7a2";
@@ -353,6 +354,54 @@ describe("#1307 read-only V1/V2 shadow execution", () => {
     g.emit.mockRejectedValueOnce(new Error("telemetry down"));
     expect(await runMealWithFoodV2Shadow({ text: "100 g de arroz" }, g.deps)).toHaveProperty("items");
     await g.waitForShadow();
+  });
+
+  it("#1311 preserves an explicitly observed empty capture from the shadow runner through replay", async () => {
+    const none = fixture();
+    const missing = fixture();
+    const input = { text: "100 g de arroz" };
+    const expected = baseV1();
+    none.runV1.mockResolvedValueOnce(expected);
+    missing.runV1.mockResolvedValueOnce(expected);
+    const readUnavailable = vi.fn(() => null);
+
+    // No default capture events does not attest instrumentation coverage.
+    // This adapter explicitly reports a measured empty population instead.
+    const readEmpty = vi.fn(() => []);
+    await expect(runMealWithFoodV2Shadow(input, {
+      ...none.deps, readCapabilityEvents: readEmpty,
+    })).resolves.toBe(expected);
+    await expect(runMealWithFoodV2Shadow(input, {
+      ...missing.deps, traceId: "0ad100b8-35bd-44cd-932a-e895e51ec7a2",
+      readCapabilityEvents: readUnavailable,
+    })).resolves.toBe(expected);
+    await Promise.all([none.waitForShadow(), missing.waitForShadow()]);
+
+    expect(none.emit).toHaveBeenCalledOnce();
+    expect(missing.emit).toHaveBeenCalledOnce();
+    expect(readEmpty).toHaveBeenCalledOnce();
+    expect(readUnavailable).toHaveBeenCalledOnce();
+    expect(none.stagePendingEvidence).not.toHaveBeenCalled();
+    expect(missing.stagePendingEvidence).not.toHaveBeenCalled();
+    const empty = none.emit.mock.calls[0][0];
+    const unknown = missing.emit.mock.calls[0][0];
+    expect(empty).toMatchObject({ run: "compared", failure: "none", capabilityUsage: [] });
+    expect(unknown).toMatchObject({ run: "compared", failure: "none", capabilityUsage: null });
+    const replay = (...events: FoodShadowEvent[]) => replaySanitizedFoodShadowEvents({
+      schemaVersion: 1, kind: "food-v2-sanitized-shadow-events", events,
+    });
+    expect(replay(empty).baseline.segments[0]).toMatchObject({
+      runs: 1, capabilityUsageObservedRuns: 1, capabilityUsageUnavailableRuns: 0, external: [],
+    });
+    expect(replay(unknown).baseline.segments[0]).toMatchObject({
+      runs: 1, capabilityUsageObservedRuns: 0, capabilityUsageUnavailableRuns: 1, external: null,
+    });
+    expect(replay(empty, unknown)).toMatchObject({
+      status: "diagnostic-only", gateAApproved: false, sampleProvenanceVerified: false,
+      baseline: { rolloutEligible: false, verifiedAccuracy: null, segments: [{
+        runs: 2, capabilityUsageObservedRuns: 1, capabilityUsageUnavailableRuns: 1, external: [],
+      }] },
+    });
   });
 
   it("A-017 keeps a valid V1/V2 event when the optional capability reader throws", async () => {
