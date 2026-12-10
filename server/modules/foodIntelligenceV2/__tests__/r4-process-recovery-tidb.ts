@@ -166,7 +166,7 @@ async function register(c: Conn, f: ReturnType<typeof transportFixture>) {
   }
 }
 async function executePhase(phase: string, modality: Mode, scenario: Scenario, clock: number) {
-  assert.ok(phase === "record-and-interrupt" || phase === "recover" || phase === "register" || phase === "concurrent");
+  assert.ok(phase === "record-and-interrupt" || phase === "recover" || phase === "register" || phase === "concurrent" || phase === "revocation" || phase === "denied-reconnect");
   assert.ok(modality === "text" || modality === "audio_transcript");
   assert.ok(scenario === "lose-ack" || scenario === "rollback");
   assert.ok(Number.isSafeInteger(clock) && clock > 0);
@@ -183,7 +183,7 @@ async function executePhase(phase: string, modality: Mode, scenario: Scenario, c
     const bound = await bindInactiveR4Transport(f.getPort("none"), f.candidate);
     assert.equal(bound.status, "bound");
     if (bound.status !== "bound") throw new Error("transport not bound");
-    const afterRead = phase === "concurrent" ? () => new Promise<void>((resolve,reject) => {
+    const afterRead = phase === "concurrent" || phase === "revocation" ? () => new Promise<void>((resolve,reject) => {
       if (!process.send) return reject(new Error("missing test IPC"));
       const timer = setTimeout(() => reject(new Error("concurrency barrier timed out")), 8000);
       process.once("message", message => {
@@ -208,6 +208,8 @@ async function executePhase(phase: string, modality: Mode, scenario: Scenario, c
     ).propose({request:f.old.request, reply:bound.reply, deliveredBytes:f.candidate.deliveredBytes});
     if (first) {
       assert.deepEqual(proposal, {status:"pending", reason:"storage-unavailable"});
+    } else if (phase === "revocation" || phase === "denied-reconnect") {
+      assert.deepEqual(proposal, {status:"pending", reason:"observation-not-confirmed"});
     } else {
       assert.equal(proposal.status, "proposal");
       if (proposal.status !== "proposal") throw new Error("recovery did not produce the exact proposal");
@@ -221,9 +223,12 @@ async function executePhase(phase: string, modality: Mode, scenario: Scenario, c
     return {pid:process.pid,sessionId,phase,proposal,reservations};
   } finally { await c.end(); }
 }
-async function runConcurrent(a: string[]) {
+async function runConcurrent(a: string[], options: {
+  count: 1; phase: "concurrent" | "revocation"; beforeRelease: () => Promise<void>;
+} | undefined = undefined) {
   type PhaseOutcome = Awaited<ReturnType<typeof executePhase>>;
-  const peers = [0,1].map(() => spawn(process.execPath, [...process.execArgv,program,"--phase","concurrent",...a], {
+  const peers = Array.from({length: options?.count ?? 2}, () => spawn(process.execPath,
+    [...process.execArgv,program,"--phase",options?.phase ?? "concurrent",...a], {
     stdio:["ignore","pipe","pipe","ipc"],env:{R4_DISPOSABLE_TIDB:"1"},
   }));
   let reads = 0;
@@ -237,7 +242,11 @@ async function runConcurrent(a: string[]) {
       child.on("message", msg => {
         if (msg !== "read-complete" || ready) return reject(new Error("unexpected concurrency barrier event"));
         ready = true;
-        if (++reads === peers.length) for (const peer of peers) peer.send("release", e => { if (e) reject(e); });
+        if (++reads === peers.length) {
+          Promise.resolve().then(() => options?.beforeRelease()).then(() => {
+            for (const peer of peers) peer.send("release", e => { if (e) reject(e); });
+          }).catch(reject);
+        }
       });
       child.once("error", e => { clearTimeout(timer); reject(e); });
       child.once("close", (code, signal) => {
@@ -344,8 +353,50 @@ async function main() {
       concurrent.push({modality:m,processes:[a.pid,b.pid,reconnect.pid],sessions:[a.sessionId,b.sessionId,reconnect.sessionId],
         outcomes:[a.reservations?.[0],b.reservations?.[0]],reconnect:reconnect.reservations[0],markers:after.length});
     }
-    if (process.env.EVIDENCE_DIR) writeFileSync(process.env.EVIDENCE_DIR+"/result.json", JSON.stringify({outcomes,concurrent},null,2));
-    else console.log(JSON.stringify({outcomes,concurrent}));
+    const revocation = [];
+    const controllerSession = Number((await rows(c,"SELECT CONNECTION_ID() AS id"))[0].id);
+    assert.ok(Number.isSafeInteger(controllerSession) && controllerSession > 0);
+    const authority = async () => Number((await rows(c,"SELECT active FROM authority WHERE owner_id=17"))[0].active);
+    for (const m of ["text","audio_transcript"] as const) for (const revoked of [false,true]) {
+      await c.query("DELETE FROM observations");
+      await c.query("DELETE FROM questions");
+      await c.query("UPDATE authority SET active=1 WHERE owner_id=17");
+      const [now] = await rows(c, "SELECT FLOOR(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3))) * 1000 AS ms");
+      const inputs = [m,"lose-ack",String(now.ms)];
+      const registered = runChild(["--phase","register",...inputs]);
+      const baseline = await questions();
+      assert.equal(baseline.length,2);
+      let barrierReached = false;
+      const [observed] = await runConcurrent(inputs, {
+        count:1, phase:revoked ? "revocation" : "concurrent",
+        async beforeRelease() {
+          assert.equal(await authority(),1);
+          assert.deepEqual(await markers(),[]);
+          if (revoked) await c.query("UPDATE authority SET active=0 WHERE owner_id=17");
+          assert.equal(await authority(),revoked ? 0 : 1);
+          barrierReached = true;
+        },
+      });
+      assert.equal(barrierReached,true);
+      assert.deepEqual(observed.reservations,revoked ? ["not-reserved"] : ["recorded"]);
+      assert.deepEqual(await questions(),baseline);
+      const after = await markers();
+      assert.equal(after.length,revoked ? 0 : 1);
+      const reconnect = runChild(["--phase",revoked ? "denied-reconnect" : "recover",...inputs]);
+      assert.equal(new Set([controllerSession,registered.sessionId,observed.sessionId,reconnect.sessionId]).size,4);
+      assert.equal(new Set([process.pid,registered.pid,observed.pid,reconnect.pid]).size,4);
+      assert.deepEqual(reconnect.reservations,revoked ? ["not-reserved"] : ["replayed"]);
+      assert.deepEqual(reconnect.proposal,observed.proposal);
+      assert.deepEqual(await markers(),after);
+      assert.deepEqual(await questions(),baseline);
+      assert.equal(await authority(),revoked ? 0 : 1);
+      revocation.push({modality:m,revoked,afterReadBeforeRelease:barrierReached,controllerSession,
+        readerSession:observed.sessionId,reconnectSession:reconnect.sessionId,outcome:observed.proposal?.status,
+        reservations:observed.reservations,reconnect:reconnect.reservations,markers:after.length});
+    }
+    const result = JSON.stringify({outcomes,concurrent,revocation},null,2);
+    if (process.env.EVIDENCE_DIR) writeFileSync(process.env.EVIDENCE_DIR+"/result.json", result);
+    else console.log(result);
   } finally { await c.end(); }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });
