@@ -850,6 +850,72 @@ describe.skipIf(fixtureSetting === undefined)("E1 sem efeito material: TiDB desc
     }
   });
 
+  it.each(["nova", "reentrega"] as const)(
+    "nega aprovação %s se a permissão específica é revogada enquanto o comando aguarda", async stage => {
+      const f = await seedProfile(`approval-grant-revocation-${stage}`);
+      const blocker = await pool.getConnection();
+      vi.mocked(getDb).mockResolvedValue(db as never);
+      try {
+        if (stage === "reentrega") {
+          expect(await applyAssignedFoodReview({
+            ...singleReviewerPolicy(), lockProfileApprovalEvidence: f.lockProfileApprovalEvidence,
+          }, reviewer, f.input)).toMatchObject({
+            kind: "applied", receipt: { action: "approve_profile", outcome: "approved", stateVersion: 4 },
+          });
+        }
+        const beforeCase = await read(f.input.caseId);
+        const beforeProfiles = await f.statuses();
+        expect(beforeCase.events).toHaveLength(stage === "nova" ? 0 : 1);
+        expect(beforeProfiles[1]).toMatchObject({
+          status: stage === "nova" ? "pending_review" : "verified", current_slot: null,
+        });
+        expect(await f.observe()).toMatchObject({ kind: "match", profileId: f.previous });
+
+        await blocker.beginTransaction();
+        const [change] = await blocker.execute<import("mysql2").ResultSetHeader>(
+          `UPDATE ${grantTable} SET active=0 WHERE actor_user_id=? AND action='approve_profile'`,
+          [reviewer],
+        );
+        expect(change.affectedRows).toBe(1);
+        let announce!: () => void;
+        const entered = new Promise<void>(resolve => { announce = resolve; });
+        const gated: FoodLock = (tx, scope) => {
+          announce();
+          return lockFoodReviewGrant(tx, scope);
+        };
+        const liveGrant = vi.fn(gated);
+        const evidence = vi.fn(f.lockProfileApprovalEvidence);
+        const pending = applyAssignedFoodReview({
+          ...singleReviewerPolicy(db, liveGrant), lockProfileApprovalEvidence: evidence,
+        }, reviewer, f.input);
+        await Promise.race([entered, pending.then(() => {
+          throw new Error("approval settled without consulting its live grant");
+        })]);
+        await expectPendingWhileLockHeld(pending);
+        await blocker.commit();
+        expect(await pending).toStrictEqual({ kind: "denied" });
+        expect(liveGrant).toHaveBeenCalledTimes(1);
+        expect(liveGrant.mock.calls[0][1]).toMatchObject({
+          actorUserId: reviewer, caseId: f.input.caseId, action: "approve_profile",
+          stateVersion: stage === "nova" ? 3 : 4,
+        });
+        expect(evidence).not.toHaveBeenCalled();
+        expect(await read(f.input.caseId)).toStrictEqual(beforeCase);
+        expect(await f.statuses()).toStrictEqual(beforeProfiles);
+        expect(await f.observe()).toMatchObject({ kind: "match", profileId: f.previous });
+      } finally {
+        vi.mocked(getDb).mockReset();
+        try {
+          await blocker.rollback();
+        } finally {
+          blocker.release();
+          await pool.execute(`UPDATE ${grantTable} SET active=1
+            WHERE actor_user_id=? AND action='approve_profile'`, [reviewer]);
+        }
+      }
+    },
+  );
+
   it("nega aprovação sem evidência e não publica ao encerrar sem alteração", async () => {
     const f = await seedProfile("approval-denials");
     const before = await f.statuses();
