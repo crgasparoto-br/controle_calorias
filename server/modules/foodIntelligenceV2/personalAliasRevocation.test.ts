@@ -484,6 +484,7 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     function service(options: {
       holder?: number; approved?: Omit<typeof command, "requestKey"> & { requestKey: string }; fail?: boolean;
       fixedClock?: number; staged?: (receipt: CreationReceipt) => never;
+      committed?: (receipt: CreationReceipt) => never;
     } = {}) {
       const holder = options.holder ?? owner;
       const approved = options.approved ?? command;
@@ -498,6 +499,7 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
             const [[actor]] = await c.execute<RowDataPacket[]>(
               "SELECT id FROM users WHERE id=? FOR UPDATE", [holder]);
             if (actor?.id !== holder) throw new Error("fixture: missing holder");
+            let writtenReceipt: CreationReceipt | undefined;
             const tx: PersonalAliasCreationTx = {
               async readRequest(user, key) {
                 const [[r]] = await c.execute<RowDataPacket[]>(`SELECT o.fingerprint, o.receipt_json, a.status
@@ -558,11 +560,14 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
                 await c.execute(`INSERT INTO ${fixtureOperationTable}
                   (holder,request_key,fingerprint,alias_id,receipt_json) VALUES(?,?,?,?,?)`,
                 [user,key,fingerprint,receipt.aliasId,JSON.stringify(receipt)]);
+                writtenReceipt = receipt;
                 if (options.staged) options.staged(receipt);
               },
             };
             const result = await work(tx);
+            if (options.committed && !writtenReceipt) throw new Error("fixture: missing newly written receipt");
             await c.commit();
+            if (options.committed && writtenReceipt) options.committed(writtenReceipt);
             return result;
           } catch (error) {
             await c.rollback();
@@ -844,16 +849,16 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
         !Number.isSafeInteger(fixedClock) || fixedClock <= 0 || !outputDir) {
       throw new Error("Invalid isolated precommit staging input");
     }
-    const f = await firstAliasFixture("process-precommit", variantId);
-    await f.service({
-      fixedClock, staged: receipt => {
-        writeFileSync(join(outputDir, "staged.json"), JSON.stringify({pid: process.pid, receipt}),
-          {flag: "wx", mode: 0o600});
-        process.kill(process.pid, "SIGKILL");
-        throw new Error("precommit process survived termination");
-      },
-    })(f.command);
-    throw new Error("precommit child returned from the isolated attempt");
+    const afterCommit = process.env.FOOD_V2_ALIAS_FIXTURE_AFTER_COMMIT === "1";
+    const f = await firstAliasFixture(afterCommit ? "process-postcommit" : "process-precommit", variantId);
+    const stop = (receipt: CreationReceipt): never => {
+      writeFileSync(join(outputDir, afterCommit ? "committed.json" : "staged.json"),
+        JSON.stringify({pid: process.pid, receipt}), {flag: "wx", mode: 0o600});
+      process.kill(process.pid, "SIGKILL");
+      throw new Error("fixture process survived termination");
+    };
+    await f.service(afterCommit ? {fixedClock, committed: stop} : {fixedClock, staged: stop})(f.command);
+    throw new Error("fixture child returned from the isolated attempt");
   });
 
   it.skipIf(precommitChild)("retoma confirmação persistida após queda antes do commit", async () => {
@@ -901,6 +906,48 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
       const expiredBaseline = await expired.rows();
       expect(await expired.service({fixedClock: frozen.validUntilMs})(expired.command)).toEqual(denied);
       expect(await expired.rows()).toEqual(expiredBaseline);
+    } finally { rmSync(exchange, {recursive: true, force: true}); }
+  }, 45_000);
+
+  it.skipIf(precommitChild)("recupera o mesmo recibo após queda entre commit e resposta da primeira confirmação", async () => {
+    const f = await firstAliasFixture("process-postcommit");
+    const fixedClock = Date.now();
+    await f.freezeSyntheticProof(fixedClock);
+    const baseline = await f.rows();
+    const exchange = mkdtempSync(join(tmpdir(), "food-v2-alias-postcommit-"));
+    try {
+      const require = createRequire(import.meta.url);
+      const runner = join(dirname(require.resolve("vitest/package.json")), "vitest.mjs");
+      const child = spawnSync(process.execPath, [runner, "run", fileURLToPath(import.meta.url),
+        "--testNamePattern", precommitChildTitle, "--pool=threads", "--maxWorkers=1", "--minWorkers=1"], {
+        env: {
+          PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+          NODE_ENV: "test", FOOD_V2_TEST_DB_ISOLATED: "1", FOOD_V2_TEST_MODE: "upgrade",
+          FOOD_V2_REVOCATION_TEST_DB: databaseUrl!, FOOD_V2_ALIAS_FIXTURE_PRECOMMIT: "1",
+          FOOD_V2_ALIAS_FIXTURE_AFTER_COMMIT: "1",
+          FOOD_V2_ALIAS_FIXTURE_HOLDER: String(owner), FOOD_V2_ALIAS_FIXTURE_OTHER: String(other),
+          FOOD_V2_ALIAS_FIXTURE_VARIANT: String(f.command.variantId),
+          FOOD_V2_ALIAS_FIXTURE_CLOCK: String(fixedClock), FOOD_V2_ALIAS_FIXTURE_DIRECTORY: exchange,
+        },
+        encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024,
+      });
+      if (child.error) throw child.error;
+      expect(child.signal, child.stderr || child.stdout).toBe("SIGKILL");
+      const committed = JSON.parse(readFileSync(join(exchange, "committed.json"), "utf8"));
+      expect(committed.pid).toBe(child.pid);
+      expect(committed.pid).not.toBe(process.pid);
+      expect(committed.receipt).toMatchObject({variantId: f.command.variantId});
+      const stored = await f.rows();
+      expect(stored.aliases).toHaveLength(1);
+      expect(stored).toMatchObject({
+        aliases: [{id: committed.receipt.aliasId, status: "active", current_slot: 1}],
+        evidence: baseline.evidence + 1, operations: baseline.operations + 1,
+      });
+      expect(await f.service({holder: other, fixedClock: fixedClock + 1})(f.command)).toEqual(denied);
+      expect(await f.service({fixedClock: fixedClock + 2})(f.command)).toEqual({
+        kind: "replayed", receipt: committed.receipt,
+      });
+      expect(await f.rows()).toEqual(stored);
     } finally { rmSync(exchange, {recursive: true, force: true}); }
   }, 45_000);
 
