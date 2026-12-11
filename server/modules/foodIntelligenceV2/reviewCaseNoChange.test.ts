@@ -725,7 +725,7 @@ describe.skipIf(fixtureSetting === undefined)("E1 sem efeito material: TiDB desc
       normalizedName: name, userId: null, brand: null, barcode: null,
       policyVersion: "fixture:policy", resolverVersion: "fixture:resolver",
     });
-    return { input, lockProfileApprovalEvidence, statuses, observe, previous, profile };
+    return { input, lockProfileApprovalEvidence, statuses, observe, previous, profile, sourceId };
   }
 
   it("aprova revisão exata não corrente com evidência e preserva a seleção B2 real", async () => {
@@ -911,6 +911,64 @@ describe.skipIf(fixtureSetting === undefined)("E1 sem efeito material: TiDB desc
           blocker.release();
           await pool.execute(`UPDATE ${grantTable} SET active=1
             WHERE actor_user_id=? AND action='approve_profile'`, [reviewer]);
+        }
+      }
+    },
+  );
+
+  it.each(["commit", "rollback"] as const)(
+    "revalida a versão da fonte após esperar o lock da prova (%s)",
+    async resolution => {
+      const f = await seedProfile(`approval-source-version-${resolution}`);
+      const beforeCase = await read(f.input.caseId);
+      const beforeProfiles = await f.statuses();
+      const blocker = await pool.getConnection();
+      try {
+        await blocker.beginTransaction();
+        const [write] = await blocker.execute<import("mysql2").ResultSetHeader>(
+          "UPDATE food_sources SET version='v2' WHERE id=? AND version='v1'", [f.sourceId],
+        );
+        expect(write.affectedRows).toBe(1);
+        let announce!: () => void;
+        const entered = new Promise<void>(resolve => { announce = resolve; });
+        const evidence = vi.fn<LockProfileApprovalEvidence>((transactionRead, scope) => {
+          announce();
+          return f.lockProfileApprovalEvidence(transactionRead, scope);
+        });
+        const pending = applyAssignedFoodReview({
+          ...singleReviewerPolicy(), lockProfileApprovalEvidence: evidence,
+        }, reviewer, f.input);
+        await Promise.race([entered, pending.then(() => {
+          throw new Error("approval settled before consulting the source version");
+        })]);
+        await expectPendingWhileLockHeld(pending);
+        if (resolution === "commit") await blocker.commit();
+        else await blocker.rollback();
+
+        const result = await pending;
+        expect(evidence).toHaveBeenCalledTimes(1);
+        expect(evidence.mock.calls[0][1]).toMatchObject({
+          sourceId: f.sourceId, sourceVersion: "v1",
+          caseId: f.input.caseId, target: f.input.target,
+        });
+        if (resolution === "commit") {
+          expect(result).toStrictEqual({ kind: "denied" });
+          expect(await read(f.input.caseId)).toStrictEqual(beforeCase);
+          expect(await f.statuses()).toStrictEqual(beforeProfiles);
+        } else {
+          expect(result).toMatchObject({
+            kind: "applied", receipt: { action: "approve_profile", outcome: "approved", stateVersion: 4 },
+          });
+          expect((await read(f.input.caseId)).events).toHaveLength(1);
+          const [previous, candidate] = await f.statuses();
+          expect(previous).toStrictEqual(beforeProfiles[0]);
+          expect(candidate).toMatchObject({ status: "verified", current_slot: null });
+        }
+      } finally {
+        try {
+          await blocker.rollback();
+        } finally {
+          blocker.release();
         }
       }
     },
