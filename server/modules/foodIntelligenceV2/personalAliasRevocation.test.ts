@@ -778,6 +778,50 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     } finally { rmSync(exchange, {recursive: true, force: true}); }
   }, 45_000);
 
+  it("prefere o novo alimento explícito ao alias pessoal anterior do mesmo titular", async () => {
+    const personal = await seed("explicit-food-precedence", undefined, {
+      normalizedAlias: "alimento pessoal de teste", calories: 120,
+    });
+    const alternative = await seedTarget("explicit-food-alternative", null, 200);
+    const explicitName = "alimento alternativo de teste";
+    await insert(`INSERT INTO food_aliases
+      (food_id, food_variant_id, alias, normalized_alias, status, governance_status, source_id, source_version)
+      VALUES (?, ?, ?, ?, 'active', 'verified', ?, 'v1')`,
+      [alternative.foodId, alternative.variantId, explicitName, explicitName, alternative.sourceId]);
+    const context = { userId: owner, traceId: "fixture:explicit-food", knowledgeRevision: "fixture:fixed-catalog",
+      policyVersion: "fixture:policy", resolverVersion: "fixture:resolver" };
+    const incoming = (id: string, name: string, grams: number) => {
+      const text = `${grams} g de ${name}`;
+      return buildFoodObservationFixture({ observationId: id, rawInput: text, normalizedInput: text,
+        identityHints: { foodName: name }, quantityHints: { value: grams, unit: "g", servingText: null },
+        surfaceSpan: { sourceRef: id, span: { start: 0, end: text.length } }, evidence: [], normalizationPath: [],
+      });
+    };
+    const first = await onFreshDatabaseSession(() => resolveFoodObservation(
+      incoming("obs-explicit-food-prior", personal.normalizedAlias, 65), context, createFoodV2KnowledgeRepository()));
+    expect(first.result).toMatchObject({
+      nextAction: "propose", identity: {variantId: personal.input.variantId},
+      quantity: {grams: 65}, nutrition: {consumed: {calories: 78}},
+    });
+    const frozen = JSON.stringify(first.result);
+    const current = await onFreshDatabaseSession(() => resolveFoodObservation(
+      incoming("obs-explicit-food-new", explicitName, 50), {...context, previousDecision: first.result},
+      createFoodV2KnowledgeRepository()));
+    expect(current.id).not.toBe(first.id);
+    expect(current.result).toMatchObject({
+      nextAction: "propose", identity: {variantId: alternative.variantId},
+      quantity: {grams: 50}, nutrition: {consumed: {calories: 100}},
+    });
+    expect(current.result.evidence).toContainEqual(expect.objectContaining({
+      field: "identity.foodName", origin: "catalog", value: explicitName,
+    }));
+    expect(current.result.evidence).not.toContainEqual(expect.objectContaining({
+      field: "identity.foodName", origin: "memory", value: personal.normalizedAlias,
+    }));
+    expect(JSON.stringify(first.result)).toBe(frozen);
+    expect(await personal.readAlias()).toMatchObject({userId: owner, status: "active", currentSlot: 1});
+  });
+
   it("revoga só o alias do titular e preserva o outro alias e a alternativa global", async () => {
     const alias = "expressao comum de escopo fixture";
     const g = await seedTarget("scope-fallback-global", null, 100);
