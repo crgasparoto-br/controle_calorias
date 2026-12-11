@@ -382,9 +382,10 @@ type CapacitySnapshotIdentity = Readonly<{
 
 type SnapshotCapacityPreviewInput = Omit<
   Parameters<typeof projectCapacityAlertPreview>[0],
-  "spentMinutesThisWeek" | "outstandingDemandMinutes"
+  "cases" | "spentMinutesThisWeek" | "outstandingDemandMinutes"
 > & Readonly<{
   snapshotId: string;
+  caseSnapshot: (CapacitySnapshotIdentity & Readonly<{ cases: readonly ReviewQueueCase[] }>) | null;
   spentMinutesThisWeek: (WeeklyMinutesObservation & CapacitySnapshotIdentity) | null;
   outstandingDemandMinutes: (WeeklyMinutesObservation & CapacitySnapshotIdentity) | null;
 }>;
@@ -403,9 +404,17 @@ export function projectCapacityAlertPreviewForSnapshot(
   const sameSnapshot = <T extends CapacitySnapshotIdentity>(source: T | null): T | null =>
     hasIdentity && source != null && source.snapshotId === input.snapshotId &&
       source.asOfMs === input.asOfMs ? source : null;
-  return projectCapacityAlertPreview({
-    ...input,
+  const boundCases = sameSnapshot(input.caseSnapshot);
+  const cases = boundCases !== null && Array.isArray(boundCases.cases) ? boundCases.cases : null;
+  const preview = projectCapacityAlertPreview({
+    asOfMs: input.asOfMs,
+    timeZone: input.timeZone,
+    cases: cases ?? [],
     spentMinutesThisWeek: sameSnapshot(input.spentMinutesThisWeek),
     outstandingDemandMinutes: sameSnapshot(input.outstandingDemandMinutes),
-  }, sameSnapshot(estimates));
+  }, cases === null ? null : sameSnapshot(estimates));
+  if (cases === null && preview.status === "not_overloaded") {
+    return { status: "unknown", capacity: preview.capacity } as const;
+  }
+  return preview;
 }

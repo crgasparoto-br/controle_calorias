@@ -716,8 +716,10 @@ describe("prévia inativa de alerta consolidado de capacidade", () => {
   describe("projeção vinculada a um snapshot, sem política de validade temporal", () => {
     const snapshotId = "synthetic-revision-001";
     const bind = (minutes: number) => ({...minute(minutes), snapshotId, asOfMs});
+    const caseSnapshot = { cases, snapshotId, asOfMs };
     const snapshot = {
-      ...input, snapshotId, spentMinutesThisWeek: bind(59), outstandingDemandMinutes: bind(2),
+      asOfMs, timeZone, snapshotId, caseSnapshot,
+      spentMinutesThisWeek: bind(59), outstandingDemandMinutes: bind(2),
     };
     const byCase = {...estimates, snapshotId};
 
@@ -743,6 +745,68 @@ describe("prévia inativa de alerta consolidado de capacidade", () => {
     it("não atribui casos a uma sobrecarga agregada usando estimativas de outro snapshot", () => {
       expect(projectCapacityAlertPreviewForSnapshot(snapshot, {...byCase, snapshotId: "different-revision"}))
         .toMatchObject({status: "overload_preview", basis: "aggregate_only", cases: []});
+    });
+
+    it("não atribui casos nem prazos com fila ausente ou de outra versão", () => {
+      for (const unboundCases of [
+        null,
+        { ...caseSnapshot, snapshotId: "different-revision" },
+        { ...caseSnapshot, asOfMs: asOfMs - 1 },
+      ]) {
+        expect(projectCapacityAlertPreviewForSnapshot({
+          ...snapshot, caseSnapshot: unboundCases,
+        }, byCase)).toMatchObject({
+          status: "overload_preview", basis: "aggregate_only", cases: [],
+          unattributedRankedIds: [], pendingAssessmentIds: [],
+        });
+      }
+    });
+
+    it("distingue casos não verificados de uma fila vazia na versão certa", () => {
+      const withSpareCapacity = { ...snapshot, outstandingDemandMinutes: bind(0) };
+      expect(projectCapacityAlertPreviewForSnapshot({
+        ...withSpareCapacity, caseSnapshot: null,
+      }, null)).toMatchObject({ status: "unknown", capacity: { exceedsCapacity: false } });
+      expect(projectCapacityAlertPreviewForSnapshot({
+        ...withSpareCapacity, caseSnapshot: { ...caseSnapshot, cases: [] },
+      }, null)).toMatchObject({ status: "not_overloaded", capacity: { exceedsCapacity: false } });
+    });
+
+    it("muda o caso excedente ao mudar a ordem, mas só atribui com versões coerentes", () => {
+      const order = (weights: number[]) => weights.map((affectedUsers90d, i) => ({
+        id: i + 1, cycleOpenedAtMs: asOfMs - 3 * 86_400_000, recordedDeadlineDate: null,
+        factors: {
+          scope: "global" as const, severity: 3 as const, affectedUsers90d,
+          occurrences90d: 20, effort: [], readyEvidence: [],
+        },
+      }));
+      const before = { ...caseSnapshot, cases: order([100, 20]) };
+      const afterId = "synthetic-revision-002";
+      const after = { ...caseSnapshot, snapshotId: afterId, cases: order([20, 100]) };
+      const scenario = (revision: string, observedCases: typeof before) => {
+        const aggregate = (minutes: number) => ({ ...bind(minutes), snapshotId: revision });
+        return projectCapacityAlertPreviewForSnapshot({
+          ...snapshot, snapshotId: revision, caseSnapshot: observedCases,
+          spentMinutesThisWeek: aggregate(30), outstandingDemandMinutes: aggregate(36),
+        }, {
+          ...byCase, snapshotId: revision,
+          cases: after.cases.map(({ id, cycleOpenedAtMs }, i) => ({
+            id, cycleOpenedAtMs, minutes: i === 0 ? 28 : 8,
+          })),
+        });
+      };
+      expect(scenario(snapshotId, before)).toMatchObject({
+        status: "overload_preview", basis: "ordered_estimates", cases: [{ id: 2 }],
+        capacity: { remainingMinutes: 30 },
+      });
+      expect(scenario(afterId, after)).toMatchObject({
+        status: "overload_preview", basis: "ordered_estimates", cases: [{ id: 1 }],
+        capacity: { remainingMinutes: 30 },
+      });
+      expect(scenario(afterId, before)).toMatchObject({
+        status: "overload_preview", basis: "aggregate_only", cases: [],
+        capacity: { remainingMinutes: 30 },
+      });
     });
 
     it("não transforma uma identidade vazia em observação válida", () => {
