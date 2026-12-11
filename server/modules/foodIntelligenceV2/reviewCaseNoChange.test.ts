@@ -1012,6 +1012,36 @@ describe.skipIf(fixtureSetting === undefined)("E1 sem efeito material: TiDB desc
     expect(await f.statuses()).toStrictEqual(before);
   });
 
+  it("nega evidência de captura futura antes de consultar a autoridade", async () => {
+    const f = await seedProfile("future-approval-evidence");
+    const [entry] = f.input.evidence;
+    const evidence = vi.fn(f.lockProfileApprovalEvidence);
+    const policy = { ...singleReviewerPolicy(), lockProfileApprovalEvidence: evidence };
+    const approve = () => applyAssignedFoodReview(policy, reviewer, f.input);
+
+    await pool.execute("UPDATE food_evidence SET captured_at=DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 1 DAY) WHERE id=?",
+      [entry.id]);
+    const beforeProfiles = await f.statuses();
+    const beforeCase = await read(f.input.caseId);
+    expect(beforeCase.events).toEqual([]);
+
+    expect(await approve()).toEqual({ kind: "denied" });
+    expect(evidence).not.toHaveBeenCalled();
+    expect(await read(f.input.caseId)).toStrictEqual(beforeCase);
+    expect(await f.statuses()).toStrictEqual(beforeProfiles);
+
+    // Same command and key, now with an eligible capture time. A denial
+    // must not consume the key or prevent the one valid non-current approval.
+    await pool.execute("UPDATE food_evidence SET captured_at=DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 1 MINUTE) WHERE id=?",
+      [entry.id]);
+    expect(await approve()).toMatchObject({ kind: "applied", receipt: { outcome: "approved", stateVersion: 4 } });
+    expect(evidence).toHaveBeenCalledTimes(1);
+    expect((await read(f.input.caseId)).events).toHaveLength(1);
+    const [previous, verified] = await f.statuses();
+    expect(previous).toStrictEqual(beforeProfiles[0]);
+    expect(verified).toMatchObject({ status: "verified", current_slot: null, valid_from: null, valid_to: null });
+  });
+
   it.each(["private", "current", "changed-version"] as const)(
     "não verifica candidato fora do recorte não corrente (%s)", async kind => {
       const f = await seedProfile(`eligibility-${kind}`, {
