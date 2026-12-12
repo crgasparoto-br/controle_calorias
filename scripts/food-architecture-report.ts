@@ -11,6 +11,7 @@ import { validateFoodDebtLedger } from "./food-architecture-debt";
 import { FOOD_WAVE_ONE_RULES, validateFoodWaveOneRegistry } from "./food-architecture-rules";
 import { findFoodBaselineDelta, readFoodFilesAtGitRef, readFoodWorkingFiles } from "./food-architecture-baseline";
 import { evaluateFoodArchitectureGate } from "./food-architecture-enforcement";
+import { TACO_MAINTENANCE_1502, tacoMaintenanceIdentity } from "./food-architecture-taco-maintenance";
 
 const root = process.cwd();
 const registryErrors = validateFoodWaveOneRegistry();
@@ -204,6 +205,13 @@ const report = {
     removed: baselineComparison.removed,
   } : null,
   rules: FOOD_WAVE_ONE_RULES,
+  // Report the original/corrected object identity; inheritance is not a new debt or approval.
+  tacoCatalogMaintenance1502: (() => {
+    const entry = files.find(file => file.path === TACO_MAINTENANCE_1502.path);
+    if (!entry) return null;
+    const { disposition, digest } = tacoMaintenanceIdentity(entry.content);
+    return { path: entry.path, disposition, sha256: digest };
+  })(),
   scopeDecision: "ADR 25(25) DECIDIDO 2026-10-12: block new production violations",
   promotionDecision: "ADR 25(26) DECIDIDO 2026-10-12: runtime only after seven days and explicit approval",
   summary: {
