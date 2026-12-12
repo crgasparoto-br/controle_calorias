@@ -619,6 +619,44 @@ describe("#1307 read-only V1/V2 shadow execution", () => {
     expect(JSON.stringify(f.emit.mock.calls[0][0])).not.toContain("private tracker failure");
   });
 
+  it("#1311 admits no new shadow request after OFF while a previous Gate A is pending", async () => {
+    const f = fixture();
+    const oldInput = { text: "100 g de arroz" };
+    const offInput = { text: "100 g de banana" };
+    const oldV1 = baseV1();
+    const offV1 = baseV1();
+    f.runV1.mockResolvedValueOnce(oldV1).mockResolvedValueOnce(offV1);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    f.verifyGateA.mockImplementationOnce(async () => {
+      await pending;
+      return {
+        status: "approved",
+        baseSha: "4ff6202ec7e0b9a895791c3f930cefdc43b97e3e",
+        evidenceReference: "actions:gate-a-approved-artifact",
+      };
+    });
+    const calls = () => [
+      f.verifyGateA, f.trackShadowTask, f.load, f.readLocal,
+      f.readPendingEvidence, f.stagePendingEvidence, f.emit,
+    ].map(mock => mock.mock.calls.length);
+
+    try {
+      expect(await runMealWithFoodV2Shadow(oldInput, f.deps)).toBe(oldV1);
+      await vi.waitFor(() => expect(f.verifyGateA).toHaveBeenCalledOnce());
+      expect(f.trackShadowTask).toHaveBeenCalledOnce();
+      const before = calls();
+      expect(await runMealWithFoodV2Shadow(offInput, { ...f.deps, enabled: false })).toBe(offV1);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(f.runV1.mock.calls).toEqual([[oldInput], [offInput]]);
+      expect(calls()).toEqual(before);
+    } finally {
+      // Release the test barrier only; no requirement on cancellation or drain of old work.
+      release();
+      await f.waitForShadow();
+    }
+  });
+
   it("returns V1 before a pending Gate A, resolver lookup, or telemetry sink", async () => {
     for (const pendingStage of ["gate", "lookup", "sink"] as const) {
       const f = fixture();
