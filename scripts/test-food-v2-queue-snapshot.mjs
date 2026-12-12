@@ -9,6 +9,60 @@ export function assertFixture(env) {
     "snapshot test requires the exact disposable TiDB upgrade fixture");
 }
 
+const asOfMs = Date.parse("2026-03-11T12:00:00Z");
+const cycleOpenedAtMs = asOfMs - 86_400_000;
+const timeZone = "America/Sao_Paulo";
+const weekStartDate = "2026-03-09";
+
+function projectObservedPages(project, { header: [revision, demand], rows }) {
+  const identity = { snapshotId: `test-revision-${revision}`, asOfMs };
+  const observation = minutes => ({ ...identity, timeZone, weekStartDate, minutes });
+  const coherent = new Set(rows.map(row => row.id)).size === rows.length &&
+    rows.every(row => row.revision === revision);
+  const caseSnapshot = coherent ? {
+    ...identity,
+    cases: rows.map(({ id, score }) => ({
+      id, cycleOpenedAtMs, recordedDeadlineDate: null,
+      factors: {
+        affectedUsers90d: 99, occurrences90d: 99, scope: "personal",
+        severity: score === 9 ? 5 : score === 5 ? 3 : 1,
+        effort: [], readyEvidence: [],
+      },
+    })),
+  } : null;
+  const estimates = coherent ? {
+    ...identity, timeZone, weekStartDate,
+    cases: rows.map(({ id, score }) => ({ id, cycleOpenedAtMs, minutes: score })),
+  } : null;
+  return project({
+    ...identity, timeZone, caseSnapshot,
+    spentMinutesThisWeek: observation(48),
+    outstandingDemandMinutes: demand === null ? null : observation(demand),
+  }, estimates);
+}
+
+async function verifyCapacityProjection({ old, current, mixed }) {
+  // SQL supplies revision, id, score and demand. Dates, impacts and spend
+  // are fixture constants, not observations of the production queue.
+  const { tsImport } = await import("tsx/esm/api");
+  const { projectCapacityAlertPreviewForSnapshot: project } = await tsImport(
+    "../server/modules/foodIntelligenceV2/reviewQueuePolicy.ts", import.meta.url
+  );
+  const oldPreview = projectObservedPages(project, old);
+  const currentPreview = projectObservedPages(project, current);
+  const mixedPreview = projectObservedPages(project, mixed);
+  for (const [preview, basis, expectedIds] of [
+    [oldPreview, "ordered_estimates", [3]],
+    [currentPreview, "ordered_estimates", [2, 1]],
+    [mixedPreview, "aggregate_only", []],
+  ]) {
+    assert.equal(preview.status, "overload_preview");
+    assert.equal(preview.basis, basis);
+    assert.deepEqual(preview.cases.map(row => row.id), expectedIds);
+  }
+  assert.equal(mixed.rows.length, current.rows.length);
+}
+
 async function verifyFixture(conn) {
   const [[meta]] = await conn.query(
     "SELECT DATABASE() AS databaseName, VERSION() AS serverVersion, CONNECTION_ID() AS connectionId"
@@ -86,7 +140,8 @@ export async function probeSnapshot(env, open) {
     releaseUncertain = true;
     await reader.rollback();
     releaseUncertain = false;
-    assert.deepEqual(await readHeader(), [2,31]);
+    const current = await readHeader();
+    assert.deepEqual(current, [2,31]);
     assert.deepEqual(await readRows(), [[3,2],[2,2],[1,2]]);
     // Negative control: the stale cursor can neither repair a duplicate nor recover
     // the case that moved before it. Do not present these mixed pages as one view.
@@ -98,7 +153,12 @@ export async function probeSnapshot(env, open) {
     const resumedAfterRestart = await readPage(restarted[0], 2);
     assert.deepEqual(ids([...restarted, ...resumedAfterRestart]), [3,2,1]);
     assert.ok([...restarted, ...resumedAfterRestart].every(row => row.revision === 2));
-    return { oldRevision: 1, newRevision: 2, typedNullPreserved: true,
+    await verifyCapacityProjection({
+      old: { header: old, rows: [...first, ...sameSnapshot] },
+      current: { header: current, rows: [...restarted, ...resumedAfterRestart] },
+      mixed: { header: current, rows: [...first, ...mixed] },
+    });
+    return { projectionMatchedSnapshot: true, oldRevision: 1, newRevision: 2, typedNullPreserved: true,
       pageTiePreserved: true, staleCursorRepeatedAndOmittedCase: true };
   } catch (error) {
     primaryFailed = true;
