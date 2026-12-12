@@ -3009,6 +3009,11 @@ Os itens 1, 6, 12, 14, 16, 18 e 31 têm decisão documentada, mas seus testes, m
 
 A liberação do gate exige testes positivos e negativos em produção, testes, fixtures, documentação, código gerado e imports de tipos; um detector somente heurístico deve ser classificado explicitamente como candidato e refinado para não criar bloqueio falso. Toda alteração de escopo exige nova decisão versionada, e não inferência pelo desenvolvedor.
 
+**Decisão de manutenção V1 — PR #1502 (2026-12-12).** O titular autorizou uma única correção de integridade, com auditoria independente antes de integrar: excluir do catálogo TACO embarcado a linha duplicada intitulada Maria mole que contém os macros de requeijão. Na [Tabela 1, TACO 4ª edição, NEPA/UNICAMP](https://nepa.unicamp.br/wp-content/uploads/sites/27/2023/10/taco_4_edicao_ampliada_e_revisada.pdf#page=59), o registro 468 é requeijão; os registros 504 e 505 são Maria mole e Maria mole com coco queimado. Isto não autentica a origem dos decimais extras nem implica liberação de outras linhas ou da fonte V2.
+
+A decisão vale exclusivamente para `server/tacoCatalog.json`, gates 5 e 17, SHA-256 de origem `70d1775a4e6e9d372a2358aa9fc343a3a947794968a80d0f00839a7240cff910` e destino `01c5e6f3bdf7c3a3124534740c1deabea744ec1a8ef39d4c41c75764a4321bbb`. A prova exige que o segundo objeto seja idêntico ao primeiro, na mesma ordem, salvo a exclusão da linha 468 no JSON (posição 467 indexada a partir de zero; 616 → 615). O catálogo ainda é legado: preservam-se as duas ocorrências, a dívida #1300, o owner, a migração #1302, a retirada #1313 e o vencimento original **2027-01-11**. Outros bytes continuam sujeitos ao bloqueio, não se permite restaurar a duplicata depois de integrado o destino e não há regra genérica de exceção, mudança de baseline ou prorrogação. Não altera o resolvedor, o histórico de refeições nem a ativação de V2.
+
+
 ### 25.3. Decisão 26 — promoção de guarda de runtime (aprovada em 2026-10-12)
 
 Aplica-se **somente aos gates da camada 3: 6, 8 e 15** (§19.0.1). Não adia o bloqueio dos gates estáticos da onda 1 e não converte automaticamente qualquer telemetry warning em erro.
