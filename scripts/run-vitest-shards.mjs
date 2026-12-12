@@ -427,10 +427,12 @@ function nominal(log) {
  const labels=["exact","missedPresent","incompatible","correctNoMatch"];
  const sels=new Set();
  for(const o of r.outcomes){
+   if(!o || typeof o !== "object" || Array.isArray(o)) return null;
    if(!["c-iogurte-natural","c-iogurte-morango"].includes(o.caseId)||
       !["pair","reverse","expectedOnly","incompatibleOnly"].includes(o.layout)||
       !labels.includes(o.primary)||o.final!=="exact"||o.primary==="incompatible"||
       o.reachedTaco!==(o.primary!=="exact"))return null;
+   if(o.layout==="incompatibleOnly" ? o.primary!=="correctNoMatch" : !["exact","missedPresent"].includes(o.primary)) return null;
    sels.add(o.caseId+":"+o.layout);
  }
  const count=k=>Object.fromEntries(labels.map(l=>[l,r.outcomes.filter(o=>o[k]===l).length]));
@@ -446,13 +448,14 @@ function collectNominalLexicalShard({ shard, exitCode, output }) {
   const title = "measures lexical coverage independently of TACO fallback";
   const reporter = new RegExp("^\\s*✓\\s+" + escaped + "\\s+\\(2 tests\\)(?:\\s+\\d+ms)?\\s*$");
   const stdout = new RegExp("^stdout \\| " + escaped + " > " + title + "\\s*$");
-  const marker = /^\s*C3_LEXICAL_STAGE_COVERAGE\s/;
+  const marker = /^\s*C3_LEXICAL_STAGE_COVERAGE(?:\s|$)/;
   if (!Number.isInteger(shard) || shard < 1 || shard > 24) return { count: 2, candidate: null };
   const lines = output.replace(/\x1b\[[0-9;]*m/g, "").split(/\r?\n/);
   const indices = lines.flatMap((line, i) => marker.test(line) ? [i] : []);
+  const reporterIndices = lines.flatMap((line, i) => reporter.test(line) ? [i] : []);
   if (indices.length !== 1 || exitCode !== 0 ||
       indices[0] === 0 || !stdout.test(lines[indices[0]-1]) ||
-      lines.filter(line => reporter.test(line)).length !== 1) {
+      reporterIndices.length !== 1 || reporterIndices[0] <= indices[0]) {
     return { count: indices.length, candidate: null };
   }
   const report = nominal(lines[indices[0]]);
@@ -495,7 +498,12 @@ async function main() {
       const shard = item.shard;
       const buffered = buffers.get(shard) || "";
       if (buffered.includes("C3_LEXICAL_STAGE_COVERAGE")) {
-        lexicalShards.push(collectNominalLexicalShard({ shard, exitCode: item.exitCode, output: buffered }));
+        try {
+          lexicalShards.push(collectNominalLexicalShard({ shard, exitCode: item.exitCode, output: buffered }));
+        } catch {
+          // Diagnostic-only data may suppress this report, not change the shard verdict.
+          lexicalShards.push({ count: 2, candidate: null });
+        }
       }
       const entry = formatShardLog(item, buffered);
       appendFileSync(logPath, entry);

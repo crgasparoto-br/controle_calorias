@@ -497,4 +497,16 @@ test("nominal lexical evidence requires passing report for one exact shard and s
   assert.equal(emit([success], { ...manifest, checkout: "b".repeat(40) }), null);
   assert.equal(emit([success], { ...manifest, passed: false }), null);
   assert.equal(emit([{ ...success, output: start + markerLine.replace('"reachedTaco":5', '"reachedTaco":6') + finish }]), null);
+  const withReport = value => ({ ...success, output: start + "C3_LEXICAL_STAGE_COVERAGE " + JSON.stringify(value) + finish });
+  assert.doesNotThrow(() => emit([withReport({ ...report, outcomes: [null, ...outcomes.slice(1)] })]));
+  assert.equal(emit([withReport({ ...report, outcomes: [null, ...outcomes.slice(1)] })]), null);
+  const wrongLayout = outcomes.map((row, index) => index === 0
+    ? { ...row, primary: "correctNoMatch", reachedTaco: true } : row);
+  assert.equal(emit([withReport({
+    ...report, outcomes: wrongLayout, reachedTaco: 6,
+    primary: { exact: 2, missedPresent: 3, incompatible: 0, correctNoMatch: 3 },
+  })]), null);
+  assert.equal(emit([{ ...success, output: finish + start + markerLine }]), null);
+  assert.equal(emit([{ ...success, output: success.output + "\nC3_LEXICAL_STAGE_COVERAGE" }]), null);
+
 });
