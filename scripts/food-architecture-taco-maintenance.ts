@@ -1,6 +1,9 @@
 import { createHash } from "node:crypto";
 
-/** One versioned maintenance decision, not an entry point for additional exceptions. */
+/**
+ * docs/design-docs/adr-taco-v1-catalog-maintenance-1502.md.
+ * One versioned maintenance decision, not an entry point for additional exceptions.
+ */
 export const TACO_MAINTENANCE_1502 = {
   path: "server/tacoCatalog.json",
   previous: "70d1775a4e6e9d372a2358aa9fc343a3a947794968a80d0f00839a7240cff910",
