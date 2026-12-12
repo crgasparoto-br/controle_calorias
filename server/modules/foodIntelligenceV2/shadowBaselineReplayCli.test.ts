@@ -18,18 +18,19 @@ const failedTrace = "c7ec7b9c-35bd-44cd-932a-e895e51ec7a2";
 const marker = "synthetic-private-value-do-not-emit";
 const rejected = "shadow-baseline-replay: rejected or unavailable sanitized input";
 
-function run(contents?: string) {
+function run(contents?: string, directoryInput = false) {
   const directory = mkdtempSync(join(tmpdir(), "shadow-replay-cli-"));
   const file = join(directory, "synthetic-private-fixture.json");
   try {
     if (contents !== undefined) writeFileSync(file, contents, "utf8");
     const result = spawnSync(
       process.execPath,
-      ["--import", "tsx", command, file],
+      ["--import", "tsx", command, directoryInput ? directory : file],
       { cwd: root, encoding: "utf8", timeout: 8_000 },
     );
     expect(result.error).toBeUndefined();
     expect(result.signal).toBeNull();
+    expect(result.stdout + result.stderr).not.toContain(directory);
     expect(result.stdout + result.stderr).not.toContain(file);
     expect(result.stdout + result.stderr).not.toContain("synthetic-private-fixture.json");
     return result;
@@ -76,8 +77,25 @@ describe("#1311: process boundary of the offline C4 replay command", () => {
     });
   });
 
+  it("accepts a valid sanitized file exactly at the byte limit", () => {
+    const data = JSON.stringify(observedEvents()).padEnd(8 * 1024 * 1024, " ");
+    const result = run(data);
+    expect(result.status).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(JSON.parse(result.stdout)).toMatchObject({ status: "diagnostic-only", gateAApproved: false });
+  });
+
+  it("rejects a directory with the same sanitized error", () => {
+    const result = run(undefined, true);
+    expect(result.status).toBe(2);
+    expect(result.stdout).toBe("");
+    expect(result.stderr.trim()).toBe(rejected);
+  });
+
   it.each([
     ["missing file", undefined],
+    ["empty file", ""],
+    ["file one byte past the limit", JSON.stringify(observedEvents()).padEnd(8 * 1024 * 1024 + 1, " ")],
     ["malformed JSON", `{"events":[${marker}`],
     ["unrecognized nested content", JSON.stringify({
       ...observedEvents(),
