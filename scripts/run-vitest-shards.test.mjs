@@ -464,3 +464,49 @@ test("A-005: legitimate nonzero delta and multi-label baseline classes still pub
     assert.equal(extractC3Evidence(c3Log(reports)).C3_ITEM30_ROUNDING_CAMPAIGN.selectedTolerance.calories, 0.01);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+import { nominalLexicalEvidence } from "./run-vitest-shards.mjs";
+
+test("nominal lexical evidence requires passing report for one exact shard and source", () => {
+  const file = "server/catalogMatchingStageCoverage.calibration.test.ts";
+  const outcomes = ["c-iogurte-natural", "c-iogurte-morango"].flatMap((caseId, side) =>
+    ["pair", "reverse", "expectedOnly", "incompatibleOnly"].map((layout, index) => ({
+      caseId, layout, primary: index === 3 ? "correctNoMatch" : side === 0 ? "exact" : "missedPresent",
+      reachedTaco: side > 0 || index === 3, final: "exact",
+    })),
+  );
+  const report = {
+    scope: "synthetic-calibration-only", measurements: 8, outcomes, reachedTaco: 5,
+    primary: { exact: 3, missedPresent: 3, incompatible: 0, correctNoMatch: 2 },
+    final: { exact: 8, missedPresent: 0, incompatible: 0, correctNoMatch: 0 },
+  };
+  const start = "stdout | " + file + " > measures lexical coverage independently of TACO fallback\n";
+  const finish = "\n ✓ " + file + " (2 tests) 143ms\n";
+  const markerLine = "C3_LEXICAL_STAGE_COVERAGE " + JSON.stringify(report);
+  const success = { shard: 7, exitCode: 0, output: start + markerLine + finish };
+  const manifest = { head: "a".repeat(40), checkout:"a".repeat(40), run: "23", passed: true };
+  const emit = (shards=[success], identity=manifest) => nominalLexicalEvidence(shards, identity);
+  assert.deepEqual(emit(), { version: 1, scope: "synthetic-lexical-stage-diagnostic",
+    measurements: 8, head: manifest.head, run: "23", spec: file, shard: 7,
+    primary: report.primary, final: report.final, reachedTaco: 5 });
+  assert.equal(emit([{ ...success, exitCode: 1 }]), null);
+  assert.equal(emit([success, { ...success, shard: 8 }]), null);
+  assert.equal(emit([{ ...success, output: start.replace(file, "server/other.test.ts") + markerLine + finish }]), null);
+  assert.equal(emit([{ ...success, output: start + markerLine }]), null);
+  assert.equal(emit([{ ...success, output: start + markerLine + finish.replace("2 tests", "1 test") }]), null);
+  assert.equal(emit([success], { ...manifest, checkout: "b".repeat(40) }), null);
+  assert.equal(emit([success], { ...manifest, passed: false }), null);
+  assert.equal(emit([{ ...success, output: start + markerLine.replace('"reachedTaco":5', '"reachedTaco":6') + finish }]), null);
+  const withReport = value => ({ ...success, output: start + "C3_LEXICAL_STAGE_COVERAGE " + JSON.stringify(value) + finish });
+  assert.doesNotThrow(() => emit([withReport({ ...report, outcomes: [null, ...outcomes.slice(1)] })]));
+  assert.equal(emit([withReport({ ...report, outcomes: [null, ...outcomes.slice(1)] })]), null);
+  const wrongLayout = outcomes.map((row, index) => index === 0
+    ? { ...row, primary: "correctNoMatch", reachedTaco: true } : row);
+  assert.equal(emit([withReport({
+    ...report, outcomes: wrongLayout, reachedTaco: 6,
+    primary: { exact: 2, missedPresent: 3, incompatible: 0, correctNoMatch: 3 },
+  })]), null);
+  assert.equal(emit([{ ...success, output: finish + start + markerLine }]), null);
+  assert.equal(emit([{ ...success, output: success.output + "\nC3_LEXICAL_STAGE_COVERAGE" }]), null);
+
+});
