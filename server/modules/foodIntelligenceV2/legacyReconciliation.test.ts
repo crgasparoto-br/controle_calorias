@@ -86,6 +86,31 @@ describe("B2 reconciliation with governed quarantine", () => {
     expect(r.decisions[1]).toMatchObject({ action: "quarantined", reason: "nutrition_conflict" });
   });
 
+  it("reconcilia cada linha de origem uma vez, inclusive ids iguais em tabelas diferentes", () => {
+    const candidates: LegacyFoodCandidate[] = [
+      { ...base, id: 3, nutritionFingerprint: "macro-divergente" },
+      { ...base, table: "foodCatalog", id: 1, sourceVersion: null },
+      { ...base, id: 2, nutritionFingerprint: "macro-original" },
+      { ...base, nutritionFingerprint: "macro-original" },
+    ];
+    const result = planLegacyKnowledgeReconciliation(candidates, source, now);
+    expect(result.totals).toEqual({
+      input: candidates.length, mapped: 1, merged: 1, quarantined: 2,
+    });
+    const key = (row: LegacyFoodCandidate) => `${row.table}:${row.id}`;
+    expect(result.decisions.map(decision => key(decision.source)).sort())
+      .toEqual(candidates.map(key).sort());
+    const byKey = new Map(result.decisions.map(decision => [key(decision.source), decision]));
+    expect(byKey.get("foods:1")).toMatchObject({ action: "mapped" });
+    expect(byKey.get("foods:2")).toMatchObject({ action: "merged" });
+    expect(byKey.get("foods:3")).toMatchObject({
+      action: "quarantined", reason: "nutrition_conflict",
+    });
+    expect(byKey.get("foodCatalog:1")).toMatchObject({
+      action: "quarantined", reason: "source_untraceable",
+    });
+  });
+
   it("nao reativa linhas legadas aposentadas", () => {
     const r = planLegacyKnowledgeReconciliation([{ ...base, status: "deprecated" }], source, now);
     expect(r.decisions[0]).toMatchObject({ action: "quarantined", reason: "deprecated_source" });
