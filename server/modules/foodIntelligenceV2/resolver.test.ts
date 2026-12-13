@@ -221,6 +221,30 @@ describe("#1305 Food Intelligence V2 — núcleo", () => {
     expect(parseFoodResolutionDecision(decision).ok).toBe(true);
   });
 
+  it.each([false, true])("não escolhe entre duas fatias com pesos distintos por ordem: %s", async reverse => {
+    const [first] = match.portions;
+    const second = { ...first, portionId: 205, grams: 15, sourceId: 206,
+      sourcePortionCode: "slice-205", evidenceId: 207,
+      sourceReference: "https://example.org/portions/205" };
+    const input = buildFoodObservationFixture();
+    const control = await resolveFoodObservation(input, context, fakeStore({ ...match, portions: [second] }));
+    expect(control.status).toBe("resolved");
+    expect(control.quantity).toMatchObject({ grams: 22.5, portionId: 205 });
+
+    const portions = reverse ? [second, first] : [first, second];
+    const decision = await resolveFoodObservation(input, context, fakeStore({ ...match, portions }));
+    expect(decision.status).toBe("partially_resolved");
+    expect(decision.nextAction).toBe("clarify");
+    expect(decision.identity.variantId).toBe(match.variantId);
+    expect(decision.quantity).toMatchObject({ value: 1.5, unit: "fatia", grams: null,
+      portionId: null, portionSnapshot: null });
+    expect(decision.nutrition.consumed).toBeNull();
+    expect(decision.reasonCodes).toContain("quantity_conversion_unproven");
+    expect(decision.evidence.some(item => item.field === "quantity.grams" ||
+      item.field === "quantity.portionId")).toBe(false);
+    expect(parseFoodResolutionDecision(decision).ok).toBe(true);
+  });
+
   it.each(["text", "audio_transcript"] as const)(
     "não mede o 'tiquinho' histórico, mas mantém gramas explícitas na mesma via (%s)",
     async (modality) => {
