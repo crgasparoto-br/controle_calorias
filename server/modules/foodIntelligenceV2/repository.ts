@@ -257,18 +257,25 @@ async function readCurrentProfile(
   return eligible[0];
 }
 
+/** Return only a complete row set within the caller's database read budget. */
+async function readCompleteBoundedRows<T>(
+  rowBudget: number, select: (limit: number) => PromiseLike<T[]>,
+): Promise<T[] | null> {
+  const rows = await select(rowBudget + 1);
+  return rows.length > rowBudget ? null : rows;
+}
+
 async function portionsFor(
   db: V2Database, variantId: number, familyId: number, request: FoodKnowledgeRequest,
   familyScope: "global" | "user" | null,
   validity: ValidityTracker,
 ): Promise<GovernedFoodMatch["portions"]> {
-  const maxPortionRows = 50;
-  const rows = await db.select().from(foodPortions)
+  // The existing 50-row database budget is not a serving or nutritional value.
+  const rows = await readCompleteBoundedRows(50, limit => db.select().from(foodPortions)
     .where(eq(foodPortions.foodVariantId, variantId))
-    .limit(maxPortionRows + 1);
-  // A bounded, incomplete read cannot prove that an eligible measure is unique.
-  // Keep identity and profile evidence, but do not offer a conversion from this subset.
-  if (rows.length > maxPortionRows) return [];
+    .limit(limit));
+  // Keep proven identity and profile, but never convert from an incomplete row set.
+  if (rows === null) return [];
   const result: GovernedFoodPortion[] = [];
   for (const portion of rows) {
     validity.includeFutureStart(portion.validFrom);
