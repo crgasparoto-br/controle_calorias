@@ -297,7 +297,9 @@ function hasExactConfidenceScope(scope: string): boolean {
     if (!field.startsWith(prefix)) return false;
     const value = field.slice(prefix.length);
     // Scope identifies one source and one field, not a list or a nested pair.
-    return value.length > 0 && value === value.trim() && !/[=\p{Cc}\p{Zl}\p{Zp}]/u.test(value);
+    return value.length > 0 && value === value.trim() &&
+      !/^(?:all|global)$/i.test(value) &&
+      !/[=*,|\p{Cc}\p{Zl}\p{Zp}]/u.test(value);
   });
 }
 
