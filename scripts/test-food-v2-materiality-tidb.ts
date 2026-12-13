@@ -21,7 +21,7 @@ export function materialitySnapshotQuery(foodId:number, attributeId:number) {
   const hasOverride = exists(qb.select({foodId:overrides.foodId}).from(overrides).where(and(
     eq(overrides.foodId,foods.id), eq(overrides.attributeId,attributes.id), eq(overrides.status,"active"),
   )));
-  return qb.select({
+  const compiled = qb.select({
     attributeId:attributes.id, rowId:materiality.id, foodId:materiality.foodId,
     currentSlot:materiality.currentSlot, status:materiality.status, materiality:materiality.materiality,
     derivation:materiality.derivation, evidenceId:materiality.evidenceId,
@@ -31,7 +31,10 @@ export function materialitySnapshotQuery(foodId:number, attributeId:number) {
   )).leftJoin(materiality, and(
     eq(materiality.foodId,foods.id), eq(materiality.attributeId,attributes.id), eq(materiality.currentSlot,1),
   )).where(and(eq(attributes.id,attributeId),eq(attributes.status,"active"),eq(attributes.isIndexed,1)))
-    .orderBy(materiality.id).limit(2);
+    .orderBy(materiality.id).toSQL();
+  // TiDB v8.5.1 rejected the prepared LIMIT parameter. The bound is a
+  // fixed SQL literal, never input; all lookup values remain parameters.
+  return { sql: compiled.sql + " limit 2", params: compiled.params };
 }
 export function decodeOverrideFlag(value:unknown):boolean|null {
   // EXISTS can arrive as numeric/boolean representation; do not coerce truthiness.
@@ -65,7 +68,7 @@ export async function probeMaterialityRead(
   const addFood = (code: string, scope: "global"|"user"|null, owner: number|null) =>
     insert("INSERT INTO foods (name,normalized_name,scope,owner_user_id,calories_kcal_per_100g,protein_grams_per_100g,carbs_grams_per_100g,fat_grams_per_100g) VALUES (?,?, ?,?,1,0,0,0)", [code,code,scope,owner]);
   const select = async (foodId: number, attrId: number) => {
-    const { sql, params } = materialitySnapshotQuery(foodId, attrId).toSQL();
+    const { sql, params } = materialitySnapshotQuery(foodId, attrId);
     const [rows] = await connection.execute<RowDataPacket[]>({sql, rowsAsArray:true}, params);
     return rows.map(row => [row[1],row[6],decodeOverrideFlag(row[10])]);
   };
