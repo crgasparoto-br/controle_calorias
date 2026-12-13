@@ -428,6 +428,42 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     expect(await f.readAlias()).toMatchObject({ status: "revoked", currentSlot: null });
   });
 
+  it("#1309 reentrega só o recibo exato após expirar a confirmação original", async () => {
+    const f = await seed("expired-revocation-receipt");
+    const warm = createPool({ uri: databaseUrl!, connectionLimit: 1, timezone: "Z" });
+    const cold = createPool({ uri: databaseUrl!, connectionLimit: 1, timezone: "Z" });
+    try {
+      const [[warmSession]] = await warm.query<RowDataPacket[]>("SELECT CONNECTION_ID() AS id");
+      const original = await f.revoke(owner, f.issuer, drizzle(warm))(f.input);
+      expect(original).toMatchObject({ kind: "revoked" });
+      const revokedRow = await f.readAlias();
+      expect(revokedRow).toMatchObject({ status: "revoked", currentSlot: null });
+
+      // Change only the synthetic proof's expiry; the stored request remains untouched.
+      const proof = await f.readProof();
+      const expiry = new Date(proof.capturedAt.getTime() + 1000);
+      const [expired] = await db.update(foodEvidence).set({ retentionUntil: expiry })
+        .where(and(eq(foodEvidence.id, f.input.confirmationId), eq(foodEvidence.ownerUserId, owner)));
+      expect(expired.affectedRows).toBe(1);
+      expect((await f.readProof()).retentionUntil).toEqual(expiry);
+      expect(expiry.getTime()).toBeLessThan(Date.now());
+
+      const [[coldSession]] = await cold.query<RowDataPacket[]>("SELECT CONNECTION_ID() AS id");
+      expect(String(coldSession.id)).toMatch(/^[1-9][0-9]*$/);
+      expect(String(coldSession.id)).not.toBe(String(warmSession.id));
+      const noNewAuthority = vi.fn(async () => null);
+      const coldDb = drizzle(cold);
+      const replay = f.revoke(owner, noNewAuthority, coldDb);
+      expect(await replay(f.input)).toEqual(original);
+      expect(await replay({ ...f.input, requestKey: "another_revocation_request" })).toEqual(denied);
+      expect(await f.revoke(other, noNewAuthority, coldDb)(f.input)).toEqual(denied);
+      expect(noNewAuthority).not.toHaveBeenCalled();
+      expect(await f.readAlias()).toEqual(revokedRow);
+    } finally {
+      await Promise.all([warm.end(), cold.end()]);
+    }
+  });
+
   it("erro SQL após o CAS desfaz status, slot e recibo juntos", async () => {
     const f = await seed("rollback");
     const row = await f.readAlias();
