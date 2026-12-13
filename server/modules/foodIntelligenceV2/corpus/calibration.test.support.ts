@@ -289,6 +289,18 @@ function assertCandidate(candidate: CalibrationCandidate, unit: CalibrationUnit)
   }
 }
 
+function hasExactConfidenceScope(scope: string): boolean {
+  const fields = scope.split(";");
+  if (fields.length !== 2) return false;
+  return ["source=", "field="].every((prefix, index) => {
+    const field = fields[index];
+    if (!field.startsWith(prefix)) return false;
+    const value = field.slice(prefix.length);
+    // Scope identifies one source and one field, not a list or a nested pair.
+    return value.length > 0 && value === value.trim() && !/[=\p{Cc}\p{Zl}\p{Zp}]/u.test(value);
+  });
+}
+
 export function verifyCalibrationPlan(plan: CalibrationPlan): void {
   if (!plan.id?.trim() || !plan.owner?.trim() || !plan.reference?.trim() ||
       !plan.resolverId?.trim() || !plan.corpusVersion?.trim() ||
@@ -301,7 +313,7 @@ export function verifyCalibrationPlan(plan: CalibrationPlan): void {
   validDate(plan.preRegisteredAt);
   verifyCalibrationPartitions(plan.partitionManifest, plan.corpusVersion);
   if (plan.parameter === "confidence:source-field" &&
-      !/source=[^;]+;field=[^;]+/.test(plan.scope)) {
+      !hasExactConfidenceScope(plan.scope)) {
     throw new Error("calibration: confidence requires explicit source and field");
   }
   if (plan.parameter.startsWith("materiality:") && !/family=[^;]+/.test(plan.scope)) {

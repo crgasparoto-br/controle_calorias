@@ -163,6 +163,30 @@ describe("#1306 C3: pre-registration and offline calibration", () => {
     expect(() => verifyCalibrationPlan({ ...plan, parameter: "not-existent" as CalibrationPlan["parameter"] })).toThrow();
   });
 
+  it.each([
+    "source=label;field=protein",
+    "source=official database;field=calories",
+  ])("accepts one explicit confidence source and one field: %j", scope => {
+    expect(() => verifyCalibrationPlan({
+      ...parameterPlan(), parameter: "confidence:source-field", scope,
+    })).not.toThrow();
+  });
+
+  it.each([
+    "subsource=label;field=protein",
+    "source=label;field=protein;field=fat",
+    "source=label;field=protein;source=database",
+    "source=label;field= ",
+    "source= ;field=protein",
+    "source=label;field=protein\nfat",
+    "source=label;field=protein=calories",
+    "source=label;",
+  ])("rejects confidence scope without exactly one explicit source and field: %j", scope => {
+    expect(() => verifyCalibrationPlan({
+      ...parameterPlan(), parameter: "confidence:source-field", scope,
+    })).toThrow("calibration: confidence requires explicit source and field");
+  });
+
   it("validates units independently, not with one generic numeric threshold", () => {
     const plan = parameterPlan();
     const change = (parameter: CalibrationPlan["parameter"], value: string | number) => ({
@@ -171,7 +195,9 @@ describe("#1306 C3: pre-registration and offline calibration", () => {
     expect(() => verifyCalibrationPlan(change("search:candidate-limit", 1.5))).toThrow();
     expect(() => verifyCalibrationPlan(change("search:semantic-similarity", 1.5))).toThrow();
     expect(() => verifyCalibrationPlan(change("search:top-margin", -1))).toThrow();
-    expect(() => verifyCalibrationPlan(change("confidence:source-field", 1.01))).toThrow();
+    expect(() => verifyCalibrationPlan({
+      ...change("confidence:source-field", 1.01), scope: "source=label;field=protein",
+    })).toThrow("calibration: probability outside [0,1]");
     expect(() => verifyCalibrationPlan(change("materiality:profile-macros", -0.01))).toThrow();
     expect(() => verifyCalibrationPlan(change("search:text-algorithm", 0.5))).toThrow();
     expect(() => verifyCalibrationPlan({
