@@ -620,6 +620,9 @@ try {
   if (mode === "upgrade") {
     await slotFixtures.verifyCurrentRotation();
     await testReviewDeadlineRoundTrip(fixture);
+    const { tsImport } = await import("tsx/esm/api");
+    const { probeMaterialityRead } = await tsImport("./test-food-v2-materiality-tidb.ts", import.meta.url);
+    await probeMaterialityRead(connection, fixture, process.env);
     const queueSnapshot = await probeSnapshot(process.env, uri =>
       mysql.createConnection({ uri, multipleStatements: false, connectTimeout: 5000 })
     );
