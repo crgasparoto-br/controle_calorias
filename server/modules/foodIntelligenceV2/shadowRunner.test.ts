@@ -657,6 +657,40 @@ describe("#1307 read-only V1/V2 shadow execution", () => {
     }
   });
 
+  it("#1311 isolates a second observation while the first gate awaits denial", async () => {
+    const f = fixture();
+    const firstInput = { text: "100 g de arroz" };
+    const secondInput = { text: "100 g de banana" };
+    const secondTrace = "c7ec7b9c-35bd-44cd-932a-e895e51ec7a2";
+    const firstV1 = baseV1();
+    const secondV1 = baseV1();
+    f.runV1.mockResolvedValueOnce(firstV1).mockResolvedValueOnce(secondV1);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    f.verifyGateA.mockImplementationOnce(async () => {
+      await pending;
+      throw new Error("synthetic gate rejection");
+    });
+
+    try {
+      expect(await runMealWithFoodV2Shadow(firstInput, f.deps)).toBe(firstV1);
+      await vi.waitFor(() => expect(f.verifyGateA).toHaveBeenCalledOnce());
+      expect(f.emit).not.toHaveBeenCalled();
+      expect(await runMealWithFoodV2Shadow(secondInput, { ...f.deps, traceId: secondTrace }))
+        .toBe(secondV1);
+      await vi.waitFor(() => expect(f.emit).toHaveBeenCalledOnce());
+      expect(f.emit.mock.calls[0][0].traceId).toBe(secondTrace);
+      expect(f.verifyGateA).toHaveBeenCalledTimes(2);
+      expect(f.trackShadowTask).toHaveBeenCalledTimes(2);
+    } finally {
+      release();
+      await f.waitForShadow();
+    }
+    expect(f.emit).toHaveBeenCalledOnce();
+    expect(f.stagePendingEvidence).not.toHaveBeenCalled();
+    expect(f.runV1.mock.calls).toEqual([[firstInput], [secondInput]]);
+  });
+
   it("returns V1 before a pending Gate A, resolver lookup, or telemetry sink", async () => {
     for (const pendingStage of ["gate", "lookup", "sink"] as const) {
       const f = fixture();
