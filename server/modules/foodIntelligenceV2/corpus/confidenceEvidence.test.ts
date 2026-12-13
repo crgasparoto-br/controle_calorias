@@ -46,3 +46,24 @@ describe("confidence evidence diagnostic", () => {
       .toThrow("incomplete or noncanonical identity");
   });
 });
+
+it("preserves the full output identity and binds each status to its own scope", () => {
+  const otherCase = { ...score, caseId: "case-b" };
+  const otherField = { ...score, field: "nutrition.energy" };
+  const otherSource = { ...label, sourceId: "source-b", verdict: "correct" as const };
+  const otherRevision = { ...label, sourceRevision: "edition-b" };
+
+  // Literal output keys are independent of the diagnostic's key construction.
+  const expected = [
+    { scope: '["case-a","identity.code","source-a","edition-a"]', status: "paired_incorrect" },
+    { scope: '["case-a","identity.code","source-a","edition-b"]', status: "score_unavailable" },
+    { scope: '["case-a","identity.code","source-b","edition-a"]', status: "score_unavailable" },
+    { scope: '["case-a","nutrition.energy","source-a","edition-a"]', status: "unadjudicated" },
+    { scope: '["case-b","identity.code","source-a","edition-a"]', status: "unadjudicated" },
+  ];
+
+  expect(diagnoseConfidenceEvidence([otherCase, score, otherField], [otherSource, otherRevision, label]))
+    .toEqual(expected);
+  expect(diagnoseConfidenceEvidence([otherField, score, otherCase], [label, otherRevision, otherSource]))
+    .toEqual(expected);
+});
