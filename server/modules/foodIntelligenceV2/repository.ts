@@ -262,9 +262,13 @@ async function portionsFor(
   familyScope: "global" | "user" | null,
   validity: ValidityTracker,
 ): Promise<GovernedFoodMatch["portions"]> {
+  const maxPortionRows = 50;
   const rows = await db.select().from(foodPortions)
     .where(eq(foodPortions.foodVariantId, variantId))
-    .limit(50);
+    .limit(maxPortionRows + 1);
+  // A bounded, incomplete read cannot prove that an eligible measure is unique.
+  // Keep identity and profile evidence, but do not offer a conversion from this subset.
+  if (rows.length > maxPortionRows) return [];
   const result: GovernedFoodPortion[] = [];
   for (const portion of rows) {
     validity.includeFutureStart(portion.validFrom);
