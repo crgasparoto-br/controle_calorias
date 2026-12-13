@@ -52,7 +52,7 @@ function observation(foodName: string | null = "pao", brand: string | null = nul
 }
 
 type Mode = "brand" | "barcode" | "personal_alias" | "global_alias" | "generic_family";
-type SqlPage = unknown[] | ((query: ReturnType<MySqlDialect["sqlToQuery"]>) => unknown[]);
+type SqlPage = unknown[] | ((query: ReturnType<MySqlDialect["sqlToQuery"]>, limit: number) => unknown[]);
 function installKnowledge(
   mode: Mode,
   invalid?: "brand" | "barcode" | "source" | "commercial_profile",
@@ -109,11 +109,11 @@ function installPages(pages: SqlPage[]) {
     return {
       from() { return this; }, innerJoin() { return this; }, leftJoin() { return this; },
       where,
-      limit: vi.fn(async () => {
+      limit: vi.fn(async (limit: number) => {
         if (!pages.length) throw new Error("Unexpected governed query");
         const page = pages.shift();
         return typeof page === "function"
-          ? page(new MySqlDialect().sqlToQuery(where.mock.calls[0][0]))
+          ? page(new MySqlDialect().sqlToQuery(where.mock.calls[0][0]), limit)
           : page;
       }),
     };
@@ -384,6 +384,7 @@ function installPortionKnowledge(options: {
   variantId?: number; name?: string; grams?: number; portionStatus?: string;
   portionVersion?: string; sourceVersion?: string; sourceRevoked?: boolean;
   updatedAt?: Date; portionExists?: boolean; measureKind?: "exact" | "usual_average";
+  portionPage?: "conflict-first" | "conflict-last" | "unique-at-limit";
 } = {}) {
   const id = options.variantId ?? 22;
   const name = options.name ?? "Pao de forma";
@@ -398,13 +399,22 @@ function installPortionKnowledge(options: {
     sourceId: 19, sourceVersion: options.portionVersion ?? "portion-v1",
     sourcePortionCode: "SLICE-31", validFrom: null, validTo: null,
     updatedAt: options.updatedAt ?? now };
+  const rejected = Array.from({ length: 49 }, (_, i) => ({
+    ...portion, id: 100 + i, label: `old serving ${i}`, normalizedLabel: `old serving ${i}`,
+    status: "rejected",
+  }));
+  const conflicting = { ...portion, id: 32, label: "thicker slice", normalizedLabel: "thicker slice", grams: 45 };
+  const rows = options.portionPage === "conflict-first" ? [conflicting, ...rejected, portion]
+    : options.portionPage === "conflict-last" ? [portion, ...rejected, conflicting]
+      : options.portionPage === "unique-at-limit" ? [portion, ...rejected] : [portion];
+  const portionApproval = [{ source: portionSource, grant: { ...grant, sourceVersion: portionSource.version,
+    status: options.sourceRevoked ? "revoked" : "approved",
+    revokedAt: options.sourceRevoked ? now : null } }];
   return installPages([
     [], [{ id }], [], [], [row],
     [{ ...profile, foodVariantSourceId: null, caloriesKcal: 100 }], [{ source, grant }],
-    options.portionExists === false ? [] : [portion],
-    [{ source: portionSource, grant: { ...grant, sourceVersion: portionSource.version,
-      status: options.sourceRevoked ? "revoked" : "approved",
-      revokedAt: options.sourceRevoked ? now : null } }],
+    options.portionExists === false ? [] : (_query, limit) => rows.slice(0, limit),
+    portionApproval, portionApproval,
   ]);
 }
 
@@ -427,6 +437,39 @@ function fromNextTurn(value: FoodObservation): FoodObservation {
 }
 
 describe("F-1305-001/002: variant-bound portions through the actual repository", () => {
+  it.each(["conflict-first", "conflict-last"] as const)(
+    "does not infer a serving weight from a truncated repository result (%s)", async portionPage => {
+      installPortionKnowledge({ portionPage });
+      const decision = await resolveFoodObservation(sliceObservation(), context, createFoodV2KnowledgeRepository());
+      expect(decision).toMatchObject({
+        status: "partially_resolved", nextAction: "clarify", identity: { variantId: 22 },
+        quantity: { value: 1, unit: "fatia", grams: null, portionId: null, portionSnapshot: null },
+        nutrition: { consumed: null },
+      });
+      expect(parseFoodResolutionDecision(decision).ok).toBe(true);
+    }
+  );
+
+  it("converts a unique eligible portion when exactly 50 rows exist", async () => {
+    installPortionKnowledge({ portionPage: "unique-at-limit" });
+    const decision = await resolveFoodObservation(sliceObservation(), context, createFoodV2KnowledgeRepository());
+    expect(decision).toMatchObject({
+      status: "resolved", nextAction: "propose", identity: { variantId: 22 },
+      quantity: { value: 1, unit: "fatia", grams: 20, portionId: 31 },
+      nutrition: { consumed: { calories: 20 } },
+    });
+  });
+
+  it("keeps explicitly measured grams and governed nutrition during repository overflow", async () => {
+    installPortionKnowledge({ portionPage: "conflict-last" });
+    const decision = await resolveFoodObservation(observation("Pao de forma"), context, createFoodV2KnowledgeRepository());
+    expect(decision).toMatchObject({
+      status: "resolved", nextAction: "propose", identity: { variantId: 22 },
+      quantity: { value: 30, unit: "g", grams: 30, portionId: null, portionSnapshot: null },
+      nutrition: { consumed: { calories: 30 } },
+    });
+  });
+
   it.each([false, true])("replaces 20g with the new variant's 45g; omitted count=%s", async omitted => {
     installPortionKnowledge();
     const store = createFoodV2KnowledgeRepository();
@@ -675,7 +718,7 @@ describe("F-1305-006: correção de usuário atravessa a leitura SQL governada",
     const select = vi.fn(() => ({
       from() { return this; }, innerJoin() { return this; }, leftJoin() { return this; },
       where() { return this; },
-      limit: vi.fn(async () => {
+      limit: vi.fn(async (limit: number) => {
         if (!pages.length) throw new Error("Unexpected governed read");
         return pages.shift();
       }),
