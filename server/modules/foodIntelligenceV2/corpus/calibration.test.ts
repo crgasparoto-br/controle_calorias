@@ -166,6 +166,7 @@ describe("#1306 C3: pre-registration and offline calibration", () => {
   it.each([
     "source=label;field=protein",
     "source=official database;field=calories",
+    "source=label v2/2026;field=total_sugars",
   ])("accepts one explicit confidence source and one field: %j", scope => {
     expect(() => verifyCalibrationPlan({
       ...parameterPlan(), parameter: "confidence:source-field", scope,
@@ -181,6 +182,14 @@ describe("#1306 C3: pre-registration and offline calibration", () => {
     "source=label;field=protein\nfat",
     "source=label;field=protein=calories",
     "source=label;",
+    "source=*;field=protein",
+    "source=label;field=*",
+    "source=label-*;field=protein",
+    "source=ALL;field=calories",
+    "source=label;field=global",
+    "source=label/database;field=protein|fat",
+    "source=label,database;field=protein",
+    "source=label;field=protein,fat",
   ])("rejects confidence scope without exactly one explicit source and field: %j", scope => {
     expect(() => verifyCalibrationPlan({
       ...parameterPlan(), parameter: "confidence:source-field", scope,
