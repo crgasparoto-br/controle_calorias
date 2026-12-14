@@ -54,3 +54,26 @@ export function diagnoseConfidenceEvidence(
     return { scope, status };
   });
 }
+
+// Test-only projection over a caller-supplied, frozen universe. It never decides eligibility.
+export function diagnoseEligibleConfidenceEvidence(
+  eligible: readonly ConfidenceScope[] | null,
+  scores: readonly ScoreSample[],
+  adjudicatedLabels: readonly FieldLabel[],
+) {
+  if (eligible === null) return { kind: "unavailable" as const, rows: null };
+  const universe = indexByScope(eligible);
+  if (universe.duplicates.size) throw new Error("confidence evidence: duplicate eligibility scope");
+  const observed = new Map(diagnoseConfidenceEvidence(scores, adjudicatedLabels).map(row => [row.scope, row.status]));
+  for (const [scope, status] of observed) {
+    if (!universe.rows.has(scope)) throw new Error("confidence evidence: scope outside eligibility universe");
+    if (status === "duplicate") throw new Error("confidence evidence: duplicate observation");
+  }
+  return {
+    kind: "available" as const,
+    rows: [...universe.rows.keys()].sort().map(scope => ({
+      scope,
+      status: observed.get(scope) ?? ("both_unavailable" as const),
+    })),
+  };
+}
