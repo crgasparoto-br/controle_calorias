@@ -20,7 +20,7 @@ const match: GovernedFoodMatch = {
 };
 
 function fixture() {
-  const local = vi.fn(async () => ({ kind: "miss", reason: "not_found" } as const));
+  const local = vi.fn<FoodKnowledgeStore["readLocal"]>(async () => ({ kind: "miss", reason: "not_found" }));
   const pending = vi.fn(async (_request: FoodKnowledgeRequest) => null as any);
   const stage = vi.fn(async () => false);
   const store: FoodKnowledgeStore = {
@@ -48,6 +48,35 @@ describe("B2 — porta governada e cache-through", () => {
     const external = vi.fn();
     const result = await readThroughGovernedKnowledge(base, f.store, external);
     expect(result).toMatchObject({ kind: "provisional", persisted: true, origin: "external" });
+    expect(external).not.toHaveBeenCalled();
+    expect(f.stage).not.toHaveBeenCalled();
+  });
+
+  it("#1309: mesma consulta com cache externo antes e depois da perda da confirmação pessoal", async () => {
+    const f = fixture();
+    const personal = { ...match, matchingEvidence: "personal_alias" } satisfies GovernedFoodMatch;
+    const cached = {
+      sourceId: 9, sourceReference: "https://example.org/independent-food",
+      nutrition: { ...nutrition, caloriesKcal: 80 },
+      identity: { name: base.normalizedName },
+    };
+    f.pending.mockResolvedValue(cached);
+    const external = vi.fn();
+    const provisional = {
+      kind: "provisional", origin: "external", persisted: true,
+      sourceId: cached.sourceId, sourceReference: cached.sourceReference, nutrition: cached.nutrition,
+    };
+    const read = () => readThroughGovernedKnowledge(base, f.store, external);
+
+    expect(await read()).toEqual(provisional);
+    f.local.mockResolvedValueOnce(personal);
+    expect(await read()).toEqual(personal);
+    expect(f.pending).toHaveBeenCalledTimes(1);
+
+    // The authoritative store no longer returns the alias for the same request.
+    expect(await read()).toEqual(provisional);
+    expect(f.local.mock.calls).toEqual([[base], [base], [base]]);
+    expect(f.pending.mock.calls).toEqual([[base], [base]]);
     expect(external).not.toHaveBeenCalled();
     expect(f.stage).not.toHaveBeenCalled();
   });
