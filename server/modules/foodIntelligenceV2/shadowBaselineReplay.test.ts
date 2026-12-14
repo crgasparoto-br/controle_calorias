@@ -671,6 +671,44 @@ describe("#1307 / A-004: bounded C4 baseline diagnostics, never operational appr
     expect(report.baseline).toMatchObject({ verifiedAccuracy: null, rolloutEligible: false });
   });
 
+  it("#1311 retains a slow failed attempt without counting a stage that never ran", () => {
+    const completed = event({ languageMs: 5, resolverMs: 7, totalMs: 22 });
+    const v1 = buildV1HistoricalSnapshotFixture();
+    const failedAfterLanguage = buildFoodShadowEvent({
+      traceId: "776cf211-54bf-4c5d-a300-0346969e71bf",
+      modality: "text", entrypoint: "web", scenarioClass: "generic", v1, v1Failure: null,
+      v2: null, observations: [buildFoodObservationFixture()], failure: "resolver_unavailable",
+      timings: { v1Ms: 10, languageMs: 15, resolverMs: 70, totalMs: 95 },
+    });
+    const failedBeforeLanguage = buildFoodShadowEvent({
+      traceId: "6e190772-f12d-47bd-b9cd-ac6858652487",
+      modality: "text", entrypoint: "web", scenarioClass: "generic", v1, v1Failure: null,
+      v2: null, observations: [], failure: "evidence_unavailable",
+      timings: { v1Ms: 10, languageMs: 0, resolverMs: 0, totalMs: 10 },
+    });
+    const other = event({
+      traceId: "707cab10-43a3-4589-8aa9-6a298bd668a7",
+      modality: "image", languageMs: 30, resolverMs: 200, totalMs: 240,
+    });
+
+    const report = replaySanitizedFoodShadowEvents(envelope(failedBeforeLanguage, other, completed, failedAfterLanguage));
+    expect(report.baseline.segments).toHaveLength(2);
+    expect(report.baseline.segments.find(row => row.modality === "text")).toMatchObject({
+      runs: 3, compared: 1, failed: 2,
+      languageLatencySamples: 2, languageLatencyP50Ms: 5, languageLatencyP95Ms: 15,
+      resolverLatencySamples: 2, resolverLatencyP50Ms: 7, resolverLatencyP95Ms: 70,
+      shadowCompletionP95Ms: 95,
+    });
+    expect(report.baseline.segments.find(row => row.modality === "image")).toMatchObject({
+      runs: 1, compared: 1, failed: 0,
+      resolverLatencySamples: 1, resolverLatencyP95Ms: 200,
+    });
+    expect(report).toMatchObject({
+      status: "diagnostic-only", gateAApproved: false, sampleProvenanceVerified: false,
+      baseline: { rolloutEligible: false, verifiedAccuracy: null },
+    });
+  });
+
   it("A-018 requires exactly one observed S1/S2/S3 stage per completed V2 decision", () => {
     const observed = event();
     expect(observed.v2Stages).toEqual({ s1: 1, s2: 0, s3: 0 });
