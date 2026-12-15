@@ -19,3 +19,34 @@ test("refuses duplicate eligibility",()=>assert.throws(()=>diagnostic([A,A],[],[
 test("refuses duplicate observations",()=>assert.throws(()=>diagnostic([A],[score,score],[]),/duplicate observation/));
 test("report order does not depend on input order",()=>assert.deepEqual(diagnostic([A,B],[score],[label]),diagnostic([B,A],[score],[label])));
 test("existing diagnostic still uses only observed scopes",()=>assert.equal(baseline([score],[label]).length,1));
+
+test("#1306 separates absent and inconclusive reviews without changing pairing", () => {
+  const D = { ...A, caseId: "D" };
+  const E = { ...A, caseId: "E" };
+  const F = { ...A, caseId: "F" };
+  const result = diagnostic(
+    [F, C, B, A, E, D],
+    [score, { ...B, score: 0 }, { ...E, score: 0.95 }],
+    [
+      { ...B, verdict: "unresolved" },
+      { ...C, verdict: "unresolved" },
+      { ...D, verdict: "incorrect" },
+      { ...E, verdict: "correct" },
+    ],
+  );
+  assert.deepEqual(result.rows, [
+    { scope: '["A","energy","S","v1"]', status: "unadjudicated", labelState: "absent" },
+    { scope: '["B","energy","S","v1"]', status: "unadjudicated", labelState: "unresolved" },
+    { scope: '["C","energy","S","v1"]', status: "unadjudicated", labelState: "unresolved" },
+    { scope: '["D","energy","S","v1"]', status: "score_unavailable", labelState: "adjudicated" },
+    { scope: '["E","energy","S","v1"]', status: "paired_correct", labelState: "adjudicated" },
+    { scope: '["F","energy","S","v1"]', status: "both_unavailable", labelState: "absent" },
+  ]);
+});
+
+test("#1306 does not treat an invalid review as absent, inconclusive or adjudicated", () => {
+  const invalid = { ...A, verdict: "approved" as unknown as "correct" };
+  assert.deepEqual(diagnostic([A], [score], [invalid]).rows, [
+    { scope: '["A","energy","S","v1"]', status: "unadjudicated", labelState: "invalid" },
+  ]);
+});

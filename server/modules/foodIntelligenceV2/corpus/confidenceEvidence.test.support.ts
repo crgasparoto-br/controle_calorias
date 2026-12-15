@@ -69,11 +69,17 @@ export function diagnoseEligibleConfidenceEvidence(
     if (!universe.rows.has(scope)) throw new Error("confidence evidence: scope outside eligibility universe");
     if (status === "duplicate") throw new Error("confidence evidence: duplicate observation");
   }
+  // Review state is independent of score availability and does not expose the verdict.
+  const labels = indexByScope(adjudicatedLabels).rows;
   return {
     kind: "available" as const,
-    rows: [...universe.rows.keys()].sort().map(scope => ({
-      scope,
-      status: observed.get(scope) ?? ("both_unavailable" as const),
-    })),
+    rows: [...universe.rows.keys()].sort().map(scope => {
+      const label = labels.get(scope);
+      const labelState = label === undefined ? "absent"
+        : label.verdict === "unresolved" ? "unresolved"
+        : label.verdict === "correct" || label.verdict === "incorrect" ? "adjudicated"
+        : "invalid";
+      return { scope, status: observed.get(scope) ?? ("both_unavailable" as const), labelState };
+    }),
   };
 }
