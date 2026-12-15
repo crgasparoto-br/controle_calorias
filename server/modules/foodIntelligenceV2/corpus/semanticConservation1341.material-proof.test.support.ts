@@ -10,7 +10,7 @@ import {
   type FoodMaterialObservation, type FoodMaterialClarificationObservation,
 } from "../schemas";
 import { evaluateMaterialPair, type MaterialTuple } from "./semanticConservation1341.material-pair.test.support";
-import { hasSourceUtf16Boundary } from "./semanticConservation1341.reserved.test.support";
+import { hasSourceUtf16Boundary } from "./sourceUtf16Boundary";
 
 const profile = "r3-material-proof-v1";
 const successor = "r3-material-proof-v2";
