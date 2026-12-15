@@ -6,6 +6,7 @@
  */
 import { createHash } from "node:crypto";
 import { hasSourceUtf16Boundary } from "./sourceUtf16Boundary";
+export { hasSourceUtf16Boundary };
 import { z } from "zod";
 import type { FoodMaterialLanguageResult } from "../linguisticComprehension";
 import { foodAnchorSchema, opaqueId, type FoodAnchor } from "../schemaShared";
