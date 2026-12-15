@@ -5,6 +5,8 @@
  * This module never loads labels before checking the pinned output receipt.
  */
 import { createHash } from "node:crypto";
+import { hasSourceUtf16Boundary } from "./sourceUtf16Boundary";
+export { hasSourceUtf16Boundary };
 import { z } from "zod";
 import type { FoodMaterialLanguageResult } from "../linguisticComprehension";
 import { foodAnchorSchema, opaqueId, type FoodAnchor } from "../schemaShared";
@@ -287,10 +289,6 @@ export function verifiedR3NegationStudyInputs(config: NegationPinnedInputs) {
     lexiconRevision: manifest.lexiconRevision,
     inputs: inputs.map(({ id, text, modality }) => ({ id, rawText: text, modality, sourceRef: "c1b:" + id })),
   };
-}
-
-export function hasSourceUtf16Boundary(text: string, at: number): boolean {
-  return !(/[\uD800-\uDBFF]/u.test(text[at - 1] ?? "") && /[\uDC00-\uDFFF]/u.test(text[at] ?? ""));
 }
 
 export function evaluatePinnedR3NegationCapture<T extends { rows: { id: string }[] }>(
