@@ -7460,19 +7460,6 @@
     "source": "taco"
   },
   {
-    "slug": "taco-maria-mole",
-    "name": "Maria mole",
-    "aliases": [],
-    "servingLabel": "100 g",
-    "gramsPerServing": 100,
-    "calories": 256.58,
-    "protein": 9.63,
-    "carbs": 2.43,
-    "fat": 23.44,
-    "fiber": 0.0,
-    "source": "taco"
-  },
-  {
     "slug": "taco-queijo-ricota",
     "name": "Queijo, ricota",
     "aliases": [

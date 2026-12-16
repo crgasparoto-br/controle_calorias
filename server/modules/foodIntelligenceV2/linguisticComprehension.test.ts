@@ -51,6 +51,34 @@ describe("Camada de Compreensão Linguística #1304", () => {
     expect([a, b, c].every(item => item.identityHints.foodName === "mortadela")).toBe(true);
   });
 
+  it.each(["text", "audio_transcript"] as const)(
+    "#1313 preserva entrada informal histórica e quantidade com proveniência (%s)",
+    async modality => {
+      // Public fixture from informalLanguageNormalizer.test.ts. This checks
+      // V2's own observation, not equivalence to the legacy routerText.
+      const sourceRef = `synthetic:1313:informal:${modality}`;
+      const origin = modality === "text" ? "text" : "transcription";
+      for (const [rawText, quantity] of [
+        ["2 fatia pao c queijo", 2],
+        ["3 fatia pao c queijo", 3],
+      ] as const) {
+        const observations = await analyze(rawText, [], { modality, sourceRef });
+        expect(observations).toHaveLength(1);
+        const [observation] = observations;
+        const span = { start: 0, end: rawText.length };
+        expect(observation).toMatchObject({
+          rawInput: rawText, modality,
+          surfaceSpan: { sourceRef, span },
+          quantityHints: { value: quantity, unit: "fatia" },
+        });
+        expect(observation.evidence.filter(item => item.field === "quantity.value"))
+          .toEqual([expect.objectContaining({
+            value: quantity, origin, anchor: expect.objectContaining({ sourceRef, span }),
+          })]);
+      }
+    },
+  );
+
   it("preserva o mesmo alimento quando a operação canônica muda de posição", async () => {
     const phrases = [
       "Adicionar ao café da manhã 1,5 fatias de mortadela",
@@ -635,6 +663,52 @@ describe("Camada de Compreensão Linguística #1304", () => {
     await comprehendFoodLanguage({ ...base, rawText: "2 ovos" }, store(), interpreter);
     expect(interpreter).not.toHaveBeenCalled();
   });
+
+  it.each(["text", "audio_transcript"] as const)(
+    "#1306 distingue tentativas de S3 de alternativas obtidas na mesma entrada (%s)",
+    async modality => {
+      const request = {
+        ...base, modality, rawText: "1 banana e 2 peras",
+        sourceRef: "synthetic:1306:paired-residual", interpreterVersion: "synthetic-s3-v1",
+      };
+      const run = async (shouldInterpretResidual?: LinguisticRequest["shouldInterpretResidual"]) => {
+        const interpreter = vi.fn(async (observation: Parameters<NonNullable<LinguisticRequest["shouldInterpretResidual"]>>[0]) => {
+          if (observation.identityHints.foodName !== "banana") throw new Error("synthetic-provider-unavailable");
+          return { alternatives: [{ foodName: "banana", confidence: 0.8, brand: "marca sintética" }] };
+        });
+        const observations = await comprehendFoodLanguage({ ...request, shouldInterpretResidual }, store(), interpreter);
+        return { observations, attempts: interpreter.mock.calls.map(([obs]) => obs.observationId) };
+      };
+
+      const baseline = await run();
+      expect(baseline.observations).toHaveLength(2);
+      const [banana, pera] = baseline.observations;
+      expect(banana.quantityHints.value).toBe(1);
+      expect(pera.quantityHints.value).toBe(2);
+      expect(baseline.attempts).toEqual([]);
+
+      // Synthetic selections exercise accounting, not production eligibility or a score threshold.
+      const restricted = await run(obs => obs.observationId === banana.observationId);
+      const broad = await run(() => true);
+      expect(restricted.attempts).toEqual([banana.observationId]);
+      expect(broad.attempts).toEqual([banana.observationId, pera.observationId]);
+      const languageIdentity = (obs: typeof banana) => [
+        obs.observationId, obs.surfaceSpan, obs.identityHints, obs.quantityHints,
+      ];
+      const countS3 = (result: typeof baseline) => result.observations.filter(
+        obs => obs.normalizationPath.some(step => step.stage === "S3"),
+      ).length;
+      expect([baseline, restricted, broad].map(countS3)).toEqual([0, 1, 1]);
+      for (const result of [restricted, broad]) {
+        expect(result.observations.map(languageIdentity)).toEqual(baseline.observations.map(languageIdentity));
+      }
+      expect(restricted.observations[1]).toEqual(pera);
+      expect(broad.observations[1].unresolvedReason).toBe("provider_unavailable");
+      expect(broad.observations[1].evidence).toEqual(expect.arrayContaining([
+        expect.objectContaining({ origin: "unavailable", value: null, verified: false }),
+      ]));
+    },
+  );
 
   it("S3 opcional só acrescenta alternativas versionadas, sem selecionar identidade ou macros", async () => {
     const interpreter = vi.fn(async () => ({

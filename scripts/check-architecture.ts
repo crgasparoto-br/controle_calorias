@@ -7,6 +7,7 @@ import { findFoodStaticCandidates } from "./food-intelligence-architecture";
 import { compareFoodArchitectureFindings, readFoodFilesAtGitRef, readFoodWorkingFiles } from "./food-architecture-baseline";
 import { evaluateFoodArchitectureGate } from "./food-architecture-enforcement";
 import { assessFoodDebtRenewal, validateFoodDebtLedger, type FoodDebt, type ReviewedFoodDebtSeed } from "./food-architecture-debt";
+import { isTacoMaintenanceRollback, TACO_MAINTENANCE_1502, tacoMaintenanceIdentity } from "./food-architecture-taco-maintenance";
 import { FOOD_WAVE_ONE_RULES, validateFoodWaveOneRegistry } from "./food-architecture-rules";
 
 const root = process.cwd();
@@ -143,6 +144,10 @@ for (const violation of findTimeZoneArchitectureViolations(timeZoneArchitectureF
  */
 const foodArchitectureFiles = readFoodWorkingFiles(root);
 const foodFindings = findFoodStaticCandidates(foodArchitectureFiles);
+const tacoCatalog = foodArchitectureFiles.find(file => file.path === TACO_MAINTENANCE_1502.path)?.content;
+if (tacoCatalog !== undefined && tacoMaintenanceIdentity(tacoCatalog).disposition === "approved-removal") {
+  console.log("[food-architecture] #1502 exact approved duplicate removal; existing debt and expiry retained");
+}
 const debtPath = "architecture-debt.json";
 const inventoryPath = "docs/design-docs/food-architecture-owners-1300.json";
 if (!existsSync(path.join(root, debtPath)) || !existsSync(path.join(root, inventoryPath))) {
@@ -221,7 +226,12 @@ if (!existsSync(path.join(root, debtPath)) || !existsSync(path.join(root, invent
           else for (const error of assessFoodDebtRenewal(previous.entries, entries, foodFindings)) fail("Food architecture debt: " + error);
           // A legacy fingerprint removed on develop must never become silently
           // eligible again merely because it existed in the immutable seed.
-          const currentDevelopFindings = findFoodStaticCandidates(readFoodFilesAtGitRef("origin/" + baseRef, root));
+          const baseFoodFiles = readFoodFilesAtGitRef("origin/" + baseRef, root);
+          const baseTacoCatalog = baseFoodFiles.find(file => file.path === TACO_MAINTENANCE_1502.path)?.content;
+          if (isTacoMaintenanceRollback(tacoCatalog, baseTacoCatalog)) {
+            fail("Food architecture: #1502 approved TACO duplicate removal cannot be restored");
+          }
+          const currentDevelopFindings = findFoodStaticCandidates(baseFoodFiles);
           const reintroduced = compareFoodArchitectureFindings(foodFindings, currentDevelopFindings).added;
           for (const finding of reintroduced) {
             fail("Food architecture violation added since " + baseRef + ": " + finding.fingerprint);

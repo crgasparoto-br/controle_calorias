@@ -95,27 +95,48 @@ async function collectSourceFiles(directory: string): Promise<string[]> {
   return files;
 }
 
+async function collectRequiredSourceFiles(
+  repositoryRoot: string, collect: typeof collectSourceFiles = collectSourceFiles,
+): Promise<string[]> {
+  const files: string[] = [];
+  for (const root of SCANNED_ROOTS) {
+    try {
+      files.push(...await collect(join(repositoryRoot, root)));
+    } catch (cause) {
+      throw new Error(`Varredura V2 incompleta: não foi possível enumerar ${root}`, { cause });
+    }
+  }
+  return files;
+}
+
 describe("fronteira da Fase A1", () => {
   it("não tem consumidor produtivo fora do próprio módulo", async () => {
     const offenders: string[] = [];
-    for (const root of SCANNED_ROOTS) {
-      const absoluteRoot = join(REPOSITORY_ROOT, root);
-      let files: string[];
-      try {
-        files = await collectSourceFiles(absoluteRoot);
-      } catch {
-        continue;
-      }
-      for (const file of files) {
-        if (file.startsWith(MODULE_DIRECTORY + sep)) continue;
-        if (ISOLATED_TEST_FILE.test(file)) continue;
-        const content = await readFile(file, "utf8");
-        if (importsV2AtRuntime(file, content)) {
-          offenders.push(relative(REPOSITORY_ROOT, file));
-        }
+    for (const file of await collectRequiredSourceFiles(REPOSITORY_ROOT)) {
+      if (file.startsWith(MODULE_DIRECTORY + sep)) continue;
+      if (ISOLATED_TEST_FILE.test(file)) continue;
+      const content = await readFile(file, "utf8");
+      if (importsV2AtRuntime(file, content)) {
+        offenders.push(relative(REPOSITORY_ROOT, file));
       }
     }
     expect(offenders).toStrictEqual([]);
+  });
+
+  it.each(SCANNED_ROOTS)("recusa varredura parcial quando a raiz obrigatória %s está indisponível", async root => {
+    const missing = join(REPOSITORY_ROOT, root);
+    const failure = new Error("fixture: enumeração indisponível");
+    const attempted: string[] = [];
+    const check = collectRequiredSourceFiles(REPOSITORY_ROOT, async directory => {
+      attempted.push(directory);
+      if (directory === missing) throw failure;
+      return [];
+    });
+    await expect(check).rejects.toMatchObject({
+      message: `Varredura V2 incompleta: não foi possível enumerar ${root}`,
+      cause: failure,
+    });
+    expect(attempted).toContain(missing);
   });
 
   it("ignora strings, comentários e imports exclusivamente de tipos", () => {

@@ -2,7 +2,9 @@
  * Only SQL result pages are doubled; no GovernedFoodMatch is manufactured. */
 import { createHash } from "node:crypto";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { MySqlDialect } from "drizzle-orm/mysql-core";
 import { getDb } from "../../db";
+import { aliasLookupResult } from "./personalAliasValidity.test.fixture";
 import { createFoodV2KnowledgeRepository } from "./repository";
 import { resolveFoodObservation } from "./resolver";
 import { buildFoodObservationFixture } from "./fixtures";
@@ -50,26 +52,36 @@ function observation(foodName: string | null = "pao", brand: string | null = nul
 }
 
 type Mode = "brand" | "barcode" | "personal_alias" | "global_alias" | "generic_family";
-function installKnowledge(mode: Mode, invalid?: "brand" | "barcode" | "source" | "commercial_profile") {
+type SqlPage = unknown[] | ((query: ReturnType<MySqlDialect["sqlToQuery"]>, limit: number) => unknown[]);
+function installKnowledge(
+  mode: Mode,
+  invalid?: "brand" | "barcode" | "source" | "commercial_profile",
+  aliasSnapshot?: { page: SqlPage; hasProfile: boolean; globallyReadable?: boolean }
+) {
   const generic = mode === "global_alias" || mode === "generic_family";
+  const globalFamily = generic || aliasSnapshot?.globallyReadable === true;
   const row = {
     variant: { id: 22, status: "active", governanceStatus: "verified",
       variantType: generic ? "generic" : "branded",
       normalizedName: "pao de forma", displayName: "Pao de forma" },
-    family: { id: 4, status: "active", scope: generic ? "global" : "user",
-      ownerUserId: generic ? null : 41, normalizedName: "pao" },
+    family: { id: 4, status: "active", scope: globalFamily ? "global" : "user",
+      ownerUserId: globalFamily ? null : 41, normalizedName: "pao" },
     brand: generic ? null : { name: "Panco" },
   };
   const approval = [{ source, grant }];
   const tail = [[row], [profile], approval, [mapping],
     ...(!generic ? [[evidence("nutrition_label", { nutrition })]] : []), []];
-  let pages: unknown[][];
+  let pages: SqlPage[];
   if (mode === "brand") pages = [[{ id: 22 }], [], ...tail];
   else if (mode === "barcode") pages = [
     [{ barcode, foodVariantId: 22, status: "active", sourceId: 7, evidenceId: 17 }],
     approval, [evidence("barcode", { barcode, identity: { barcode } })], [mapping], ...tail,
   ];
-  else if (mode === "personal_alias") pages = [[{ id: 22 }], [], [], [], ...tail];
+  else if (mode === "personal_alias") pages = aliasSnapshot
+    ? [aliasSnapshot.page, [], [], [], ...(
+        aliasSnapshot.hasProfile ? tail : [tail[0], []]
+      )]
+    : [[{ id: 22 }], [], [], [], ...tail];
   else if (mode === "generic_family") pages = [[], [], [], [{ id: 22 }], ...tail];
   else pages = [[], [], [{ foodId: 4, foodVariantId: 22, status: "active",
     governanceStatus: "verified", sourceId: 7, sourceVersion: "v1" }], approval, [], ...tail];
@@ -91,15 +103,21 @@ function installKnowledge(mode: Mode, invalid?: "brand" | "barcode" | "source" |
   return installPages(pages);
 }
 
-function installPages(pages: unknown[][]) {
-  const select = vi.fn(() => ({
-    from() { return this; }, innerJoin() { return this; }, leftJoin() { return this; },
-    where() { return this; },
-    limit: vi.fn(async () => {
-      if (!pages.length) throw new Error("Unexpected governed query");
-      return pages.shift();
-    }),
-  }));
+function installPages(pages: SqlPage[]) {
+  const select = vi.fn(() => {
+    const where = vi.fn().mockReturnThis();
+    return {
+      from() { return this; }, innerJoin() { return this; }, leftJoin() { return this; },
+      where,
+      limit: vi.fn(async (limit: number) => {
+        if (!pages.length) throw new Error("Unexpected governed query");
+        const page = pages.shift();
+        return typeof page === "function"
+          ? page(new MySqlDialect().sqlToQuery(where.mock.calls[0][0]), limit)
+          : page;
+      }),
+    };
+  });
   vi.mocked(getDb).mockResolvedValue({ select } as never);
   return select;
 }
@@ -294,12 +312,79 @@ describe("A-002: only continuously eligible proof remains authoritative", () => 
   });
 });
 
+describe("#1309 §16.1: personal alias read before and after confirmation", () => {
+  it("reuses only the exact confirmed alias for its owner and keeps nutrition separately governed", async () => {
+    const exactAlias = "lanche aurora p";
+    const acceptedRow = {
+      id: 22, userId: context.userId, alias: exactAlias,
+      source: "user_confirmed", status: "active", currentSlot: 1,
+      confirmedAt: now, revokedAt: null,
+    };
+    const queryAt = (confirmedAt: Date | null) =>
+      (query: ReturnType<MySqlDialect["sqlToQuery"]>) =>
+        aliasLookupResult(query, { ...acceptedRow, confirmedAt });
+    const input = observation(exactAlias);
+    const store = createFoodV2KnowledgeRepository();
+    const resolve = (surface: FoodObservation, userId = context.userId) =>
+      resolveFoodObservation(surface, { ...context, userId }, store);
+
+    // Fixed synthetic snapshots across the confirmation boundary; no creation
+    // or persistence is simulated here, only the real governed read.
+    // Keep the same globally readable variant and verified profile available
+    // even for negative lookups. A wrongly accepted alias must be observable
+    // at the resolver instead of being masked by an empty downstream page.
+    const installSnapshot = (confirmedAt: Date | null, hasProfile = true) =>
+      installKnowledge("personal_alias", undefined, {
+        page: queryAt(confirmedAt), hasProfile, globallyReadable: true,
+      });
+    installSnapshot(null);
+    const before = await resolve(input);
+    expect(before).toMatchObject({
+      status: "unknown", nextAction: "clarify",
+      identity: { variantId: null }, nutrition: { consumed: null },
+    });
+
+    installSnapshot(new Date(+now + 1000));
+    const future = await resolve(input);
+
+    installSnapshot(now);
+    const after = await resolve(input);
+    expect(after).toMatchObject({
+      status: "resolved", nextAction: "propose",
+      identity: { variantId: 22 },
+      nutrition: { consumed: { calories: 75 } },
+    });
+
+    installSnapshot(now);
+    const foreign = await resolve(input, context.userId + 1);
+    installSnapshot(now);
+    const near = await resolve(observation("lanche aurora q"));
+
+    installSnapshot(now, false);
+    const insufficient = await resolve(input);
+    for (const [scenario, result] of Object.entries({ future, foreign, near, insufficient })) {
+      expect(result.nextAction, scenario).toBe("clarify");
+      expect(result.identity.variantId).toBeNull();
+      expect(result.nutrition.consumed).toBeNull();
+    }
+    for (const result of [before, future, foreign, near]) {
+      expect(result.reasonCodes).toContain("unknown_surface");
+      expect(result.reasonCodes).not.toContain("commercial_nutrition_unverified");
+    }
+    expect(insufficient.reasonCodes).toContain("commercial_nutrition_unverified");
+    for (const result of [before, future, after, foreign, near, insufficient]) {
+      expect(parseFoodResolutionDecision(result).ok).toBe(true);
+    }
+  });
+});
+
 // The SQL adapter is doubled, but the repository, read-through, resolver and
 // Zod decision boundary are all real, including independent portion sources.
 function installPortionKnowledge(options: {
   variantId?: number; name?: string; grams?: number; portionStatus?: string;
   portionVersion?: string; sourceVersion?: string; sourceRevoked?: boolean;
   updatedAt?: Date; portionExists?: boolean; measureKind?: "exact" | "usual_average";
+  portionPage?: "conflict-first" | "conflict-last" | "unique-at-limit";
 } = {}) {
   const id = options.variantId ?? 22;
   const name = options.name ?? "Pao de forma";
@@ -314,13 +399,22 @@ function installPortionKnowledge(options: {
     sourceId: 19, sourceVersion: options.portionVersion ?? "portion-v1",
     sourcePortionCode: "SLICE-31", validFrom: null, validTo: null,
     updatedAt: options.updatedAt ?? now };
+  const rejected = Array.from({ length: 49 }, (_, i) => ({
+    ...portion, id: 100 + i, label: `old serving ${i}`, normalizedLabel: `old serving ${i}`,
+    status: "rejected",
+  }));
+  const conflicting = { ...portion, id: 32, label: "thicker slice", normalizedLabel: "thicker slice", grams: 45 };
+  const rows = options.portionPage === "conflict-first" ? [conflicting, ...rejected, portion]
+    : options.portionPage === "conflict-last" ? [portion, ...rejected, conflicting]
+      : options.portionPage === "unique-at-limit" ? [portion, ...rejected] : [portion];
+  const portionApproval = [{ source: portionSource, grant: { ...grant, sourceVersion: portionSource.version,
+    status: options.sourceRevoked ? "revoked" : "approved",
+    revokedAt: options.sourceRevoked ? now : null } }];
   return installPages([
     [], [{ id }], [], [], [row],
     [{ ...profile, foodVariantSourceId: null, caloriesKcal: 100 }], [{ source, grant }],
-    options.portionExists === false ? [] : [portion],
-    [{ source: portionSource, grant: { ...grant, sourceVersion: portionSource.version,
-      status: options.sourceRevoked ? "revoked" : "approved",
-      revokedAt: options.sourceRevoked ? now : null } }],
+    options.portionExists === false ? [] : (_query, limit) => rows.slice(0, limit),
+    portionApproval, portionApproval,
   ]);
 }
 
@@ -343,6 +437,39 @@ function fromNextTurn(value: FoodObservation): FoodObservation {
 }
 
 describe("F-1305-001/002: variant-bound portions through the actual repository", () => {
+  it.each(["conflict-first", "conflict-last"] as const)(
+    "does not infer a serving weight from a truncated repository result (%s)", async portionPage => {
+      installPortionKnowledge({ portionPage });
+      const decision = await resolveFoodObservation(sliceObservation(), context, createFoodV2KnowledgeRepository());
+      expect(decision).toMatchObject({
+        status: "partially_resolved", nextAction: "clarify", identity: { variantId: 22 },
+        quantity: { value: 1, unit: "fatia", grams: null, portionId: null, portionSnapshot: null },
+        nutrition: { consumed: null },
+      });
+      expect(parseFoodResolutionDecision(decision).ok).toBe(true);
+    }
+  );
+
+  it("converts a unique eligible portion when exactly 50 rows exist", async () => {
+    installPortionKnowledge({ portionPage: "unique-at-limit" });
+    const decision = await resolveFoodObservation(sliceObservation(), context, createFoodV2KnowledgeRepository());
+    expect(decision).toMatchObject({
+      status: "resolved", nextAction: "propose", identity: { variantId: 22 },
+      quantity: { value: 1, unit: "fatia", grams: 20, portionId: 31 },
+      nutrition: { consumed: { calories: 20 } },
+    });
+  });
+
+  it("keeps explicitly measured grams and governed nutrition during repository overflow", async () => {
+    installPortionKnowledge({ portionPage: "conflict-last" });
+    const decision = await resolveFoodObservation(observation("Pao de forma"), context, createFoodV2KnowledgeRepository());
+    expect(decision).toMatchObject({
+      status: "resolved", nextAction: "propose", identity: { variantId: 22 },
+      quantity: { value: 30, unit: "g", grams: 30, portionId: null, portionSnapshot: null },
+      nutrition: { consumed: { calories: 30 } },
+    });
+  });
+
   it.each([false, true])("replaces 20g with the new variant's 45g; omitted count=%s", async omitted => {
     installPortionKnowledge();
     const store = createFoodV2KnowledgeRepository();
@@ -591,7 +718,7 @@ describe("F-1305-006: correção de usuário atravessa a leitura SQL governada",
     const select = vi.fn(() => ({
       from() { return this; }, innerJoin() { return this; }, leftJoin() { return this; },
       where() { return this; },
-      limit: vi.fn(async () => {
+      limit: vi.fn(async (limit: number) => {
         if (!pages.length) throw new Error("Unexpected governed read");
         return pages.shift();
       }),

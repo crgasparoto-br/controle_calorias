@@ -560,6 +560,62 @@ describe.skipIf(fixtureSetting === undefined)("E1 sem efeito material: TiDB desc
     }
   });
 
+  it("recupera a decisão já gravada quando a resposta se perde depois do commit", async () => {
+    const input = await seed("lost-commit-reply", "in_review");
+    const original = await read(input.caseId);
+    expect(original.events).toHaveLength(0);
+    expect(original.current).toMatchObject({ status: "in_review", version: 3 });
+
+    const lostReply: Pick<typeof db, "transaction"> = {
+      transaction: async work => {
+        // The real TiDB transaction commits before this test seam loses its
+        // response. This is not a TCP disconnect or an injected SQL error.
+        await db.transaction(work);
+        throw new Error("fixture: response discarded after commit");
+      },
+    };
+    expect(await applyAssignedFoodReview(dependencies(lostReply), reviewer, input))
+      .toStrictEqual({ kind: "unavailable" });
+
+    const committed = await read(input.caseId);
+    expect(committed.current).toMatchObject({
+      status: "closed", outcome: "no_change", cycle: 1, version: 4, hasClosedAt: 1,
+    });
+    expect(committed.events).toHaveLength(1);
+    const [event] = committed.events;
+    expect(event).toMatchObject({
+      id: expect.any(Number), cycle: 1, requestKey: input.requestKey,
+      action: "close_no_change", previousStatus: "in_review", outcome: "no_change",
+      policyVersion: "fixture:policy-v1",
+    });
+
+    const retryPool = createPool(fixtureUri);
+    const retryDb = drizzle(retryPool);
+    try {
+      const currentGrant = vi.fn<FoodLock>(async (tx, scope) => {
+        const grant = await lockFoodReviewGrant(tx, scope);
+        return grant && { ...grant, policyVersion: "fixture:policy-v2" };
+      });
+      expect(await applyAssignedFoodReview(dependencies(retryDb, deniedGrant), reviewer, input))
+        .toStrictEqual({ kind: "denied" });
+      expect(await applyAssignedFoodReview(dependencies(retryDb, currentGrant), reviewer, input))
+        .toStrictEqual({
+          kind: "applied", receipt: {
+            action: "close_no_change", status: "closed", outcome: "no_change",
+            eventId: event.id, caseId: input.caseId, reviewCycle: 1,
+            stateVersion: 4, policyVersion: "fixture:policy-v1",
+          },
+        });
+      expect(currentGrant).toHaveBeenCalledTimes(1);
+      expect(currentGrant.mock.calls[0][1]).toMatchObject({
+        actorUserId: reviewer, caseId: input.caseId, reviewCycle: 1, stateVersion: 4,
+      });
+      expect(await read(input.caseId)).toStrictEqual(committed);
+    } finally {
+      await retryPool.end();
+    }
+  });
+
   it("serializa reentregas e rejeita reuso incompatível, versão e alvo defasados", async () => {
     const input = await seed("same-key");
     const close = (candidate = input, actorId = reviewer) => apply(candidate, actorId);
@@ -669,7 +725,7 @@ describe.skipIf(fixtureSetting === undefined)("E1 sem efeito material: TiDB desc
       normalizedName: name, userId: null, brand: null, barcode: null,
       policyVersion: "fixture:policy", resolverVersion: "fixture:resolver",
     });
-    return { input, lockProfileApprovalEvidence, statuses, observe, previous, profile };
+    return { input, lockProfileApprovalEvidence, statuses, observe, previous, profile, sourceId };
   }
 
   it("aprova revisão exata não corrente com evidência e preserva a seleção B2 real", async () => {
@@ -714,6 +770,210 @@ describe.skipIf(fixtureSetting === undefined)("E1 sem efeito material: TiDB desc
     }
   });
 
+  it("recupera aprovação exata após perda da confirmação sem publicar o perfil", async () => {
+    const f = await seedProfile("approval-lost-commit-reply");
+    const beforeProfiles = await f.statuses();
+    expect(beforeProfiles[1]).toMatchObject({ status: "pending_review", current_slot: null });
+    expect(await read(f.input.caseId)).toMatchObject({
+      current: { status: "in_review", version: 3 }, events: [],
+    });
+
+    const first = await pool.getConnection();
+    const retryPool = createPool({ uri: fixtureUri, connectionLimit: 1 });
+    try {
+      const retry = await retryPool.getConnection();
+      vi.mocked(getDb).mockResolvedValue(db as never);
+      try {
+        const sessionId = async (conn: typeof first) => {
+          const [rows] = await conn.query<import("mysql2").RowDataPacket[]>(
+            "SELECT CONNECTION_ID() AS id",
+          );
+          return rows[0].id;
+        };
+        expect(await sessionId(first)).not.toEqual(await sessionId(retry));
+        expect(await f.observe()).toMatchObject({ kind: "match", profileId: f.previous });
+
+        const losingDb = drizzle(first);
+        const lostReply: Db = {
+          transaction: async work => {
+            // TiDB commits the approval before the fixture discards the reply.
+            await losingDb.transaction(work);
+            throw new Error("fixture: approval reply lost after commit");
+          },
+        };
+        expect(await applyAssignedFoodReview({
+          ...singleReviewerPolicy(lostReply), lockProfileApprovalEvidence: f.lockProfileApprovalEvidence,
+        }, reviewer, f.input)).toStrictEqual({ kind: "unavailable" });
+
+        const committed = await read(f.input.caseId);
+        expect(committed.current).toMatchObject({
+          status: "closed", outcome: "approved", cycle: 1, version: 4, hasClosedAt: 1,
+        });
+        expect(committed.events).toHaveLength(1);
+        const [event] = committed.events;
+        expect(event).toMatchObject({
+          id: expect.any(Number), requestKey: f.input.requestKey, action: "approve_profile",
+          evidence: JSON.stringify(f.input.evidence.map(item => item.id)),
+          targetHash: f.input.target.contentHash, policyVersion: "fixture:policy-v1",
+        });
+        const committedProfiles = await f.statuses();
+        expect(committedProfiles[0]).toStrictEqual(beforeProfiles[0]);
+        expect(committedProfiles[1]).toMatchObject({
+          status: "verified", current_slot: null, verified_at: expect.any(Date),
+        });
+
+        const currentGrant = vi.fn<FoodLock>(lockFoodReviewGrant);
+        expect(await applyAssignedFoodReview({
+          ...singleReviewerPolicy(drizzle(retry), currentGrant),
+          lockProfileApprovalEvidence: f.lockProfileApprovalEvidence,
+        }, reviewer, f.input)).toStrictEqual({
+          kind: "applied", receipt: {
+            action: "approve_profile", status: "closed", outcome: "approved",
+            eventId: event.id, caseId: f.input.caseId, reviewCycle: 1,
+            stateVersion: 4, policyVersion: "fixture:policy-v1",
+          },
+        });
+        expect(currentGrant).toHaveBeenCalledTimes(1);
+        expect(currentGrant.mock.calls[0][1]).toMatchObject({
+          actorUserId: reviewer, caseId: f.input.caseId, action: "approve_profile", stateVersion: 4,
+        });
+        expect(await read(f.input.caseId)).toStrictEqual(committed);
+        expect(await f.statuses()).toStrictEqual(committedProfiles);
+        expect(await f.observe()).toMatchObject({ kind: "match", profileId: f.previous });
+      } finally {
+        vi.mocked(getDb).mockReset();
+        retry.release();
+      }
+    } finally {
+      first.release();
+      await retryPool.end();
+    }
+  });
+
+  it.each(["nova", "reentrega"] as const)(
+    "nega aprovação %s se a permissão específica é revogada enquanto o comando aguarda", async stage => {
+      const f = await seedProfile(`approval-grant-revocation-${stage}`);
+      const blocker = await pool.getConnection();
+      vi.mocked(getDb).mockResolvedValue(db as never);
+      try {
+        if (stage === "reentrega") {
+          expect(await applyAssignedFoodReview({
+            ...singleReviewerPolicy(), lockProfileApprovalEvidence: f.lockProfileApprovalEvidence,
+          }, reviewer, f.input)).toMatchObject({
+            kind: "applied", receipt: { action: "approve_profile", outcome: "approved", stateVersion: 4 },
+          });
+        }
+        const beforeCase = await read(f.input.caseId);
+        const beforeProfiles = await f.statuses();
+        expect(beforeCase.events).toHaveLength(stage === "nova" ? 0 : 1);
+        expect(beforeProfiles[1]).toMatchObject({
+          status: stage === "nova" ? "pending_review" : "verified", current_slot: null,
+        });
+        expect(await f.observe()).toMatchObject({ kind: "match", profileId: f.previous });
+
+        await blocker.beginTransaction();
+        const [change] = await blocker.execute<import("mysql2").ResultSetHeader>(
+          `UPDATE ${grantTable} SET active=0 WHERE actor_user_id=? AND action='approve_profile'`,
+          [reviewer],
+        );
+        expect(change.affectedRows).toBe(1);
+        let announce!: () => void;
+        const entered = new Promise<void>(resolve => { announce = resolve; });
+        const gated: FoodLock = (tx, scope) => {
+          announce();
+          return lockFoodReviewGrant(tx, scope);
+        };
+        const liveGrant = vi.fn(gated);
+        const evidence = vi.fn(f.lockProfileApprovalEvidence);
+        const pending = applyAssignedFoodReview({
+          ...singleReviewerPolicy(db, liveGrant), lockProfileApprovalEvidence: evidence,
+        }, reviewer, f.input);
+        await Promise.race([entered, pending.then(() => {
+          throw new Error("approval settled without consulting its live grant");
+        })]);
+        await expectPendingWhileLockHeld(pending);
+        await blocker.commit();
+        expect(await pending).toStrictEqual({ kind: "denied" });
+        expect(liveGrant).toHaveBeenCalledTimes(1);
+        expect(liveGrant.mock.calls[0][1]).toMatchObject({
+          actorUserId: reviewer, caseId: f.input.caseId, action: "approve_profile",
+          stateVersion: stage === "nova" ? 3 : 4,
+        });
+        expect(evidence).not.toHaveBeenCalled();
+        expect(await read(f.input.caseId)).toStrictEqual(beforeCase);
+        expect(await f.statuses()).toStrictEqual(beforeProfiles);
+        expect(await f.observe()).toMatchObject({ kind: "match", profileId: f.previous });
+      } finally {
+        vi.mocked(getDb).mockReset();
+        try {
+          await blocker.rollback();
+        } finally {
+          blocker.release();
+          await pool.execute(`UPDATE ${grantTable} SET active=1
+            WHERE actor_user_id=? AND action='approve_profile'`, [reviewer]);
+        }
+      }
+    },
+  );
+
+  it.each(["commit", "rollback"] as const)(
+    "revalida a versão da fonte após esperar o lock da prova (%s)",
+    async resolution => {
+      const f = await seedProfile(`approval-source-version-${resolution}`);
+      const beforeCase = await read(f.input.caseId);
+      const beforeProfiles = await f.statuses();
+      const blocker = await pool.getConnection();
+      try {
+        await blocker.beginTransaction();
+        const [write] = await blocker.execute<import("mysql2").ResultSetHeader>(
+          "UPDATE food_sources SET version='v2' WHERE id=? AND version='v1'", [f.sourceId],
+        );
+        expect(write.affectedRows).toBe(1);
+        let announce!: () => void;
+        const entered = new Promise<void>(resolve => { announce = resolve; });
+        const evidence = vi.fn<LockProfileApprovalEvidence>((transactionRead, scope) => {
+          announce();
+          return f.lockProfileApprovalEvidence(transactionRead, scope);
+        });
+        const pending = applyAssignedFoodReview({
+          ...singleReviewerPolicy(), lockProfileApprovalEvidence: evidence,
+        }, reviewer, f.input);
+        await Promise.race([entered, pending.then(() => {
+          throw new Error("approval settled before consulting the source version");
+        })]);
+        await expectPendingWhileLockHeld(pending);
+        if (resolution === "commit") await blocker.commit();
+        else await blocker.rollback();
+
+        const result = await pending;
+        expect(evidence).toHaveBeenCalledTimes(1);
+        expect(evidence.mock.calls[0][1]).toMatchObject({
+          sourceId: f.sourceId, sourceVersion: "v1",
+          caseId: f.input.caseId, target: f.input.target,
+        });
+        if (resolution === "commit") {
+          expect(result).toStrictEqual({ kind: "denied" });
+          expect(await read(f.input.caseId)).toStrictEqual(beforeCase);
+          expect(await f.statuses()).toStrictEqual(beforeProfiles);
+        } else {
+          expect(result).toMatchObject({
+            kind: "applied", receipt: { action: "approve_profile", outcome: "approved", stateVersion: 4 },
+          });
+          expect((await read(f.input.caseId)).events).toHaveLength(1);
+          const [previous, candidate] = await f.statuses();
+          expect(previous).toStrictEqual(beforeProfiles[0]);
+          expect(candidate).toMatchObject({ status: "verified", current_slot: null });
+        }
+      } finally {
+        try {
+          await blocker.rollback();
+        } finally {
+          blocker.release();
+        }
+      }
+    },
+  );
+
   it("nega aprovação sem evidência e não publica ao encerrar sem alteração", async () => {
     const f = await seedProfile("approval-denials");
     const before = await f.statuses();
@@ -750,6 +1010,36 @@ describe.skipIf(fixtureSetting === undefined)("E1 sem efeito material: TiDB desc
     expect(await applySingle({ ...closeFields, action: "close_no_change", reason: "no_material_effect" }))
       .toMatchObject({ kind: "applied", receipt: { outcome: "no_change" } });
     expect(await f.statuses()).toStrictEqual(before);
+  });
+
+  it("nega evidência de captura futura antes de consultar a autoridade", async () => {
+    const f = await seedProfile("future-approval-evidence");
+    const [entry] = f.input.evidence;
+    const evidence = vi.fn(f.lockProfileApprovalEvidence);
+    const policy = { ...singleReviewerPolicy(), lockProfileApprovalEvidence: evidence };
+    const approve = () => applyAssignedFoodReview(policy, reviewer, f.input);
+
+    await pool.execute("UPDATE food_evidence SET captured_at=DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 1 DAY) WHERE id=?",
+      [entry.id]);
+    const beforeProfiles = await f.statuses();
+    const beforeCase = await read(f.input.caseId);
+    expect(beforeCase.events).toEqual([]);
+
+    expect(await approve()).toEqual({ kind: "denied" });
+    expect(evidence).not.toHaveBeenCalled();
+    expect(await read(f.input.caseId)).toStrictEqual(beforeCase);
+    expect(await f.statuses()).toStrictEqual(beforeProfiles);
+
+    // Same command and key, now with an eligible capture time. A denial
+    // must not consume the key or prevent the one valid non-current approval.
+    await pool.execute("UPDATE food_evidence SET captured_at=DATE_SUB(CURRENT_TIMESTAMP, INTERVAL 1 MINUTE) WHERE id=?",
+      [entry.id]);
+    expect(await approve()).toMatchObject({ kind: "applied", receipt: { outcome: "approved", stateVersion: 4 } });
+    expect(evidence).toHaveBeenCalledTimes(1);
+    expect((await read(f.input.caseId)).events).toHaveLength(1);
+    const [previous, verified] = await f.statuses();
+    expect(previous).toStrictEqual(beforeProfiles[0]);
+    expect(verified).toMatchObject({ status: "verified", current_slot: null, valid_from: null, valid_to: null });
   });
 
   it.each(["private", "current", "changed-version"] as const)(

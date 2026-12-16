@@ -7,6 +7,7 @@ import { isCanonicalLinguisticGrammar } from "./food-architecture-linguistic-own
 import ts from "typescript";
 import { unshadowedIntrinsic, isNativeViteFetchTarget, hasStaticNativeFetchRequestInit } from "./food-architecture-native-fetch";
 import path from "node:path";
+import { TACO_MAINTENANCE_1502, tacoMaintenanceIdentity } from "./food-architecture-taco-maintenance";
 import { isImmutableNumericSpread } from "./food-architecture-numeric-spreads";
 import { isLiteralMealChoiceData, findConsumedMealChoiceCatalogs } from "./food-architecture-meal-choices";
 import { findImportedLexicalFoodFindings } from "./food-architecture-lexical-imports";
@@ -2485,7 +2486,10 @@ function findJsonFoodCatalog(
     ruleId: rule.id, file: file.path, line: 1,
     symbol: foodRows ? "json-food-catalog" : "json-food-lexicon",
     fingerprint: rule.id + ":" + file.path + ":" +
-      (foodRows ? "json-food-catalog:" : "json-food-lexicon:") + digest,
+      (foodRows ? "json-food-catalog:" : "json-food-lexicon:") +
+      (foodRows && file.path === TACO_MAINTENANCE_1502.path && (rule.id === "5" || rule.id === "17")
+        ? tacoMaintenanceIdentity(file.content).fingerprintDigest
+        : digest),
     failureClass: rule.failureClass,
     description: rule.description,
   }));

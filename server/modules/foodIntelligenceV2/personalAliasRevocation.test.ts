@@ -1,4 +1,10 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { and, eq, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import type { ResultSetHeader, RowDataPacket } from "mysql2";
@@ -114,7 +120,55 @@ function isolatedUrl() {
 const databaseUrl = isolatedUrl();
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 
-describe.runIf(Boolean(databaseUrl))("TiDB descartável: revogação explícita, atomicidade e leitura canônica", () => {
+const restartReader = process.env.FOOD_V2_ALIAS_FIXTURE_READER === "1";
+const restartReaderTitle = "reads committed alias in the isolated child process";
+const precommitChild = process.env.FOOD_V2_ALIAS_FIXTURE_PRECOMMIT === "1";
+const precommitChildTitle = "stages confirmation effects in the isolated precommit child";
+
+// Both parent and child use the production resolver/repository. Only the DB
+// provider is substituted with the isolated connection from the TiDB CI step.
+async function resolveRestartFixture(alias: string, userId: number) {
+  const literal = `65 g de ${alias}`;
+  const observation = buildFoodObservationFixture({
+    observationId: "obs-alias-restart", rawInput: literal, normalizedInput: literal,
+    identityHints: { foodName: alias }, quantityHints: { value: 65, unit: "g", servingText: null },
+    surfaceSpan: { span: { start: 0, end: literal.length } }, evidence: [],
+  });
+  const decision = await resolveFoodObservation(observation, {
+    userId, traceId: "fixture:alias-restart", knowledgeRevision: "fixture:fixed-catalog",
+    policyVersion: "fixture:policy", resolverVersion: "fixture:resolver",
+  }, createFoodV2KnowledgeRepository());
+  return {
+    action: decision.nextAction, variantId: decision.identity.variantId,
+    grams: decision.quantity.grams, calories: decision.nutrition.consumed?.calories ?? null,
+    origin: decision.evidence.find(e => e.field === "identity.foodName")?.origin ?? null,
+  };
+}
+
+describe.runIf(restartReader)(restartReaderTitle, () => {
+  it("uses a real resolver with no previous decision", async () => {
+    if (!databaseUrl || process.env.DATABASE_URL) throw new Error("Invalid isolated reader environment");
+    const holder = Number(process.env.FOOD_V2_ALIAS_FIXTURE_HOLDER);
+    const other = Number(process.env.FOOD_V2_ALIAS_FIXTURE_OTHER);
+    const outputDir = process.env.FOOD_V2_ALIAS_FIXTURE_DIRECTORY;
+    if (!Number.isSafeInteger(holder) || holder <= 0 || !Number.isSafeInteger(other) ||
+        other <= 0 || holder === other || !outputDir) throw new Error("Invalid isolated reader input");
+    const pool = createPool({ uri: databaseUrl, connectionLimit: 1, timezone: "Z" });
+    try {
+      const [[session]] = await pool.query<RowDataPacket[]>("SELECT CONNECTION_ID() AS id");
+      vi.mocked(getDb).mockResolvedValue(drizzle(pool) as unknown as Awaited<ReturnType<typeof getDb>>);
+      const alias = normalizeFoodName("Apelido inaugural process-restart");
+      const own = await resolveRestartFixture(alias, holder);
+      const foreign = await resolveRestartFixture(alias, other);
+      writeFileSync(join(outputDir, "result.json"), JSON.stringify({
+        pid: process.pid, session: String(session.id), own, foreign,
+      }), { flag: "wx", mode: 0o600 });
+    } finally { await pool.end(); }
+  });
+});
+
+
+describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revogação explícita, atomicidade e leitura canônica", () => {
   const pool = databaseUrl ? createPool({ uri: databaseUrl, connectionLimit: 8, timezone: "Z" }) : undefined!;
   const db = databaseUrl ? drizzle(pool) : undefined!;
   let owner: number;
@@ -126,6 +180,15 @@ describe.runIf(Boolean(databaseUrl))("TiDB descartável: revogação explícita,
 
   beforeAll(async () => {
     vi.mocked(getDb).mockResolvedValue(db as unknown as Awaited<ReturnType<typeof getDb>>);
+    if (precommitChild) {
+      if (!databaseUrl || process.env.DATABASE_URL) throw new Error("Invalid isolated precommit environment");
+      owner = Number(process.env.FOOD_V2_ALIAS_FIXTURE_HOLDER);
+      other = Number(process.env.FOOD_V2_ALIAS_FIXTURE_OTHER);
+      if (!Number.isSafeInteger(owner) || owner <= 0 || !Number.isSafeInteger(other) || other <= 0 || owner === other) {
+        throw new Error("Invalid precommit fixture users");
+      }
+      return;
+    }
     for (const suffix of ["owner", "other"]) {
       const id = await insert("INSERT INTO users (openId, name) VALUES (?, 'Fixture revocation')", [`revocation:${suffix}`]);
       if (suffix === "owner") owner = id;
@@ -158,50 +221,58 @@ describe.runIf(Boolean(databaseUrl))("TiDB descartável: revogação explícita,
   });
 
   type Problem = "legacy" | "wrong_owner" | "wrong_variant" | "wrong_alias" | "expired" | "inherited";
-  async function seed(label: string, problem?: Problem) {
+  async function seedTarget(label: string, holder: number | null, calories: number) {
     const name = `revocation fixture ${label}`;
-    const normalizedAlias = `alias fixture ${label}`;
     const foodId = await insert(`INSERT INTO foods
       (name, normalized_name, canonical_key, canonical_name, scope, owner_user_id,
        calories_kcal_per_100g, protein_grams_per_100g, carbs_grams_per_100g, fat_grams_per_100g)
-      VALUES (?, ?, ?, ?, 'user', ?, 100, 1, 2, 3)`, [name, name, `ci:revoke:food:${label}`, name, owner]);
+      VALUES (?, ?, ?, ?, ?, ?, ?, 1, 2, 3)`, [name, name, `ci:revoke:food:${label}`, name, holder === null ? 'global' : 'user', holder, calories]);
     const variantId = await insert(`INSERT INTO food_variants
       (food_id, variant_type, display_name, normalized_name, identity_key, status, governance_status)
       VALUES (?, 'generic', ?, ?, ?, 'active', 'verified')`, [foodId, name, name, `ci:revoke:variant:${label}`]);
     const sourceId = await insert(`INSERT INTO food_sources (slug, name, version, source_url)
       VALUES (?, ?, 'v1', 'https://food-revocation.example.invalid/source')`, [`ci-revoke-${label}`, name]);
     await insert(`INSERT INTO food_source_read_grants
-      (source_id, source_version, status, allow_read, license_reference, approval_reference, approved_at)
-      VALUES (?, 'v1', 'approved', 1, 'https://food-revocation.example.invalid/license', 'fixture', NOW())`, [sourceId]);
+      (source_id, source_version, status, allow_read, allow_global_publication, license_reference, approval_reference, approved_at)
+      VALUES (?, 'v1', 'approved', 1, ?, 'https://food-revocation.example.invalid/license', 'fixture', NOW())`, [sourceId, holder === null ? 1 : 0]);
     await insert(`INSERT INTO food_nutrition_profiles (food_variant_id, source_id, source_version, profile_key,
       version, status, basis_quantity, basis_unit, calories_kcal, protein_g, carb_g, fat_g, content_hash, current_slot)
-      VALUES (?, ?, 'v1', ?, 1, 'verified', 100, 'g', 100, 1, 2, 3, ?, 1)`,
-    [variantId, sourceId, `ci:revoke:profile:${label}`, digest(label)]);
+      VALUES (?, ?, 'v1', ?, 1, 'verified', 100, 'g', ?, 1, 2, 3, ?, 1)`,
+    [variantId, sourceId, `ci:revoke:profile:${label}`, calories, digest(label)]);
 
+    return { foodId, variantId, sourceId };
+  }
+
+  async function seed(label: string, problem?: Problem, options: {
+    holder?: number; normalizedAlias?: string; calories?: number;
+  } = {}) {
+    const holder = options.holder ?? owner;
+    const normalizedAlias = options.normalizedAlias ?? `alias fixture ${label}`;
+    const { foodId, variantId } = await seedTarget(label, holder, options.calories ?? 100);
     const confirmedAt = new Date(Math.floor(Date.now() / 1000 - 60) * 1000);
     const [alias] = await db.insert(userFoodAliases).values({
-      userId: owner, foodVariantId: variantId, alias: normalizedAlias, normalizedAlias, source: "user_confirmed", confirmedAt,
+      userId: holder, foodVariantId: variantId, alias: normalizedAlias, normalizedAlias, source: "user_confirmed", confirmedAt,
     });
     const aliasId = alias.insertId;
     const readAlias = async () => (await db.select().from(userFoodAliases).where(eq(userFoodAliases.id, aliasId)))[0];
     const aliasRevision = personalAliasRevision(await readAlias())!;
     const payloadJson = problem === "inherited" ? JSON.stringify({ sourceHistoryId: 21, sourceFeedbackId: 51 }) :
       JSON.stringify({ purpose: "personal_alias_confirmation", schemaVersion: 1,
-        aliasId: problem === "wrong_alias" ? aliasId + 1 : aliasId, userId: owner, variantId, aliasRevision });
+        aliasId: problem === "wrong_alias" ? aliasId + 1 : aliasId, userId: holder, variantId, aliasRevision });
     const confirmationHash = digest(payloadJson);
     const [proof] = problem === "legacy" ? [{ insertId: 2147483647 }] : await db.insert(foodEvidence).values({
       subjectKey: personalAliasConfirmationSubject(aliasId), foodVariantId: problem === "wrong_variant" ? null : variantId,
-      ownerUserId: problem === "wrong_owner" ? other : owner, evidenceType: "user_correction", contentHash: confirmationHash,
+      ownerUserId: problem === "wrong_owner" ? other : holder, evidenceType: "user_correction", contentHash: confirmationHash,
       payloadJson, capturedAt: confirmedAt, retentionUntil: new Date(Date.now() + (problem === "expired" ? -1000 : 2 * 60 * 60 * 1000)),
     });
     const input = { aliasId, variantId, aliasRevision, confirmationId: proof.insertId, confirmationHash,
       requestKey: "fixture_revocation_request_01" };
     const issuer: Dependencies["lockConfirmationAuthority"] = async (_read, bound) => (
-      bound.userId === owner && bound.aliasId === aliasId && bound.variantId === variantId &&
+      bound.userId === holder && bound.aliasId === aliasId && bound.variantId === variantId &&
       bound.aliasRevision === aliasRevision && bound.confirmationId === proof.insertId && bound.confirmationHash === confirmationHash
     ) ? { ...bound, authority: "personal_alias_confirmation" } : null;
-    const revoke = (holder = owner, lockConfirmationAuthority = issuer, txDb: Dependencies["db"] = db) =>
-      createPersonalAliasRevocation({ db: txDb, authenticateHolder: async () => holder, lockConfirmationAuthority });
+    const revoke = (actor = holder, lockConfirmationAuthority = issuer, txDb: Dependencies["db"] = db) =>
+      createPersonalAliasRevocation({ db: txDb, authenticateHolder: async () => actor, lockConfirmationAuthority });
     const readProof = async () => (await db.select().from(foodEvidence).where(eq(foodEvidence.id, proof.insertId)))[0];
     const observe = (userId: number) => observeAlias(normalizedAlias, userId);
     return { input, normalizedAlias, revoke, readAlias, readProof, observe, issuer, foodId };
@@ -357,6 +428,42 @@ describe.runIf(Boolean(databaseUrl))("TiDB descartável: revogação explícita,
     expect(await f.readAlias()).toMatchObject({ status: "revoked", currentSlot: null });
   });
 
+  it("#1309 reentrega só o recibo exato após expirar a confirmação original", async () => {
+    const f = await seed("expired-revocation-receipt");
+    const warm = createPool({ uri: databaseUrl!, connectionLimit: 1, timezone: "Z" });
+    const cold = createPool({ uri: databaseUrl!, connectionLimit: 1, timezone: "Z" });
+    try {
+      const [[warmSession]] = await warm.query<RowDataPacket[]>("SELECT CONNECTION_ID() AS id");
+      const original = await f.revoke(owner, f.issuer, drizzle(warm))(f.input);
+      expect(original).toMatchObject({ kind: "revoked" });
+      const revokedRow = await f.readAlias();
+      expect(revokedRow).toMatchObject({ status: "revoked", currentSlot: null });
+
+      // Change only the synthetic proof's expiry; the stored request remains untouched.
+      const proof = await f.readProof();
+      const expiry = new Date(proof.capturedAt.getTime() + 1000);
+      const [expired] = await db.update(foodEvidence).set({ retentionUntil: expiry })
+        .where(and(eq(foodEvidence.id, f.input.confirmationId), eq(foodEvidence.ownerUserId, owner)));
+      expect(expired.affectedRows).toBe(1);
+      expect((await f.readProof()).retentionUntil).toEqual(expiry);
+      expect(expiry.getTime()).toBeLessThan(Date.now());
+
+      const [[coldSession]] = await cold.query<RowDataPacket[]>("SELECT CONNECTION_ID() AS id");
+      expect(String(coldSession.id)).toMatch(/^[1-9][0-9]*$/);
+      expect(String(coldSession.id)).not.toBe(String(warmSession.id));
+      const noNewAuthority = vi.fn(async () => null);
+      const coldDb = drizzle(cold);
+      const replay = f.revoke(owner, noNewAuthority, coldDb);
+      expect(await replay(f.input)).toEqual(original);
+      expect(await replay({ ...f.input, requestKey: "another_revocation_request" })).toEqual(denied);
+      expect(await f.revoke(other, noNewAuthority, coldDb)(f.input)).toEqual(denied);
+      expect(noNewAuthority).not.toHaveBeenCalled();
+      expect(await f.readAlias()).toEqual(revokedRow);
+    } finally {
+      await Promise.all([warm.end(), cold.end()]);
+    }
+  });
+
   it("erro SQL após o CAS desfaz status, slot e recibo juntos", async () => {
     const f = await seed("rollback");
     const row = await f.readAlias();
@@ -381,13 +488,13 @@ describe.runIf(Boolean(databaseUrl))("TiDB descartável: revogação explícita,
   // Test-only adapter: the operation relation and authority below are fixtures,
   // not a migration, a product issuer, or an approved data-retention policy.
   const fixtureOperationTable = "ci_first_private_alias_operation";
-  async function firstAliasFixture(label: string) {
-    const f = await seed("acquisition-target-" + label);
+  const fixtureProofTable = "ci_first_private_alias_proof";
+  async function firstAliasFixture(label: string, existingVariantId?: number) {
+    const variantId = existingVariantId ?? (await seed("acquisition-target-" + label)).input.variantId;
     await pool.query(`CREATE TABLE IF NOT EXISTS ${fixtureOperationTable} (
       holder INT NOT NULL, request_key VARBINARY(128) NOT NULL, fingerprint CHAR(64) NOT NULL,
       alias_id INT NOT NULL, receipt_json TEXT NOT NULL, PRIMARY KEY(holder, request_key)
     )`);
-    const variantId = f.input.variantId;
     const variantRevision = digest("ci:known-eligible:" + variantId);
     const command = {
       alias: "Apelido inaugural " + label, variantId, variantRevision,
@@ -396,13 +503,31 @@ describe.runIf(Boolean(databaseUrl))("TiDB descartável: revogação explícita,
     const normalizedAlias = normalizeFoodName(command.alias);
     const failure = new Error("fixture: fail between alias and evidence write");
 
-    function service(options: { holder?: number; approved?: Omit<typeof command, "requestKey"> & { requestKey: string }; fail?: boolean } = {}) {
+    async function freezeSyntheticProof(now: number) {
+      await pool.query(`CREATE TABLE IF NOT EXISTS ${fixtureProofTable} (
+        holder INT NOT NULL, request_key VARBINARY(128) NOT NULL, full_alias VARBINARY(512) NOT NULL,
+        normalized_alias VARBINARY(512) NOT NULL, variant_id INT NOT NULL, variant_revision BINARY(64) NOT NULL,
+        confirmed_ms BIGINT NOT NULL, valid_until_ms BIGINT NOT NULL, evidence_until_ms BIGINT NOT NULL,
+        PRIMARY KEY(holder, request_key)
+      )`);
+      const timestamps = {confirmedAtMs: now - 1000, validUntilMs: now + 60_000, evidenceUntilMs: now + 120_000};
+      await pool.execute(`INSERT INTO ${fixtureProofTable} VALUES (?,?,?,?,?,?,?,?,?)`,
+        [owner, command.requestKey, command.alias, normalizedAlias, variantId, variantRevision,
+          timestamps.confirmedAtMs, timestamps.validUntilMs, timestamps.evidenceUntilMs]);
+      return timestamps;
+    }
+
+    function service(options: {
+      holder?: number; approved?: Omit<typeof command, "requestKey"> & { requestKey: string }; fail?: boolean;
+      fixedClock?: number; staged?: (receipt: CreationReceipt) => never;
+      committed?: (receipt: CreationReceipt) => never;
+    } = {}) {
       const holder = options.holder ?? owner;
       const approved = options.approved ?? command;
       return createFirstPrivateAlias({
         authenticateHolder: async () => holder,
         normalizeAlias: normalizeFoodName,
-        nowMs: Date.now,
+        nowMs: options.fixedClock === undefined ? Date.now : () => options.fixedClock!,
         transact: async work => {
           const c = await pool.getConnection();
           try {
@@ -410,6 +535,7 @@ describe.runIf(Boolean(databaseUrl))("TiDB descartável: revogação explícita,
             const [[actor]] = await c.execute<RowDataPacket[]>(
               "SELECT id FROM users WHERE id=? FOR UPDATE", [holder]);
             if (actor?.id !== holder) throw new Error("fixture: missing holder");
+            let writtenReceipt: CreationReceipt | undefined;
             const tx: PersonalAliasCreationTx = {
               async readRequest(user, key) {
                 const [[r]] = await c.execute<RowDataPacket[]>(`SELECT o.fingerprint, o.receipt_json, a.status
@@ -423,6 +549,15 @@ describe.runIf(Boolean(databaseUrl))("TiDB descartável: revogação explícita,
                 return !!r;
               },
               async readProof(target) {
+                if (options.fixedClock !== undefined) {
+                  const [[proof]] = await c.execute<RowDataPacket[]>(`SELECT confirmed_ms, valid_until_ms, evidence_until_ms
+                    FROM ${fixtureProofTable} WHERE holder=? AND request_key=? AND full_alias=? AND normalized_alias=?
+                      AND variant_id=? AND variant_revision=? FOR UPDATE`,
+                    [target.holderId, target.requestKey, target.alias, target.normalizedAlias, target.variantId, target.variantRevision]);
+                  if (!proof) return null;
+                  return { ...target, purpose: "first_private_alias", confirmedAtMs: Number(proof.confirmed_ms),
+                    validUntilMs: Number(proof.valid_until_ms), evidenceUntilMs: Number(proof.evidence_until_ms) };
+                }
                 if (holder !== owner || target.holderId !== owner || target.normalizedAlias !== normalizedAlias ||
                     target.alias !== approved.alias || target.requestKey !== approved.requestKey ||
                     target.variantId !== approved.variantId || target.variantRevision !== approved.variantRevision) return null;
@@ -461,10 +596,14 @@ describe.runIf(Boolean(databaseUrl))("TiDB descartável: revogação explícita,
                 await c.execute(`INSERT INTO ${fixtureOperationTable}
                   (holder,request_key,fingerprint,alias_id,receipt_json) VALUES(?,?,?,?,?)`,
                 [user,key,fingerprint,receipt.aliasId,JSON.stringify(receipt)]);
+                writtenReceipt = receipt;
+                if (options.staged) options.staged(receipt);
               },
             };
             const result = await work(tx);
+            if (options.committed && !writtenReceipt) throw new Error("fixture: missing newly written receipt");
             await c.commit();
+            if (options.committed && writtenReceipt) options.committed(writtenReceipt);
             return result;
           } catch (error) {
             await c.rollback();
@@ -496,7 +635,7 @@ describe.runIf(Boolean(databaseUrl))("TiDB descartável: revogação explícita,
         WHERE holder=? AND request_key=?`, [owner,command.requestKey]);
       return { aliases, evidence:Number(e.total), operations:Number(o.total) };
     }
-    return { command, failure, normalizedAlias, revoker, rows, service };
+    return { command, failure, freezeSyntheticProof, normalizedAlias, revoker, rows, service };
   }
 
   it("primeira confirmação deixa recibo legível; retry após revogação não ressuscita", async () => {
@@ -532,6 +671,365 @@ describe.runIf(Boolean(databaseUrl))("TiDB descartável: revogação explícita,
     expect(await f.service({approved:freshKey})(freshKey)).toEqual({kind:"conflict"});
     expect(await f.rows()).toEqual(revoked);
   });
+
+  it("primeira aquisição preserva o alias global homônimo e não publica outra linha global", async () => {
+    const f = await firstAliasFixture("global-write-boundary");
+    const catalog = await seedTarget("acquisition-global-control", null, 200);
+    const aliasId = await insert(`INSERT INTO food_aliases
+      (food_id, food_variant_id, alias, normalized_alias, status, governance_status, source_id, source_version)
+      VALUES (?, ?, ?, ?, 'active', 'verified', ?, 'v1')`,
+    [catalog.foodId, catalog.variantId, f.command.alias, f.normalizedAlias, catalog.sourceId]);
+
+    // An ineligible row may be invisible to the resolver. The SQL oracle
+    // deliberately includes every status, locale and governance state.
+    const globalRows = async () => (await pool.execute<RowDataPacket[]>(`SELECT
+      id, food_id, food_variant_id, alias, normalized_alias, locale, status,
+      governance_status, revision, source_id, source_version, created_at, updated_at
+      FROM food_aliases WHERE normalized_alias=? ORDER BY id`, [f.normalizedAlias]))[0];
+    const globalBefore = await globalRows();
+    expect(globalBefore).toEqual([expect.objectContaining({
+      id: aliasId, food_variant_id: catalog.variantId, status: "active", governance_status: "verified",
+    })]);
+    const asGlobal = {action: "propose", variantId: catalog.variantId, grams: 65, calories: 130, origin: "catalog"};
+    const resolvePair = () => onFreshDatabaseSession(async () => ({
+      own: await resolveRestartFixture(f.normalizedAlias, owner),
+      foreign: await resolveRestartFixture(f.normalizedAlias, other),
+    }));
+    const baseline = await resolvePair();
+    expect(baseline.result.own).toEqual(asGlobal);
+    expect(baseline.result.foreign).toEqual(asGlobal);
+
+    const create = f.service();
+    const created = await create(f.command);
+    if (created.kind !== "created") throw new Error("fixture: missing personal acquisition");
+    expect(created.receipt.variantId).not.toBe(catalog.variantId);
+    expect(await globalRows()).toEqual(globalBefore);
+    const written = await f.rows();
+    expect(written).toMatchObject({
+      aliases: [{id: created.receipt.aliasId, status: "active", current_slot: 1}], operations: 1,
+    });
+
+    expect(await create(f.command)).toEqual({kind: "replayed", receipt: created.receipt});
+    const after = await resolvePair();
+    expect(after.result.own).toEqual({
+      action: "propose", variantId: created.receipt.variantId, grams: 65, calories: 65, origin: "memory",
+    });
+    expect(after.result.foreign).toEqual(asGlobal);
+    expect(await globalRows()).toEqual(globalBefore);
+    expect(await f.rows()).toEqual(written);
+  });
+
+  it("mede reuso literal no resolvedor após a primeira aquisição e antes e depois da revogação", async () => {
+    const f = await firstAliasFixture("resolver-literal");
+    const literal = `65 g de ${f.normalizedAlias}`;
+    const observation = buildFoodObservationFixture({
+      observationId: "fixture-alias-literal",
+      rawInput: literal,
+      normalizedInput: literal,
+      identityHints: { foodName: f.normalizedAlias },
+      quantityHints: { value: 65, unit: "g", servingText: null },
+      surfaceSpan: { span: { start: 0, end: literal.length } },
+      evidence: [],
+    });
+    // Fresh independent reads, with no previous decision or stored nutrition
+    // injected into the resolver. Only the holder and knowledge state vary.
+    const resolve = (userId: number) => resolveFoodObservation(observation, {
+      userId, traceId: "fixture:alias-literal", knowledgeRevision: "fixture:fixed-catalog",
+      policyVersion: "fixture:policy", resolverVersion: "fixture:resolver",
+    }, createFoodV2KnowledgeRepository());
+    const assertNoResolution = (decision: Awaited<ReturnType<typeof resolve>>) => {
+      expect(decision.nextAction).not.toBe("propose");
+      expect(decision.identity.variantId).toBeNull();
+      expect(decision.nutrition.consumed).toBeNull();
+    };
+
+    const before = await onFreshDatabaseSession(() => resolve(owner));
+    assertNoResolution(before.result);
+    const created = await f.service()(f.command);
+    if (created.kind !== "created") throw new Error("fixture: missing acquisition");
+    const { receipt } = created;
+
+    const after = await onFreshDatabaseSession(async () => ({
+      own: await resolve(owner),
+      other: await resolve(other),
+    }));
+    expect(after.result.own).toMatchObject({
+      nextAction: "propose", identity: { variantId: receipt.variantId },
+      quantity: { value: 65, unit: "g", grams: 65 },
+      nutrition: { consumed: { calories: 65 } },
+    });
+    assertNoResolution(after.result.other);
+
+    expect(await f.revoker(receipt, db)({...receipt, requestKey: "ci_exact_resolver_literal"}))
+      .toMatchObject({kind: "revoked"});
+    const retired = await onFreshDatabaseSession(() => resolve(owner));
+    assertNoResolution(retired.result);
+    expect(new Set([before.id, after.id, retired.id]).size).toBe(3);
+  });
+
+  it("relê o alias confirmado após commit em outro processo sem vazar para outro titular", async () => {
+    const f = await firstAliasFixture("process-restart");
+    const before = await onFreshDatabaseSession(async () => ({
+      own: await resolveRestartFixture(f.normalizedAlias, owner),
+      foreign: await resolveRestartFixture(f.normalizedAlias, other),
+    }));
+    for (const result of Object.values(before.result)) {
+      expect(result.action).not.toBe("propose");
+      expect(result).toMatchObject({variantId: null, calories: null});
+    }
+    const created = await f.service()(f.command);
+    if (created.kind !== "created") throw new Error("fixture: missing committed acquisition");
+    const stored = await f.rows();
+    expect(stored).toMatchObject({aliases: [{id: created.receipt.aliasId, status: "active", current_slot: 1}], operations: 1});
+
+    const exchange = mkdtempSync(join(tmpdir(), "food-v2-alias-restart-"));
+    try {
+      const require = createRequire(import.meta.url);
+      const runner = join(dirname(require.resolve("vitest/package.json")), "vitest.mjs");
+      const child = spawnSync(process.execPath, [runner, "run", fileURLToPath(import.meta.url),
+        "--testNamePattern", restartReaderTitle, "--pool=threads", "--maxWorkers=1", "--minWorkers=1"], {
+        env: {
+          PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+          NODE_ENV: "test",
+          FOOD_V2_TEST_DB_ISOLATED: "1", FOOD_V2_TEST_MODE: "upgrade",
+          FOOD_V2_REVOCATION_TEST_DB: databaseUrl!, FOOD_V2_ALIAS_FIXTURE_READER: "1",
+          FOOD_V2_ALIAS_FIXTURE_HOLDER: String(owner), FOOD_V2_ALIAS_FIXTURE_OTHER: String(other),
+          FOOD_V2_ALIAS_FIXTURE_DIRECTORY: exchange,
+        },
+        encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024,
+      });
+      if (child.error) throw child.error;
+      expect(child.status, child.stderr || child.stdout).toBe(0);
+      const after = JSON.parse(readFileSync(join(exchange, "result.json"), "utf8"));
+      expect(after.pid).toBe(child.pid);
+      expect(after.pid).not.toBe(process.pid);
+      expect(after.session).toMatch(/^[1-9][0-9]*$/);
+      expect(after.session).not.toBe(before.id);
+      expect(after.own).toMatchObject({
+        action: "propose", variantId: created.receipt.variantId, grams: 65, calories: 65, origin: "memory",
+      });
+      expect(after.foreign.action).not.toBe("propose");
+      expect(after.foreign).toMatchObject({variantId: null, calories: null});
+      expect(await f.rows()).toEqual(stored);
+    } finally { rmSync(exchange, {recursive: true, force: true}); }
+  }, 45_000);
+
+  it("prefere o novo alimento explícito ao alias pessoal anterior do mesmo titular", async () => {
+    const personal = await seed("explicit-food-precedence", undefined, {
+      normalizedAlias: "alimento pessoal de teste", calories: 120,
+    });
+    const alternative = await seedTarget("explicit-food-alternative", null, 200);
+    const explicitName = "alimento alternativo de teste";
+    await insert(`INSERT INTO food_aliases
+      (food_id, food_variant_id, alias, normalized_alias, status, governance_status, source_id, source_version)
+      VALUES (?, ?, ?, ?, 'active', 'verified', ?, 'v1')`,
+      [alternative.foodId, alternative.variantId, explicitName, explicitName, alternative.sourceId]);
+    const context = { userId: owner, traceId: "fixture:explicit-food", knowledgeRevision: "fixture:fixed-catalog",
+      policyVersion: "fixture:policy", resolverVersion: "fixture:resolver" };
+    const incoming = (id: string, name: string, grams: number) => {
+      const text = `${grams} g de ${name}`;
+      return buildFoodObservationFixture({ observationId: id, rawInput: text, normalizedInput: text,
+        identityHints: { foodName: name }, quantityHints: { value: grams, unit: "g", servingText: null },
+        surfaceSpan: { sourceRef: id, span: { start: 0, end: text.length } }, evidence: [], normalizationPath: [],
+      });
+    };
+    const first = await onFreshDatabaseSession(() => resolveFoodObservation(
+      incoming("obs-explicit-food-prior", personal.normalizedAlias, 65), context, createFoodV2KnowledgeRepository()));
+    expect(first.result).toMatchObject({
+      nextAction: "propose", identity: {variantId: personal.input.variantId},
+      quantity: {grams: 65}, nutrition: {consumed: {calories: 78}},
+    });
+    const frozen = JSON.stringify(first.result);
+    const current = await onFreshDatabaseSession(() => resolveFoodObservation(
+      incoming("obs-explicit-food-new", explicitName, 50), {...context, previousDecision: first.result},
+      createFoodV2KnowledgeRepository()));
+    expect(current.id).not.toBe(first.id);
+    expect(current.result).toMatchObject({
+      nextAction: "propose", identity: {variantId: alternative.variantId},
+      quantity: {grams: 50}, nutrition: {consumed: {calories: 100}},
+    });
+    expect(current.result.evidence).toContainEqual(expect.objectContaining({
+      field: "identity.foodName", origin: "catalog", value: explicitName,
+    }));
+    expect(current.result.evidence).not.toContainEqual(expect.objectContaining({
+      field: "identity.foodName", origin: "memory", value: personal.normalizedAlias,
+    }));
+    expect(JSON.stringify(first.result)).toBe(frozen);
+    expect(await personal.readAlias()).toMatchObject({userId: owner, status: "active", currentSlot: 1});
+  });
+
+  it("revoga só o alias do titular e preserva o outro alias e a alternativa global", async () => {
+    const alias = "expressao comum de escopo fixture";
+    const g = await seedTarget("scope-fallback-global", null, 100);
+    const globalAliasId = await insert(`INSERT INTO food_aliases
+      (food_id, food_variant_id, alias, normalized_alias, status, governance_status, source_id, source_version)
+      VALUES (?, ?, ?, ?, 'active', 'verified', ?, 'v1')`, [g.foodId, g.variantId, alias, alias, g.sourceId]);
+    const literal = `50 g de ${alias}`;
+    const first = buildFoodObservationFixture({
+      observationId: "obs-scope-fixture", rawInput: literal, normalizedInput: literal,
+      identityHints: { foodName: alias }, quantityHints: { value: 50, unit: "g", servingText: null },
+      surfaceSpan: { span: { start: 0, end: literal.length } }, evidence: [],
+    });
+    const follow = buildFoodObservationFixture({
+      observationId: first.observationId, rawInput: "50 g", normalizedInput: "50 g",
+      surfaceSpan: { span: { start: 0, end: 4 } }, normalizationPath: [], evidence: [],
+      identityHints: { foodName: null }, quantityHints: { value: 50, unit: "g", servingText: null },
+    });
+    type Decision = Awaited<ReturnType<typeof resolveFoodObservation>>;
+    const run = (userId: number, previousDecision?: Decision) => resolveFoodObservation(previousDecision ? follow : first, {
+      userId, traceId: "fixture:scope", knowledgeRevision: "fixture:fixed-catalog",
+      policyVersion: "fixture:policy", resolverVersion: "fixture:resolver", previousDecision,
+    }, createFoodV2KnowledgeRepository());
+    const ex = (value: Decision, variantId: number, calories: number, origin: "catalog" | "memory") => {
+      expect(value).toMatchObject({
+        nextAction: "propose", identity: { variantId }, quantity: { grams: 50 },
+        nutrition: { consumed: { calories } },
+      });
+      expect(value.evidence).toContainEqual(expect.objectContaining({
+        field: "identity.foodName", origin, value: alias,
+        anchor: expect.objectContaining({ sourceRef: `food-lookup:${value.decisionId}` }),
+      }));
+    };
+    const baseline = await onFreshDatabaseSession(async () => [await run(owner), await run(other)] as const);
+    for (const result of baseline.result) ex(result, g.variantId, 50, "catalog");
+    // These two personal authorities are seeded: this witnesses coexistence
+    // and selective revocation, not the separate first-acquisition flow.
+    const a = await seed("scope-holder-a", undefined, { normalizedAlias: alias, calories: 180 });
+    const b = await seed("scope-holder-b", undefined, { holder: other, normalizedAlias: alias, calories: 260 });
+    const active = await onFreshDatabaseSession(async () => [await run(owner), await run(other)] as const);
+    ex(active.result[0], a.input.variantId, 90, "memory");
+    ex(active.result[1], b.input.variantId, 130, "memory");
+
+    expect(await a.revoke()(a.input)).toMatchObject({ kind: "revoked" });
+    const next = await onFreshDatabaseSession(async () => ({
+      freshA: await run(owner), freshB: await run(other),
+      continuedA: await run(owner, active.result[0]), continuedB: await run(other, active.result[1]),
+    }));
+    expect(new Set([baseline.id, active.id, next.id]).size).toBe(3);
+    ex(next.result.freshA, g.variantId, 50, "catalog");
+    ex(next.result.freshB, b.input.variantId, 130, "memory");
+    ex(next.result.continuedB, b.input.variantId, 130, "memory");
+    expect(next.result.continuedA).toMatchObject({
+      nextAction: "clarify", identity: { variantId: null }, nutrition: { consumed: null },
+    });
+    expect(next.result.continuedA.evidence).not.toContainEqual(expect.objectContaining({
+      field: "variant.variantId", value: a.input.variantId,
+    }));
+    expect(await b.readAlias()).toMatchObject({ userId: other, status: "active", currentSlot: 1 });
+    const [globalRows] = await pool.execute<RowDataPacket[]>(`SELECT id, food_variant_id, status FROM food_aliases
+      WHERE normalized_alias=?`, [alias]);
+    expect(globalRows).toEqual([expect.objectContaining({ id: globalAliasId, food_variant_id: g.variantId, status: "active" })]);
+  });
+
+  it.runIf(precommitChild)(precommitChildTitle, async () => {
+    const variantId = Number(process.env.FOOD_V2_ALIAS_FIXTURE_VARIANT);
+    const fixedClock = Number(process.env.FOOD_V2_ALIAS_FIXTURE_CLOCK);
+    const outputDir = process.env.FOOD_V2_ALIAS_FIXTURE_DIRECTORY;
+    if (!Number.isSafeInteger(variantId) || variantId <= 0 ||
+        !Number.isSafeInteger(fixedClock) || fixedClock <= 0 || !outputDir) {
+      throw new Error("Invalid isolated precommit staging input");
+    }
+    const afterCommit = process.env.FOOD_V2_ALIAS_FIXTURE_AFTER_COMMIT === "1";
+    const f = await firstAliasFixture(afterCommit ? "process-postcommit" : "process-precommit", variantId);
+    const stop = (receipt: CreationReceipt): never => {
+      writeFileSync(join(outputDir, afterCommit ? "committed.json" : "staged.json"),
+        JSON.stringify({pid: process.pid, receipt}), {flag: "wx", mode: 0o600});
+      process.kill(process.pid, "SIGKILL");
+      throw new Error("fixture process survived termination");
+    };
+    await f.service(afterCommit ? {fixedClock, committed: stop} : {fixedClock, staged: stop})(f.command);
+    throw new Error("fixture child returned from the isolated attempt");
+  });
+
+  it.skipIf(precommitChild)("retoma confirmação persistida após queda antes do commit", async () => {
+    const f = await firstAliasFixture("process-precommit");
+    const fixedClock = Date.now();
+    const frozen = await f.freezeSyntheticProof(fixedClock);
+    const baseline = await f.rows();
+    const exchange = mkdtempSync(join(tmpdir(), "food-v2-alias-precommit-"));
+    try {
+      const require = createRequire(import.meta.url);
+      const runner = join(dirname(require.resolve("vitest/package.json")), "vitest.mjs");
+      const child = spawnSync(process.execPath, [runner, "run", fileURLToPath(import.meta.url),
+        "--testNamePattern", precommitChildTitle, "--pool=threads", "--maxWorkers=1", "--minWorkers=1"], {
+        env: {
+          PATH: `${dirname(process.execPath)}:/usr/bin:/bin`, NODE_ENV: "test",
+          FOOD_V2_TEST_DB_ISOLATED: "1", FOOD_V2_TEST_MODE: "upgrade",
+          FOOD_V2_REVOCATION_TEST_DB: databaseUrl!, FOOD_V2_ALIAS_FIXTURE_PRECOMMIT: "1",
+          FOOD_V2_ALIAS_FIXTURE_HOLDER: String(owner), FOOD_V2_ALIAS_FIXTURE_OTHER: String(other),
+          FOOD_V2_ALIAS_FIXTURE_VARIANT: String(f.command.variantId),
+          FOOD_V2_ALIAS_FIXTURE_CLOCK: String(fixedClock), FOOD_V2_ALIAS_FIXTURE_DIRECTORY: exchange,
+        },
+        encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024,
+      });
+      if (child.error) throw child.error;
+      expect(child.signal, child.stderr || child.stdout).toBe("SIGKILL");
+      const staged = JSON.parse(readFileSync(join(exchange, "staged.json"), "utf8"));
+      expect(staged.pid).toBe(child.pid);
+      expect(staged.pid).not.toBe(process.pid);
+      expect(staged.receipt).toMatchObject({variantId: f.command.variantId});
+      expect(await f.rows()).toEqual(baseline);
+      expect(await f.service({holder: other, fixedClock})(f.command)).toEqual(denied);
+      expect(await f.service({fixedClock})({...f.command, variantRevision: digest("other revision")})).toEqual(denied);
+      expect(await f.rows()).toEqual(baseline);
+
+      const created = await f.service({fixedClock: fixedClock + 1})(f.command);
+      if (created.kind !== "created") throw new Error("fixture: confirmation not recoverable");
+      expect(await f.service({fixedClock: fixedClock + 2})(f.command)).toEqual({
+        kind: "replayed", receipt: created.receipt,
+      });
+      expect(await f.rows()).toMatchObject({aliases: [{id: created.receipt.aliasId, status: "active"}],
+        evidence: baseline.evidence + 1, operations: baseline.operations + 1});
+
+      const expired = await firstAliasFixture("process-precommit-expired");
+      await expired.freezeSyntheticProof(fixedClock);
+      const expiredBaseline = await expired.rows();
+      expect(await expired.service({fixedClock: frozen.validUntilMs})(expired.command)).toEqual(denied);
+      expect(await expired.rows()).toEqual(expiredBaseline);
+    } finally { rmSync(exchange, {recursive: true, force: true}); }
+  }, 45_000);
+
+  it.skipIf(precommitChild)("recupera o mesmo recibo após queda entre commit e resposta da primeira confirmação", async () => {
+    const f = await firstAliasFixture("process-postcommit");
+    const fixedClock = Date.now();
+    await f.freezeSyntheticProof(fixedClock);
+    const baseline = await f.rows();
+    const exchange = mkdtempSync(join(tmpdir(), "food-v2-alias-postcommit-"));
+    try {
+      const require = createRequire(import.meta.url);
+      const runner = join(dirname(require.resolve("vitest/package.json")), "vitest.mjs");
+      const child = spawnSync(process.execPath, [runner, "run", fileURLToPath(import.meta.url),
+        "--testNamePattern", precommitChildTitle, "--pool=threads", "--maxWorkers=1", "--minWorkers=1"], {
+        env: {
+          PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+          NODE_ENV: "test", FOOD_V2_TEST_DB_ISOLATED: "1", FOOD_V2_TEST_MODE: "upgrade",
+          FOOD_V2_REVOCATION_TEST_DB: databaseUrl!, FOOD_V2_ALIAS_FIXTURE_PRECOMMIT: "1",
+          FOOD_V2_ALIAS_FIXTURE_AFTER_COMMIT: "1",
+          FOOD_V2_ALIAS_FIXTURE_HOLDER: String(owner), FOOD_V2_ALIAS_FIXTURE_OTHER: String(other),
+          FOOD_V2_ALIAS_FIXTURE_VARIANT: String(f.command.variantId),
+          FOOD_V2_ALIAS_FIXTURE_CLOCK: String(fixedClock), FOOD_V2_ALIAS_FIXTURE_DIRECTORY: exchange,
+        },
+        encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024,
+      });
+      if (child.error) throw child.error;
+      expect(child.signal, child.stderr || child.stdout).toBe("SIGKILL");
+      const committed = JSON.parse(readFileSync(join(exchange, "committed.json"), "utf8"));
+      expect(committed.pid).toBe(child.pid);
+      expect(committed.pid).not.toBe(process.pid);
+      expect(committed.receipt).toMatchObject({variantId: f.command.variantId});
+      const stored = await f.rows();
+      expect(stored.aliases).toHaveLength(1);
+      expect(stored).toMatchObject({
+        aliases: [{id: committed.receipt.aliasId, status: "active", current_slot: 1}],
+        evidence: baseline.evidence + 1, operations: baseline.operations + 1,
+      });
+      expect(await f.service({holder: other, fixedClock: fixedClock + 1})(f.command)).toEqual(denied);
+      expect(await f.service({fixedClock: fixedClock + 2})(f.command)).toEqual({
+        kind: "replayed", receipt: committed.receipt,
+      });
+      expect(await f.rows()).toEqual(stored);
+    } finally { rmSync(exchange, {recursive: true, force: true}); }
+  }, 45_000);
 
   it("primeira confirmação serializa dois escritores e desfaz falha entre gravações", async () => {
     const f = await firstAliasFixture("race");

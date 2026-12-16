@@ -1,15 +1,24 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import mysql from "mysql2/promise";
+import { probeSnapshot } from "./test-food-v2-queue-snapshot.mjs";
 import { prepareCurrentSlotFixtures } from "./test-food-v2-current-slots.mjs";
+import { namedZone, observeNamedOverlap } from "./test-food-v2-deadline-overlap.mjs";
+import { assertDisposableUtcCutoff, probeFractionalDeadline } from "./test-food-v2-deadline-cutoff.mjs";
 
 const databaseUrl = process.env.DATABASE_URL;
 const mode = process.env.FOOD_V2_TEST_MODE;
 if (process.env.FOOD_V2_TEST_DB_ISOLATED !== "1" || !databaseUrl || !["upgrade", "rollback"].includes(mode)) {
   throw new Error("An isolated database, DATABASE_URL and FOOD_V2_TEST_MODE=upgrade|rollback are required.");
 }
-const dbName = new URL(databaseUrl).pathname.replace(/^\//, "");
-if (dbName !== `ci_foodv2_${mode}`) throw new Error("Refusing to change a database outside the dedicated CI fixture.");
+// The workflow provisions exactly these two disposable loopback URLs.
+// Compare the full literal before creating any connection or pool, including
+// credentials, port and schema. Do not echo a rejected URL into CI logs.
+const fixtureUrl = `mysql://root@127.0.0.1:4000/ci_foodv2_${mode}`;
+if (databaseUrl !== fixtureUrl) {
+  throw new Error("Refusing to connect outside the dedicated loopback TiDB fixture for this mode.");
+}
 const connection = await mysql.createConnection({ uri: databaseUrl, multipleStatements: false });
 const [[checkSetting]] = await connection.query("SHOW GLOBAL VARIABLES LIKE 'tidb_enable_check_constraint'");
 if (checkSetting && String(checkSetting.Value).toUpperCase() !== "ON") {
@@ -17,6 +26,239 @@ if (checkSetting && String(checkSetting.Value).toUpperCase() !== "ON") {
   throw new Error("TiDB CHECK enforcement is OFF; the V2 migration cannot be safely accepted.");
 }
 const pool = mysql.createPool({ uri: databaseUrl, connectionLimit: 4 });
+
+// #1309, ADR §14.4–14.5: storage-only hypothesis on disposable fixtures.
+// A first-overdue UTC instant can fit the existing column. This does not
+// define that column's production contract or implement a queue consumer.
+async function testReviewDeadlineRoundTrip(fixture) {
+  if (mode !== "upgrade") {
+    throw new Error("Deadline round-trip requires the disposable loopback upgrade fixture");
+  }
+  const vectors = [
+    { key: "spring", day: "2026-03-14", nextDay: "2026-03-15", threshold: "2026-03-15 04:00:00", offset: "-04:00", shiftHours: -4, wrong: "2026-03-14 00:00:00", previous: "2026-03-13" },
+    { key: "fall", day: "2026-11-08", nextDay: "2026-11-09", threshold: "2026-11-09 05:00:00", offset: "-05:00", shiftHours: -5, wrong: "2026-11-08 00:00:00", previous: "2026-11-07" },
+  ];
+  const name = key => "ci-foodv2:deadline:" + key;
+  const sqlDate = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/New_York", year: "numeric", month: "2-digit", day: "2-digit",
+  });
+  const civilDay = instant => {
+    const parts = Object.fromEntries(sqlDate.formatToParts(instant).map(({ type, value }) => [type, value]));
+    return parts.year + "-" + parts.month + "-" + parts.day;
+  };
+  const utcMillis = value => Date.parse(value.replace(" ", "T") + "Z");
+  const withSession = async (offset, run) => {
+    const conn = await mysql.createConnection({ uri: databaseUrl, multipleStatements: false });
+    try {
+      try {
+        await conn.query("SET SESSION time_zone = ?", [offset]);
+      } catch (error) {
+        if (offset !== namedZone || error?.code !== "ER_UNKNOWN_TIME_ZONE") throw error;
+        const unavailable = new Error("Named TiDB session timezone does not exist", { cause: error });
+        unavailable.name = "NamedZoneUnavailable";
+        throw unavailable;
+      }
+      const [[session]] = await conn.query("SELECT @@session.time_zone AS zone, CONNECTION_ID() AS id");
+      assert.equal(session.zone, offset);
+      return await run(conn, String(session.id));
+    } finally {
+      await conn.end();
+    }
+  };
+  const read = async (conn, key) => {
+    const [[row]] = await conn.execute(
+      "SELECT DATE_FORMAT(deadline_at, '%Y-%m-%d %H:%i:%s') AS stamp, priority_score AS score FROM food_review_cases WHERE case_key=?",
+      [name(key)],
+    );
+    assert.ok(row);
+    return row;
+  };
+  // CI uses plain Node for this script. Load the actual TypeScript column only
+  // inside the guarded upgrade path, not a second definition of the schema.
+  const [{ drizzle }, { eq }, { tsImport }] = await Promise.all([
+    import("drizzle-orm/mysql2"),
+    import("drizzle-orm"),
+    import("tsx/esm/api"),
+  ]);
+  const { foodReviewCases } = await tsImport("../drizzle/food-intelligence-v2-schema.ts", import.meta.url);
+  const readTypedDeadline = async (conn, key) => {
+    // Pass the same isolated connection whose SQL session zone was verified.
+    const rows = await drizzle(conn).select({ deadlineAt: foodReviewCases.deadlineAt })
+      .from(foodReviewCases).where(eq(foodReviewCases.caseKey, name(key)));
+    assert.equal(rows.length, 1);
+    return rows[0].deadlineAt;
+  };
+  const readEpoch = async (conn, key) => {
+    const value = await readTypedDeadline(conn, key);
+    assert.ok(value instanceof Date && Number.isFinite(value.getTime()), "expected a typed deadline Date");
+    return value.getTime();
+  };
+  const writer = await withSession("+00:00", async (conn, id) => {
+    const insert = (key, stamp) => conn.execute(
+      "INSERT INTO food_review_cases (case_key, case_type, target_artifact_type, target_artifact_id, target_revision, target_content_hash, priority_score, deadline_at) VALUES (?, 'profile', 'nutrition_profile', ?, 1, ?, 12, ?)",
+      [name(key), String(fixture.foodId), "4".repeat(64), stamp],
+    );
+    for (const v of vectors) {
+      await insert(v.key, v.threshold);
+      await insert(v.key + "-wrong", v.wrong);
+    }
+    await insert("missing", null);
+    const [result] = await conn.execute("UPDATE food_review_cases SET priority_score=2 WHERE case_key=?", [name("spring")]);
+    assert.equal(result.affectedRows, 1);
+    return id;
+  });
+  // SQL-only diagnostic: compare server-side epoch seconds as text, without
+  // the driver's temporal decoder. This is not a runtime adapter or contract.
+  const expectedEpochRows = new Map([
+    ...vectors.flatMap(v => [
+      [name(v.key), String(utcMillis(v.threshold) / 1000)],
+      [name(v.key + "-wrong"), String(utcMillis(v.wrong) / 1000)],
+    ]),
+    [name("missing"), null],
+  ]);
+  const assertSqlEpochProjection = async conn => {
+    const keys = [...expectedEpochRows.keys()];
+    const placeholders = keys.map(() => "?").join(", ");
+    const [rows] = await conn.execute(
+      "SELECT case_key AS fixture_key, CAST(UNIX_TIMESTAMP(deadline_at) AS CHAR) AS epoch_seconds FROM food_review_cases WHERE case_key IN (" + placeholders + ")",
+      keys,
+    );
+    assert.equal(rows.length, keys.length, "epoch projection must include every fixture");
+    const observed = new Map();
+    for (const row of rows) {
+      assert.ok(expectedEpochRows.has(row.fixture_key) && !observed.has(row.fixture_key),
+        "epoch projection returned an unexpected or duplicate fixture");
+      observed.set(row.fixture_key, row.epoch_seconds);
+    }
+    assert.deepEqual(observed, expectedEpochRows, "SQL epoch projection must preserve exact seconds and null");
+  };
+  const sessionIds = new Set([writer]);
+  const requireFresh = id => {
+    assert.equal(sessionIds.has(id), false, "expected a new TiDB session");
+    sessionIds.add(id);
+  };
+  await withSession("+00:00", async (conn, id) => {
+    requireFresh(id);
+    await assertSqlEpochProjection(conn);
+    assert.equal((await read(conn, "missing")).stamp, null);
+    assert.equal(await readTypedDeadline(conn, "missing"), null);
+    for (const v of vectors) {
+      const original = await read(conn, v.key);
+      assert.equal(original.stamp, v.threshold);
+      assert.equal(await readEpoch(conn, v.key), utcMillis(v.threshold));
+      assert.equal(Number(original.score), v.key === "spring" ? 2 : 12);
+      const last = utcMillis(v.threshold) - 1;
+      const overdue = instant => instant >= utcMillis(original.stamp);
+      assert.equal(civilDay(last), v.day);
+      assert.equal(overdue(last), false);
+      assert.equal(overdue(last + 1), true);
+      const wrong = (await read(conn, v.key + "-wrong")).stamp;
+      assert.equal(wrong, v.wrong);
+      assert.equal(civilDay(utcMillis(wrong)), v.previous);
+    }
+  });
+  for (const v of vectors) {
+    await withSession(v.offset, async (conn, id) => {
+      requireFresh(id);
+      await assertSqlEpochProjection(conn);
+      const threshold = utcMillis(v.threshold);
+      assert.equal(civilDay(threshold), v.nextDay);
+      assert.equal((await read(conn, v.key)).stamp, v.nextDay + " 00:00:00");
+      assert.equal(await readTypedDeadline(conn, "missing"), null);
+      // Diagnostic negative, not a supported non-UTC runtime contract:
+      // the driver text is local to the TiDB session, while Drizzle parses it as UTC.
+      assert.equal(await readEpoch(conn, v.key), threshold + v.shiftHours * 3_600_000);
+    });
+  }
+  const fixedOffsetSessions = sessionIds.size;
+  let overlapWriterId;
+  const overlap = await observeNamedOverlap({
+    insert: rows => withSession("+00:00", async (conn, id) => {
+      requireFresh(id);
+      overlapWriterId = id;
+      for (const row of [...rows, { key: "havana-null", utc: null }]) {
+        const [result] = await conn.execute(
+          "INSERT INTO food_review_cases (case_key, case_type, target_artifact_type, target_artifact_id, target_revision, target_content_hash, priority_score, deadline_at) VALUES (?, 'profile', 'nutrition_profile', ?, 1, ?, 12, ?)",
+          [row.key, String(fixture.foodId), "4".repeat(64), row.utc],
+        );
+        assert.equal(result.affectedRows, 1);
+      }
+      return id;
+    }),
+    withSession: (zone, run) => withSession(zone, async (conn, id) => {
+      assert.notEqual(id, overlapWriterId, "overlap reader must not reuse its writer");
+      requireFresh(id);
+      return run(conn, id);
+    }),
+  });
+  console.log(JSON.stringify({ event: "food_v2_deadline_named_overlap.result", ...overlap }));
+  // A separate verified UTC session tests only the selection predicate, not the queue.
+  await withSession("+00:00", async (conn, id) => {
+    requireFresh(id);
+    await assertDisposableUtcCutoff(conn, id);
+    const fractional = await probeFractionalDeadline(conn, id);
+    console.log(JSON.stringify({
+      event: "food_v2_deadline_fractional_cutoff_diagnostic.passed",
+      zone: "+00:00", boundEcho: true, ...fractional,
+    }));
+  });
+  // Pin the host TZ per child, without changing this process or propagating
+  // its environment wholesale. The child independently checks loopback and mode.
+  const bindProbeModule = new URL("./test-food-v2-deadline-cutoff.mjs", import.meta.url).href;
+  const bindWorker = "import mysql from 'mysql2/promise';" +
+    "const {probeDeadlineDriverBinding}=await import(process.argv[1]);" +
+    "console.log(JSON.stringify(await probeDeadlineDriverBinding(mysql,process.env)));";
+  for (const hostZone of ["UTC", "America/Sao_Paulo"]) {
+    const report = JSON.parse(execFileSync(process.execPath,
+      ["--input-type=module", "-e", bindWorker, bindProbeModule], {
+        env: { TZ: hostZone, DATABASE_URL: databaseUrl,
+          FOOD_V2_TEST_MODE: mode, FOOD_V2_TEST_DB_ISOLATED: process.env.FOOD_V2_TEST_DB_ISOLATED },
+        timeout: 30_000, maxBuffer: 8192, encoding: "utf8",
+      }));
+    assert.deepEqual(report, { hostZone, sessionZone: "+00:00", samples: 12, freshReaders: 2 });
+    console.log(JSON.stringify({ event: "food_v2_deadline_driver_binding_diagnostic.passed", ...report }));
+    const tag = "FOOD_V2_RUNTIME_ADAPTER_DIAGNOSTIC ";
+    const worker = "const {probeDeadlineRuntimeAdapter}=await import(process.argv[1]);" +
+      "console.log(" + JSON.stringify(tag) + "+JSON.stringify(await probeDeadlineRuntimeAdapter()));";
+    const output = execFileSync(process.execPath,
+      ["--input-type=module", "-e", worker, bindProbeModule], {
+        env: { TZ: hostZone, DATABASE_URL: databaseUrl, FOOD_V2_TEST_MODE: mode,
+          FOOD_V2_TEST_DB_ISOLATED: process.env.FOOD_V2_TEST_DB_ISOLATED, TIDB_ENABLE_SSL: "false" },
+        timeout: 30_000, maxBuffer: 8192, encoding: "utf8",
+      });
+    const reports = output.split("\n").filter(line => line.startsWith(tag));
+    assert.equal(reports.length, 1, "expected one runtime adapter diagnostic");
+    const adapterReport = JSON.parse(reports[0].slice(tag.length));
+    assert.equal(adapterReport.typedNullPreserved, true);
+    assert.equal(adapterReport.namedShiftsMs.length, 2);
+    const orderedShifts = adapterReport.namedShiftsMs.map(sample => {
+      assert.deepEqual(Object.keys(sample), ["spring", "fall"]);
+      assert.ok(Number.isSafeInteger(sample.spring) && Number.isSafeInteger(sample.fall));
+      return [sample.spring, sample.fall];
+    });
+    assert.deepEqual(adapterReport.shiftsMs, orderedShifts);
+    console.log(JSON.stringify({ event: "food_v2_deadline_runtime_adapter_diagnostic.passed",
+      hostZone, ...adapterReport }));
+  }
+  console.log(JSON.stringify({
+    event: "food_v2_deadline_utc_cutoff_diagnostic.passed",
+    cutoffs: 6, fixtures: 3, zone: "+00:00", nullable: true,
+  }));
+  console.log(JSON.stringify({ event: "food_v2_deadline_round_trip.passed", vectors: vectors.map(v => v.key), freshRead: true }));
+  console.log(JSON.stringify({
+    event: "food_v2_deadline_sql_epoch_diagnostic.passed",
+    sessionZones: ["+00:00", ...vectors.map(v => v.offset)],
+    fixturesPerZone: expectedEpochRows.size,
+    nullable: true,
+  }));
+  console.log(JSON.stringify({
+    event: "food_v2_deadline_drizzle_read_diagnostic.passed",
+    utcVectors: vectors.map(v => v.key),
+    nonUtcShiftsHours: vectors.map(v => v.shiftHours),
+    nullable: true,
+    freshSessions: fixedOffsetSessions,
+  }));
+}
 
 const seed = async () => {
   const [u] = await connection.query(
@@ -377,6 +619,14 @@ try {
   await assertLegacyWritesAfterMigration(fixture);
   if (mode === "upgrade") {
     await slotFixtures.verifyCurrentRotation();
+    await testReviewDeadlineRoundTrip(fixture);
+    const { tsImport } = await import("tsx/esm/api");
+    const { probeMaterialityRead } = await tsImport("./test-food-v2-materiality-tidb.ts", import.meta.url);
+    await probeMaterialityRead(connection, fixture, process.env);
+    const queueSnapshot = await probeSnapshot(process.env, uri =>
+      mysql.createConnection({ uri, multipleStatements: false, connectTimeout: 5000 })
+    );
+    console.log(JSON.stringify({ event: "food_v2_queue_snapshot_diagnostic.passed", ...queueSnapshot }));
     await testUpgrade(fixture);
   } else {
     const revocationReversed = await applyFile("../drizzle/rollback/0058_food_v2_personal_alias_revocation_receipt.sql");

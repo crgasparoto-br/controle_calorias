@@ -163,6 +163,39 @@ describe("#1306 C3: pre-registration and offline calibration", () => {
     expect(() => verifyCalibrationPlan({ ...plan, parameter: "not-existent" as CalibrationPlan["parameter"] })).toThrow();
   });
 
+  it.each([
+    "source=label;field=protein",
+    "source=official database;field=calories",
+    "source=label v2/2026;field=total_sugars",
+  ])("accepts one explicit confidence source and one field: %j", scope => {
+    expect(() => verifyCalibrationPlan({
+      ...parameterPlan(), parameter: "confidence:source-field", scope,
+    })).not.toThrow();
+  });
+
+  it.each([
+    "subsource=label;field=protein",
+    "source=label;field=protein;field=fat",
+    "source=label;field=protein;source=database",
+    "source=label;field= ",
+    "source= ;field=protein",
+    "source=label;field=protein\nfat",
+    "source=label;field=protein=calories",
+    "source=label;",
+    "source=*;field=protein",
+    "source=label;field=*",
+    "source=label-*;field=protein",
+    "source=ALL;field=calories",
+    "source=label;field=global",
+    "source=label/database;field=protein|fat",
+    "source=label,database;field=protein",
+    "source=label;field=protein,fat",
+  ])("rejects confidence scope without exactly one explicit source and field: %j", scope => {
+    expect(() => verifyCalibrationPlan({
+      ...parameterPlan(), parameter: "confidence:source-field", scope,
+    })).toThrow("calibration: confidence requires explicit source and field");
+  });
+
   it("validates units independently, not with one generic numeric threshold", () => {
     const plan = parameterPlan();
     const change = (parameter: CalibrationPlan["parameter"], value: string | number) => ({
@@ -171,7 +204,9 @@ describe("#1306 C3: pre-registration and offline calibration", () => {
     expect(() => verifyCalibrationPlan(change("search:candidate-limit", 1.5))).toThrow();
     expect(() => verifyCalibrationPlan(change("search:semantic-similarity", 1.5))).toThrow();
     expect(() => verifyCalibrationPlan(change("search:top-margin", -1))).toThrow();
-    expect(() => verifyCalibrationPlan(change("confidence:source-field", 1.01))).toThrow();
+    expect(() => verifyCalibrationPlan({
+      ...change("confidence:source-field", 1.01), scope: "source=label;field=protein",
+    })).toThrow("calibration: probability outside [0,1]");
     expect(() => verifyCalibrationPlan(change("materiality:profile-macros", -0.01))).toThrow();
     expect(() => verifyCalibrationPlan(change("search:text-algorithm", 0.5))).toThrow();
     expect(() => verifyCalibrationPlan({
@@ -441,6 +476,37 @@ describe("#1306: identidade canônica de calibração e holdout", () => {
       .toThrow(/split membership mismatch/);
     expect(() => evaluateLockedHoldout(plan, lock, baseline,
       { ...trial, runId: proof.candidates[0].runId }, proof)).toThrow(/holdout exposed/);
+  });
+
+  it("reports baseline and selected holdout counts by fixed decision class, even on rejection", () => {
+    const { plan, proof, lock } = lockFixture();
+    const baseline = evidence("baseline", 12, "holdout");
+    const trial = evidence("candidate-a", 14, "holdout");
+    const outcome = evaluateLockedHoldout(plan, lock, baseline, trial, proof);
+    expect(outcome).toMatchObject({ status: "rejected", approved: false });
+    expect(outcome.comparison?.baseline).toMatchObject({
+      cases: baseline.cases, resolvableLabeled: baseline.resolvableLabeled,
+      matchedResolvable: baseline.resolvableLabeled - 3, failedCases: 3,
+    });
+    expect(outcome.comparison?.selected).toMatchObject({
+      cases: baseline.cases, resolvableLabeled: baseline.resolvableLabeled,
+      matchedResolvable: baseline.resolvableLabeled - 1, failedCases: 1,
+    });
+    for (const [summary, failureCount] of [[outcome.comparison?.baseline, 3], [outcome.comparison?.selected, 1]] as const) {
+      expect(summary?.byDecisionClass.find(row => row.decisionClass === "resolvable"))
+        .toEqual({ decisionClass: "resolvable", cases: baseline.resolvableLabeled, failedCases: failureCount });
+      expect(summary?.byDecisionClass.reduce((sum, row) => sum + row.cases, 0)).toBe(baseline.cases);
+      expect(JSON.stringify(summary)).not.toContain(trial.caseFacts[0].caseId);
+    }
+  });
+
+  it("does not report a comparison when observed trials label the same member differently", () => {
+    const { plan, proof, lock, baseline, trial } = lockFixture();
+    const caseFacts = trial.caseFacts.map((fact, index) => index ? fact : { ...fact, brand: "distinct-synthetic-brand" });
+    const outcome = evaluateLockedHoldout(plan, lock, baseline,
+      { ...trial, caseFacts, segments: fixtureSegments(caseFacts) }, proof);
+    expect(outcome).toMatchObject({ status: "rejected", approved: false, comparison: null,
+      reasons: expect.arrayContaining(["case_universe_mismatch"]) });
   });
 
   it("rejects comparison metadata changed under an otherwise valid calibration digest", () => {

@@ -12,15 +12,20 @@ const WEEKLY_MINUTES = 60;
 const DAY_MS = 86_400_000;
 
 type Severity = 1 | 2 | 3 | 4 | 5;
-type EffortCondition =
-  | "ambiguous_identity"
-  | "missing_profile"
-  | "missing_canonical_portion"
-  | "conflicting_sources"
-  | "materiality_judgment";
-type ReadyEvidence =
-  | "associated_useful_label_barcode_or_package"
-  | "unambiguous_useful_official_source";
+const EFFORT_CONDITIONS = [
+  "ambiguous_identity",
+  "missing_profile",
+  "missing_canonical_portion",
+  "conflicting_sources",
+  "materiality_judgment",
+] as const;
+const READY_EVIDENCE = [
+  "associated_useful_label_barcode_or_package",
+  "unambiguous_useful_official_source",
+] as const;
+
+type EffortCondition = (typeof EFFORT_CONDITIONS)[number];
+type ReadyEvidence = (typeof READY_EVIDENCE)[number];
 
 // Null inputs mean not established, not zero (including lists: [] means checked none).
 // This module never derives scope, evidence or severity from a description or a live request.
@@ -48,6 +53,37 @@ function nonnegativeMinutes(value: number | null) {
   return value !== null && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
+// Serialized input can omit a factor or supply unknown entries despite the type.
+function isEstablishedList(value: unknown, allowed: readonly string[]) {
+  return (
+    Array.isArray(value) &&
+    Array.from(value).every(
+      entry => typeof entry === "string" && allowed.includes(entry)
+    )
+  );
+}
+
+type WeeklyMinutesObservation = Readonly<{
+  timeZone: string;
+  weekStartDate: string;
+  minutes: number;
+}>;
+
+function minutesForWeek(
+  observation: WeeklyMinutesObservation | null,
+  timeZone: string,
+  weekStartDate: string
+) {
+  if (
+    observation == null ||
+    observation.timeZone !== timeZone ||
+    observation.weekStartDate !== weekStartDate
+  ) {
+    return null;
+  }
+  return nonnegativeMinutes(observation.minutes);
+}
+
 export function getReviewPriorityBand(score: number) {
   if (!Number.isFinite(score) || score < 0)
     throw new RangeError("Invalid review score");
@@ -66,13 +102,17 @@ function evaluateReviewPriority(review: ReviewQueueCase, asOfMs: number) {
   };
   if (
     source === null ||
+    typeof source !== "object" ||
+    Array.isArray(source) ||
     !nonnegativeCount(source.affectedUsers90d) ||
     !nonnegativeCount(source.occurrences90d) ||
     !source.severity ||
     ![1, 2, 3, 4, 5].includes(source.severity) ||
     (source.scope !== "personal" && source.scope !== "global") ||
     source.effort === null ||
-    source.readyEvidence === null
+    source.readyEvidence === null ||
+    !isEstablishedList(source.effort, EFFORT_CONDITIONS) ||
+    !isEstablishedList(source.readyEvidence, READY_EVIDENCE)
   ) {
     return { ...base, status: "pending_assessment" } as const;
   }
@@ -113,16 +153,16 @@ function assertValidInstant(ms: number) {
 /**
  * Projects active case cycles from caller-supplied evidence, exclusively as data.
  * Local calendar target dates are inclusive, not promised SLAs or storage timestamps.
- * Capacity is observed/estimated minutes supplied for the current civil week,
- * never inferred from effort points; this function neither selects nor completes work.
+ * Capacity observations must identify the current civil week and configured zone.
+ * Unmatched observations stay unknown; this neither measures nor completes work.
  */
 export function projectReviewQueue(
   input: Readonly<{
     cases: readonly ReviewQueueCase[];
     asOfMs: number;
     timeZone: string;
-    spentMinutesThisWeek: number | null;
-    outstandingDemandMinutes: number | null;
+    spentMinutesThisWeek: WeeklyMinutesObservation | null;
+    outstandingDemandMinutes: WeeklyMinutesObservation | null;
   }>
 ) {
   const { asOfMs, timeZone, spentMinutesThisWeek, outstandingDemandMinutes } =
@@ -189,8 +229,8 @@ export function projectReviewQueue(
     )
     .sort((a, b) => a.id - b.id);
 
-  const spent = nonnegativeMinutes(spentMinutesThisWeek);
-  const outstanding = nonnegativeMinutes(outstandingDemandMinutes);
+  const spent = minutesForWeek(spentMinutesThisWeek, timeZone, weekStartDate);
+  const outstanding = minutesForWeek(outstandingDemandMinutes, timeZone, weekStartDate);
   const remainingMinutes =
     spent === null ? null : Math.max(0, WEEKLY_MINUTES - spent);
   // Either known component alone can establish overload; lack of evidence cannot clear it.
@@ -213,4 +253,168 @@ export function projectReviewQueue(
       exceedsCapacity,
     },
   };
+}
+
+type RankedCaseEstimate = Readonly<{
+  id: number;
+  cycleOpenedAtMs: number;
+  minutes: number;
+}>;
+
+type RankedEstimateSnapshot = Readonly<{
+  timeZone: string;
+  weekStartDate: string;
+  asOfMs: number;
+  cases: readonly RankedCaseEstimate[];
+}>;
+
+/**
+ * Inactive diagnostic for an estimated, contiguous prefix of ranked cases.
+ * It does not select work, estimate missing minutes, or emit alerts.
+ */
+export function projectEstimatedReviewPrefix(
+  input: Parameters<typeof projectReviewQueue>[0],
+  estimates: RankedEstimateSnapshot | null
+) {
+  const { ranked, pendingAssessment, capacity } = projectReviewQueue(input);
+  const caseRows = ranked.map(({ id, cycleOpenedAtMs, deadlineDate, overdue }) => ({
+    id, cycleOpenedAtMs, deadlineDate, overdue,
+  }));
+  const fitting: typeof caseRows = [];
+  const outside: typeof caseRows = [];
+  const unknown = () => ({
+    fitting, outside, unknown: caseRows.slice(fitting.length),
+    pendingAssessment, capacity,
+  });
+  if (
+    capacity.remainingMinutes === null ||
+    estimates?.timeZone !== capacity.timeZone ||
+    estimates.weekStartDate !== capacity.weekStartDate ||
+    estimates.asOfMs !== input.asOfMs ||
+    !Array.isArray(estimates.cases)
+  ) return unknown();
+
+  const byId = new Map<number, RankedCaseEstimate>();
+  for (const row of estimates.cases) {
+    if (
+      !row ||
+      !Number.isSafeInteger(row.id) ||
+      row.id <= 0 ||
+      byId.has(row.id)
+    ) return unknown();
+    byId.set(row.id, row);
+  }
+  let remaining = capacity.remainingMinutes;
+  for (const [index, row] of caseRows.entries()) {
+    const estimate = byId.get(row.id);
+    if (!estimate || estimate.cycleOpenedAtMs !== row.cycleOpenedAtMs)
+      return unknown();
+
+    const minutes = nonnegativeMinutes(estimate.minutes);
+    if (minutes === null) return unknown();
+    if (minutes > remaining) {
+      return {
+        fitting, outside: caseRows.slice(index), unknown: [], pendingAssessment, capacity,
+      };
+    }
+    remaining -= minutes;
+    fitting.push(row);
+  }
+  return { fitting, outside, unknown: [], pendingAssessment, capacity };
+}
+
+/**
+ * Inactive diagnostic preview, not a notification or an operational decision.
+ * An aggregate alone establishes no case attribution. Disagreeing observations
+ * are exposed rather than converted into a report or silently reconciled.
+ */
+export function projectCapacityAlertPreview(
+  input: Parameters<typeof projectEstimatedReviewPrefix>[0],
+  estimates: Parameters<typeof projectEstimatedReviewPrefix>[1]
+) {
+  const { capacity, fitting, outside, unknown, pendingAssessment } =
+    projectEstimatedReviewPrefix(input, estimates);
+  const { exceedsCapacity } = capacity;
+  // A partial prefix can prove overload but cannot disprove an aggregate.
+  // Require actual estimates for every ranked case and no unassessed cases.
+  const allFit = fitting.length > 0 && outside.length === 0 &&
+    unknown.length === 0 && pendingAssessment.length === 0;
+  if ((exceedsCapacity === false && outside.length > 0) ||
+      (exceedsCapacity === true && allFit)) {
+    return {
+      status: "inconsistent",
+      capacity,
+      evidence: {
+        aggregate: exceedsCapacity ? "overloaded" : "fits",
+        ordered: exceedsCapacity ? "fits" : "overloaded",
+        caseIds: (exceedsCapacity ? fitting : outside).map(row => row.id),
+      },
+    } as const;
+  }
+  if (exceedsCapacity !== true && outside.length === 0) {
+    return {
+      status: exceedsCapacity === false && unknown.length === 0
+        ? "not_overloaded" : "unknown",
+      capacity,
+    } as const;
+  }
+  const cases = outside.map(row => ({
+    ...row,
+    deadlineSignal: row.overdue ? "already_overdue"
+      : row.deadlineDate === null ? "no_target"
+      : row.deadlineDate < capacity.weekEndDateExclusive ? "at_risk_this_week"
+      : "outside_current_week",
+  } as const));
+  return {
+    status: "overload_preview",
+    basis: outside.length > 0 ? "ordered_estimates" : "aggregate_only",
+    capacity,
+    cases,
+    unattributedRankedIds: unknown.map(row => row.id),
+    pendingAssessmentIds: pendingAssessment.map(row => row.id),
+  } as const;
+}
+
+type CapacitySnapshotIdentity = Readonly<{
+  snapshotId: string;
+  asOfMs: number;
+}>;
+
+type SnapshotCapacityPreviewInput = Omit<
+  Parameters<typeof projectCapacityAlertPreview>[0],
+  "cases" | "spentMinutesThisWeek" | "outstandingDemandMinutes"
+> & Readonly<{
+  snapshotId: string;
+  caseSnapshot: (CapacitySnapshotIdentity & Readonly<{ cases: readonly ReviewQueueCase[] }>) | null;
+  spentMinutesThisWeek: (WeeklyMinutesObservation & CapacitySnapshotIdentity) | null;
+  outstandingDemandMinutes: (WeeklyMinutesObservation & CapacitySnapshotIdentity) | null;
+}>;
+
+/**
+ * Opt-in diagnostic for one explicitly identified snapshot. The caller must
+ * get the identity from its trusted read boundary; equality does not prove
+ * source authenticity, live freshness or a policy for accepting old data.
+ */
+export function projectCapacityAlertPreviewForSnapshot(
+  input: SnapshotCapacityPreviewInput,
+  estimates: (RankedEstimateSnapshot & CapacitySnapshotIdentity) | null
+) {
+  const hasIdentity = typeof input.snapshotId === "string" &&
+    input.snapshotId.trim() !== "" && Number.isSafeInteger(input.asOfMs);
+  const sameSnapshot = <T extends CapacitySnapshotIdentity>(source: T | null): T | null =>
+    hasIdentity && source != null && source.snapshotId === input.snapshotId &&
+      source.asOfMs === input.asOfMs ? source : null;
+  const boundCases = sameSnapshot(input.caseSnapshot);
+  const cases = boundCases !== null && Array.isArray(boundCases.cases) ? boundCases.cases : null;
+  const preview = projectCapacityAlertPreview({
+    asOfMs: input.asOfMs,
+    timeZone: input.timeZone,
+    cases: cases ?? [],
+    spentMinutesThisWeek: sameSnapshot(input.spentMinutesThisWeek),
+    outstandingDemandMinutes: sameSnapshot(input.outstandingDemandMinutes),
+  }, cases === null ? null : sameSnapshot(estimates));
+  if (cases === null && preview.status === "not_overloaded") {
+    return { status: "unknown", capacity: preview.capacity } as const;
+  }
+  return preview;
 }

@@ -891,6 +891,13 @@ trecho como “sem nome”. A abstenção não conta como cobertura da família.
   trecho retido antes de dois “mais um pouco”. O primeiro pendente tem a medida
   literal e o nome escrito, associados somente ao próprio operador; os dois
   incrementos têm âncoras distintas e continuam sem alvo e sem medida.
+- Controle A-133915 com uma única continuação: no fixture público de café com
+  açúcar e `100 ml de leite com mais um pouco`, em texto e transcrição sintética,
+  o campo legado `writtenMeasureForClarification` continua ausente. No R4
+  opt-in, só a observação pendente conserva a medida literal e o nome escrito,
+  com âncoras de fonte e vínculo ao próprio operador. O incremento permanece
+  sem dono e sem quantidade resolvidos. É caracterização focal do R4,
+  não reexecução do fluxo V1, prova do R3 selado ou aceite de A3.
 - Controle sem nome: `100 ml com mais um pouco e mais um pouco` preserva o volume
   como escrito e não atribui o volume a um alimento vizinho. Decimal e origem
   Unicode são avaliados em texto e transcrição sintética.
@@ -907,3 +914,105 @@ Este recorte não abre a reserva, não congela o P0, não encerra F34, #1341 ou
 `linguisticClarificationEvidence.test.ts` e
 `corpus/semanticConservation1341.clarification-evidence.test.ts` são fixtures
 autoriais públicas do repositório, sem provedor de IA, base ou dados reais.
+
+### Comparação selada de pares (diagnóstico R3 V2)
+
+O diagnóstico por pares reutiliza a captura e o comparador de escopos do
+perfil `r3-material-proof-v2`. O avaliador recebe o plano e um alinhamento
+de ocorrências com compromissos independentes do pré-registro. O alinhamento
+vincula o SHA-256 do plano e identifica os fatos pelos índices da referência
+fixada, não pelos IDs do parser nem por offsets idênticos em frases
+diferentes. Plano, recibo, projeção e alinhamento são confrontados antes de
+ler a referência; o formato do recibo não muda. Pré-voo e avaliação usam
+a mesma validação de exclusões, células, famílias e pares. O avaliador
+recebe os pisos e as exclusões históricos do protocolo independente, não
+do plano avaliado. Índices que se repetem ou não formam correspondência
+um a um são recusados antes dos rótulos. O mesmo caso precisa ter o
+mesmo número de ocorrências em todos os pares, independentemente do lado;
+pares que não compartilham casos podem ter tamanhos diferentes. A contagem de famílias com fatos
+do tipo declarado só pode ser decidida com a referência e antecede a
+pontuação.
+
+Cada membro deve comprovar todos os fatos declarados no escopo avaliado,
+incluindo os irmãos. Omissão, duplicata, evidência estranha ao escopo
+rotulado ou fato incompatível impedem um resultado favorável. O comparador
+reporta por estrato e ordinal, sem despejar conteúdo, rótulos ou IDs. O
+contraste compara a mudança de valor de uma única medida explícita de
+ingrediente ou de um incremento com quantidade literal e sem atribuição.
+Nesse segundo caso, as duas ocorrências permanecem pendentes e sem dono,
+e a unidade não muda. Um incremento indefinido pode ser preservado sem
+quantidade, mas não recebe crédito como contraste de valor. As duas
+formas não devem ser somadas como se fossem a mesma evidência no estudo.
+A direção é conferida contra as duas referências; duas
+saídas igualmente erradas não demonstram preservação. Donos e ingredientes
+são comparados a partir do literal de origem em NFC, sem distinguir
+maiúsculas, mas preservando diacríticos. Equivalências que exijam aliases
+ou troca de grafia não são inferidas por este diagnóstico. A comparação atual
+é entre casos da mesma modalidade, partição e família. Não evidencia
+equivalência texto/transcrição, persistência, custódia oficial, autorização
+da reserva ou aceite do A3. Contagem de declarações no pré-voo não é
+contagem de resultados.
+
+O pré-voo lista em `unsupportedValueContrastKinds` os tipos declarados para
+mudança de valor que o alinhamento atual não aceita. Essa lista é diagnóstica:
+negação local e irmão independente ainda podem ser fatos acompanhados em
+pares válidos, mas não ganham crédito como contrastes autônomos de valor.
+Uma lista vazia não valida o alinhamento, as referências individuais ou os
+resultados. Os pisos do pré-registro permanecem inalterados.
+
+### Transferência explícita de vínculo entre dois alimentos (diagnóstico)
+
+As frases públicas de café e pudim exercitam o produtor R3 V2 e o oráculo
+selado em texto e em transcrição sintética. A reordenação preserva o dono
+do açúcar; a transferência literal de 2 g de açúcar do café para o pudim
+preserva a quantidade e é inválida como contraste de valor.
+
+O auxiliar isolado de projeções compara a transferência por papéis: o fato
+com ingrediente e o irmão sem ingrediente trocam os dois donos originais,
+sem mudar ingrediente, valor, unidade, estado ou os demais fatos. A medida
+do alimento inteiro segue o dono original, não o papel no par. Cada membro
+observado precisa coincidir com sua própria referência.
+
+Planos e alinhamentos na versão 1 continuam a pontuar somente preservação
+e mudança de valor. Na versão 2, a transferência tem declaração, seleção
+e mínimo de famílias próprios (`transferOwner`), além de resultado em
+`transfer-owner`. A seleção exige índices distintos para o ingrediente
+medido e o irmão independente; trocar o tipo de seleção, ou fornecer dois
+seletores no mesmo par, falha antes de ler os rótulos. Os fatos e as
+medidas integrais são conferidos no oráculo após essa validação. O
+contraste de valor e a transferência não contam um para o piso do outro.
+Além das contagens de pares, o relatório v2 traz `pairFamilyStrata`
+por divisão, modalidade, tipo de fato e relação. Ele distingue famílias
+declaradas, famílias com todos os pares daquele estrato aprovados e
+famílias com pelo menos um par não aprovado, sem expor identificadores.
+Vários pares aprovados da mesma família contam uma vez; um par não
+aprovado impede o crédito da família naquele estrato. O relatório v1
+não muda. Isso não mede famílias aprovadas no estudo A3 nem demonstra
+custódia.
+
+### Diagnóstico público: mesmo ingrediente em dois alimentos
+
+Por modalidade (texto e transcrição sintética), três enunciados contêm
+duas ocorrências locais de canela ligadas a pão e mingau, respectivamente.
+Uma inversão da ordem preserva as duas medidas; alterar apenas a medida
+do pão não altera a do mingau. As referências foram escritas a partir dos
+trechos originais, antes da captura, e o comparador exige prova de ambas
+as ocorrências para aprovar o par. Alinhamento entre donos diferentes ou
+seleção da medida que não mudou invalida a referência; omissão ou troca
+de valores na saída desqualifica o par. Duplicar a mesma ocorrência de
+medida sob outro ID é recusado no contrato antes da leitura do gabarito.
+A evidência descreve o perfil atual, sem mudança de parser, equivalência
+entre modalidades, custódia ou crédito no estudo A3.
+
+### Equivalência entre texto e transcrição sintética (diagnóstico público)
+
+Um diagnóstico test-only separado compara exatamente um caso de texto
+e um de transcrição sintética, da mesma família e partição. A declaração
+fixa o manifesto, a projeção e a bijeção de ocorrências antes da leitura
+do gabarito. Cada captura deve provar seus próprios fatos, incluindo
+origem, escopo, dono e medida. Os offsets podem diferir; não se aceita
+uma equivalência por duas saídas igualmente erradas.
+
+O resultado é separado dos pares da mesma modalidade e não entra em
+seus pisos ou contagens de famílias. Não avalia áudio, reconhecimento
+de fala, equivalência populacional, custódia ou estudo oficial A3.

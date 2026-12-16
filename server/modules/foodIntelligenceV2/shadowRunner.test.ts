@@ -7,6 +7,7 @@ import type { LinguisticLexiconStore } from "./linguisticComprehension";
 import { buildFoodShadowBaseline, buildFoodShadowEvent, summarizeFoodShadowCapabilityUsage, type FoodShadowEvent } from "./shadowComparison";
 import { readOnlyFoodKnowledge, runMealWithFoodV2Shadow } from "./shadowRunner";
 import { MAX_SHADOW_EVENT_COST_USD } from "./shadowPairing";
+import { replaySanitizedFoodShadowEvents } from "./shadowBaselineReplay";
 import { snapshotFoodV1ForShadow } from "./shadowV1Snapshot";
 
 const traceId = "b4e590ab-35bd-44cd-932a-e895e51ec7a2";
@@ -71,6 +72,43 @@ describe("#1307 read-only V1/V2 shadow execution", () => {
     expect(f.readLocal).not.toHaveBeenCalled();
     expect(f.stagePendingEvidence).not.toHaveBeenCalled();
     expect(f.emit).not.toHaveBeenCalled();
+  });
+
+  it("honors a flag-off change for the next request after a completed shadow run", async () => {
+    const f = fixture();
+    const deps = { ...f.deps, enabled: undefined };
+    const first = { text: "100 g de arroz" };
+    const second = { text: "100 g de banana" };
+    const firstV1 = baseV1();
+    const secondV1 = baseV1();
+    f.runV1.mockResolvedValueOnce(firstV1).mockResolvedValueOnce(secondV1);
+    const shadowCalls = () => [
+      f.verifyGateA, f.trackShadowTask, f.load, f.readLocal,
+      f.readPendingEvidence, f.stagePendingEvidence, f.emit,
+    ].map(mock => mock.mock.calls.length);
+    const previousFlag = process.env.FOOD_V2_SHADOW_ENABLED;
+    try {
+      process.env.FOOD_V2_SHADOW_ENABLED = "true";
+      await expect(runMealWithFoodV2Shadow(first, deps)).resolves.toBe(firstV1);
+      await f.waitForShadow();
+      expect(f.verifyGateA).toHaveBeenCalledOnce();
+      expect(f.trackShadowTask).toHaveBeenCalledOnce();
+      expect(f.load).toHaveBeenCalled();
+      expect(f.emit).toHaveBeenCalledOnce();
+      const before = shadowCalls();
+      const firstEvent = structuredClone(f.emit.mock.calls[0][0]);
+
+      process.env.FOOD_V2_SHADOW_ENABLED = "false";
+      await expect(runMealWithFoodV2Shadow(second, deps)).resolves.toBe(secondV1);
+      await f.waitForShadow();
+
+      expect(f.runV1.mock.calls).toEqual([[first], [second]]);
+      expect(shadowCalls()).toEqual(before);
+      expect(f.emit.mock.calls).toEqual([[firstEvent]]);
+    } finally {
+      if (previousFlag === undefined) delete process.env.FOOD_V2_SHADOW_ENABLED;
+      else process.env.FOOD_V2_SHADOW_ENABLED = previousFlag;
+    }
   });
 
   it("A-025 leaves V1 untouched by optional accessors when shadow is disabled or Gate A is absent", async () => {
@@ -318,6 +356,54 @@ describe("#1307 read-only V1/V2 shadow execution", () => {
     await g.waitForShadow();
   });
 
+  it("#1311 preserves an explicitly observed empty capture from the shadow runner through replay", async () => {
+    const none = fixture();
+    const missing = fixture();
+    const input = { text: "100 g de arroz" };
+    const expected = baseV1();
+    none.runV1.mockResolvedValueOnce(expected);
+    missing.runV1.mockResolvedValueOnce(expected);
+    const readUnavailable = vi.fn(() => null);
+
+    // No default capture events does not attest instrumentation coverage.
+    // This adapter explicitly reports a measured empty population instead.
+    const readEmpty = vi.fn(() => []);
+    await expect(runMealWithFoodV2Shadow(input, {
+      ...none.deps, readCapabilityEvents: readEmpty,
+    })).resolves.toBe(expected);
+    await expect(runMealWithFoodV2Shadow(input, {
+      ...missing.deps, traceId: "0ad100b8-35bd-44cd-932a-e895e51ec7a2",
+      readCapabilityEvents: readUnavailable,
+    })).resolves.toBe(expected);
+    await Promise.all([none.waitForShadow(), missing.waitForShadow()]);
+
+    expect(none.emit).toHaveBeenCalledOnce();
+    expect(missing.emit).toHaveBeenCalledOnce();
+    expect(readEmpty).toHaveBeenCalledOnce();
+    expect(readUnavailable).toHaveBeenCalledOnce();
+    expect(none.stagePendingEvidence).not.toHaveBeenCalled();
+    expect(missing.stagePendingEvidence).not.toHaveBeenCalled();
+    const empty = none.emit.mock.calls[0][0];
+    const unknown = missing.emit.mock.calls[0][0];
+    expect(empty).toMatchObject({ run: "compared", failure: "none", capabilityUsage: [] });
+    expect(unknown).toMatchObject({ run: "compared", failure: "none", capabilityUsage: null });
+    const replay = (...events: FoodShadowEvent[]) => replaySanitizedFoodShadowEvents({
+      schemaVersion: 1, kind: "food-v2-sanitized-shadow-events", events,
+    });
+    expect(replay(empty).baseline.segments[0]).toMatchObject({
+      runs: 1, capabilityUsageObservedRuns: 1, capabilityUsageUnavailableRuns: 0, external: [],
+    });
+    expect(replay(unknown).baseline.segments[0]).toMatchObject({
+      runs: 1, capabilityUsageObservedRuns: 0, capabilityUsageUnavailableRuns: 1, external: null,
+    });
+    expect(replay(empty, unknown)).toMatchObject({
+      status: "diagnostic-only", gateAApproved: false, sampleProvenanceVerified: false,
+      baseline: { rolloutEligible: false, verifiedAccuracy: null, segments: [{
+        runs: 2, capabilityUsageObservedRuns: 1, capabilityUsageUnavailableRuns: 1, external: [],
+      }] },
+    });
+  });
+
   it("A-017 keeps a valid V1/V2 event when the optional capability reader throws", async () => {
     const f = fixture();
     const expected = baseV1();
@@ -531,6 +617,78 @@ describe("#1307 read-only V1/V2 shadow execution", () => {
     await vi.waitFor(() => expect(f.emit).toHaveBeenCalledTimes(1));
     expect(f.trackShadowTask).toHaveBeenCalledTimes(1);
     expect(JSON.stringify(f.emit.mock.calls[0][0])).not.toContain("private tracker failure");
+  });
+
+  it("#1311 admits no new shadow request after OFF while a previous Gate A is pending", async () => {
+    const f = fixture();
+    const oldInput = { text: "100 g de arroz" };
+    const offInput = { text: "100 g de banana" };
+    const oldV1 = baseV1();
+    const offV1 = baseV1();
+    f.runV1.mockResolvedValueOnce(oldV1).mockResolvedValueOnce(offV1);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    f.verifyGateA.mockImplementationOnce(async () => {
+      await pending;
+      return {
+        status: "approved",
+        baseSha: "4ff6202ec7e0b9a895791c3f930cefdc43b97e3e",
+        evidenceReference: "actions:gate-a-approved-artifact",
+      };
+    });
+    const calls = () => [
+      f.verifyGateA, f.trackShadowTask, f.load, f.readLocal,
+      f.readPendingEvidence, f.stagePendingEvidence, f.emit,
+    ].map(mock => mock.mock.calls.length);
+
+    try {
+      expect(await runMealWithFoodV2Shadow(oldInput, f.deps)).toBe(oldV1);
+      await vi.waitFor(() => expect(f.verifyGateA).toHaveBeenCalledOnce());
+      expect(f.trackShadowTask).toHaveBeenCalledOnce();
+      const before = calls();
+      expect(await runMealWithFoodV2Shadow(offInput, { ...f.deps, enabled: false })).toBe(offV1);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(f.runV1.mock.calls).toEqual([[oldInput], [offInput]]);
+      expect(calls()).toEqual(before);
+    } finally {
+      // Release the test barrier only; no requirement on cancellation or drain of old work.
+      release();
+      await f.waitForShadow();
+    }
+  });
+
+  it("#1311 isolates a second observation while the first gate awaits denial", async () => {
+    const f = fixture();
+    const firstInput = { text: "100 g de arroz" };
+    const secondInput = { text: "100 g de banana" };
+    const secondTrace = "c7ec7b9c-35bd-44cd-932a-e895e51ec7a2";
+    const firstV1 = baseV1();
+    const secondV1 = baseV1();
+    f.runV1.mockResolvedValueOnce(firstV1).mockResolvedValueOnce(secondV1);
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    f.verifyGateA.mockImplementationOnce(async () => {
+      await pending;
+      throw new Error("synthetic gate rejection");
+    });
+
+    try {
+      expect(await runMealWithFoodV2Shadow(firstInput, f.deps)).toBe(firstV1);
+      await vi.waitFor(() => expect(f.verifyGateA).toHaveBeenCalledOnce());
+      expect(f.emit).not.toHaveBeenCalled();
+      expect(await runMealWithFoodV2Shadow(secondInput, { ...f.deps, traceId: secondTrace }))
+        .toBe(secondV1);
+      await vi.waitFor(() => expect(f.emit).toHaveBeenCalledOnce());
+      expect(f.emit.mock.calls[0][0].traceId).toBe(secondTrace);
+      expect(f.verifyGateA).toHaveBeenCalledTimes(2);
+      expect(f.trackShadowTask).toHaveBeenCalledTimes(2);
+    } finally {
+      release();
+      await f.waitForShadow();
+    }
+    expect(f.emit).toHaveBeenCalledOnce();
+    expect(f.stagePendingEvidence).not.toHaveBeenCalled();
+    expect(f.runV1.mock.calls).toEqual([[firstInput], [secondInput]]);
   });
 
   it("returns V1 before a pending Gate A, resolver lookup, or telemetry sink", async () => {

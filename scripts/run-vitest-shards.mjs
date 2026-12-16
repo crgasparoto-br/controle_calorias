@@ -419,6 +419,61 @@ export function publishC3Evidence(log, directory, identity) {
   return sha;
 }
 
+function nominal(log) {
+ const lines=log.replace(/\x1b\[[0-9;]*m/g,"").split("\n").filter(l=>/^\s*C3_LEXICAL_STAGE_COVERAGE\s/.test(l));
+ if(lines.length!==1||lines[0].length>4096)return null;
+ let r;try{r=JSON.parse(lines[0].trim().split(/\s+(.+)/)[1])}catch{return null;}
+ if(r?.scope!=="synthetic-calibration-only"||r.measurements!==8||!Array.isArray(r.outcomes)||r.outcomes.length!==8)return null;
+ const labels=["exact","missedPresent","incompatible","correctNoMatch"];
+ const sels=new Set();
+ for(const o of r.outcomes){
+   if(!o || typeof o !== "object" || Array.isArray(o)) return null;
+   if(!["c-iogurte-natural","c-iogurte-morango"].includes(o.caseId)||
+      !["pair","reverse","expectedOnly","incompatibleOnly"].includes(o.layout)||
+      !labels.includes(o.primary)||o.final!=="exact"||o.primary==="incompatible"||
+      o.reachedTaco!==(o.primary!=="exact"))return null;
+   if(o.layout==="incompatibleOnly" ? o.primary!=="correctNoMatch" : !["exact","missedPresent"].includes(o.primary)) return null;
+   sels.add(o.caseId+":"+o.layout);
+ }
+ const count=k=>Object.fromEntries(labels.map(l=>[l,r.outcomes.filter(o=>o[k]===l).length]));
+ const primary=count("primary"),final=count("final"),reached=r.outcomes.filter(o=>o.reachedTaco).length;
+ if(sels.size!==8||!labels.every(l=>primary[l]===r.primary?.[l]&&final[l]===r.final?.[l])||r.reachedTaco!==reached)return null;
+ return {version:1, scope:"synthetic-lexical-stage-diagnostic", measurements:8,primary,final,reachedTaco:reached};
+}
+
+const LEXICAL_SPEC = "server/catalogMatchingStageCoverage.calibration.test.ts";
+
+function collectNominalLexicalShard({ shard, exitCode, output }) {
+  const escaped = LEXICAL_SPEC.replaceAll(".", "\\.");
+  const title = "measures lexical coverage independently of TACO fallback";
+  const reporter = new RegExp("^\\s*✓\\s+" + escaped + "\\s+\\(2 tests\\)(?:\\s+\\d+ms)?\\s*$");
+  const stdout = new RegExp("^stdout \\| " + escaped + " > " + title + "\\s*$");
+  const marker = /^\s*C3_LEXICAL_STAGE_COVERAGE(?:\s|$)/;
+  if (!Number.isInteger(shard) || shard < 1 || shard > 24) return { count: 2, candidate: null };
+  const lines = output.replace(/\x1b\[[0-9;]*m/g, "").split(/\r?\n/);
+  const indices = lines.flatMap((line, i) => marker.test(line) ? [i] : []);
+  const reporterIndices = lines.flatMap((line, i) => reporter.test(line) ? [i] : []);
+  if (indices.length !== 1 || exitCode !== 0 ||
+      indices[0] === 0 || !stdout.test(lines[indices[0]-1]) ||
+      reporterIndices.length !== 1 || reporterIndices[0] <= indices[0]) {
+    return { count: indices.length, candidate: null };
+  }
+  const report = nominal(lines[indices[0]]);
+  return { count: 1, candidate: report ? { ...report, spec: LEXICAL_SPEC, shard } : null };
+}
+
+function finalizeNominalEvidence(shards, manifest) {
+  if (!/^[0-9a-f]{40}$/.test(manifest.head) || manifest.head !== manifest.checkout ||
+      !/^[1-9][0-9]*$/.test(manifest.run) || manifest.passed !== true) return null;
+  if (shards.reduce((n, row) => n + row.count, 0) !== 1) return null;
+  const candidate = shards.find(row => row.candidate)?.candidate;
+  return candidate ? { ...candidate, head: manifest.head, run: manifest.run } : null;
+}
+
+export function nominalLexicalEvidence(shards, manifest) {
+  return finalizeNominalEvidence(shards.map(collectNominalLexicalShard), manifest);
+}
+
 async function main() {
   const logPath = process.env.VITEST_LOG_PATH || "/tmp/vitest.log";
   const start = now();
@@ -429,6 +484,7 @@ async function main() {
   process.on("SIGINT", stop);
   process.on("SIGTERM", stop);
   const buffers = new Map();
+  const lexicalShards = [];
   const result = await runShards({
     signal: abortController.signal,
     launch: (shard, output) => {
@@ -440,7 +496,16 @@ async function main() {
     },
     onComplete: item => {
       const shard = item.shard;
-      const entry = formatShardLog(item, buffers.get(shard) || "");
+      const buffered = buffers.get(shard) || "";
+      if (buffered.includes("C3_LEXICAL_STAGE_COVERAGE")) {
+        try {
+          lexicalShards.push(collectNominalLexicalShard({ shard, exitCode: item.exitCode, output: buffered }));
+        } catch {
+          // Diagnostic-only data may suppress this report, not change the shard verdict.
+          lexicalShards.push({ count: 2, candidate: null });
+        }
+      }
+      const entry = formatShardLog(item, buffered);
       appendFileSync(logPath, entry);
       console.log(entry.split("\n").find(line => line.startsWith("PASS:") || line.startsWith("FAIL:")));
       buffers.delete(shard);
@@ -477,6 +542,13 @@ async function main() {
         pullRequestNumber: Number(process.env.C3_PR_NUMBER || 0),
       });
     console.log("C3_CALIBRATION_ARTIFACT sha256=" + digest + " head=" + checkoutSha);
+    const lexical = finalizeNominalEvidence(lexicalShards, {
+      head: process.env.VERIFICATION_HEAD_SHA || "",
+      checkout: checkoutSha,
+      run: process.env.GITHUB_RUN_ID || "",
+      passed: result.success,
+    });
+    if (lexical) console.log("C3_NOMINAL_LEXICAL_EVIDENCE " + JSON.stringify(lexical));
     if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY,
       "\n## C3 calibration evidence (#1306)\n\n- HEAD: " + checkoutSha +
       "\n- SHA-256: " + digest + "\n- Decision: measurements only; no threshold approved\n");

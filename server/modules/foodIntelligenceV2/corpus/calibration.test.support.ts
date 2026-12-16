@@ -289,6 +289,20 @@ function assertCandidate(candidate: CalibrationCandidate, unit: CalibrationUnit)
   }
 }
 
+function hasExactConfidenceScope(scope: string): boolean {
+  const fields = scope.split(";");
+  if (fields.length !== 2) return false;
+  return ["source=", "field="].every((prefix, index) => {
+    const field = fields[index];
+    if (!field.startsWith(prefix)) return false;
+    const value = field.slice(prefix.length);
+    // Scope identifies one source and one field, not a list or a nested pair.
+    return value.length > 0 && value === value.trim() &&
+      !/^(?:all|global)$/i.test(value) &&
+      !/[=*,|\p{Cc}\p{Zl}\p{Zp}]/u.test(value);
+  });
+}
+
 export function verifyCalibrationPlan(plan: CalibrationPlan): void {
   if (!plan.id?.trim() || !plan.owner?.trim() || !plan.reference?.trim() ||
       !plan.resolverId?.trim() || !plan.corpusVersion?.trim() ||
@@ -301,7 +315,7 @@ export function verifyCalibrationPlan(plan: CalibrationPlan): void {
   validDate(plan.preRegisteredAt);
   verifyCalibrationPartitions(plan.partitionManifest, plan.corpusVersion);
   if (plan.parameter === "confidence:source-field" &&
-      !/source=[^;]+;field=[^;]+/.test(plan.scope)) {
+      !hasExactConfidenceScope(plan.scope)) {
     throw new Error("calibration: confidence requires explicit source and field");
   }
   if (plan.parameter.startsWith("materiality:") && !/family=[^;]+/.test(plan.scope)) {
@@ -658,6 +672,23 @@ export interface CalibrationLockProof {
   baseline: SplitEvidence;
   candidates: readonly SplitEvidence[];
 }
+
+function summarizeHoldoutTrial(evidence: SplitEvidence) {
+  return {
+    cases: evidence.cases,
+    matchedCases: evidence.matchedCases,
+    resolvableLabeled: evidence.resolvableLabeled,
+    matchedResolvable: evidence.matchedResolvable,
+    failedCases: evidence.failedCases,
+    abstentions: evidence.abstentions,
+    // Only the fixed decision taxonomy, never case IDs or caller-supplied labels.
+    byDecisionClass: CORPUS_DECISION_CLASSES.map(decisionClass => {
+      const cases = evidence.caseFacts.filter(fact => fact.decisionClass === decisionClass);
+      return { decisionClass, cases: cases.length, failedCases: cases.filter(fact => fact.failed).length };
+    }),
+  };
+}
+
 export interface HoldoutResult {
   status: "rejected" | "awaiting_independent_approval";
   reasons: readonly string[];
@@ -666,6 +697,11 @@ export interface HoldoutResult {
   /** No automated parameter promotion is permitted. */
   approved: false;
   evidenceDigest: string;
+  /** Absent as a comparison if the trials do not cover the same labelled sample. */
+  comparison: {
+    baseline: ReturnType<typeof summarizeHoldoutTrial>;
+    selected: ReturnType<typeof summarizeHoldoutTrial>;
+  } | null;
 }
 export function evaluateLockedHoldout(
   plan: CalibrationPlan, lock: CalibrationLock,
@@ -729,5 +765,8 @@ export function evaluateLockedHoldout(
     reasons, item: CALIBRATION_PARAMETERS[plan.parameter].item,
     candidateId: selected.candidateId, approved: false,
     evidenceDigest: digest({ lock: rederived, baseline, selected }),
+    comparison: reasons.includes("case_universe_mismatch") || reasons.includes("sample_mismatch") ? null : {
+      baseline: summarizeHoldoutTrial(baseline), selected: summarizeHoldoutTrial(selected),
+    },
   };
 }

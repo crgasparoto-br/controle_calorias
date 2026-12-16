@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { comprehendFoodLanguage } from "./linguisticComprehension";
 import { FOOD_CONTRACT_LIMITS } from "./contracts";
 import { buildFoodObservationFixture } from "./fixtures";
 import {
@@ -219,6 +220,100 @@ describe("#1305 Food Intelligence V2 — núcleo", () => {
     expect(decision.reasonCodes).toContain("quantity_conversion_unproven");
     expect(parseFoodResolutionDecision(decision).ok).toBe(true);
   });
+
+  it.each([false, true])("não escolhe entre duas fatias com pesos distintos por ordem: %s", async reverse => {
+    const [first] = match.portions;
+    const second = { ...first, portionId: 205, grams: 15, sourceId: 206,
+      sourcePortionCode: "slice-205", evidenceId: 207,
+      sourceReference: "https://example.org/portions/205" };
+    const input = buildFoodObservationFixture();
+    const control = await resolveFoodObservation(input, context, fakeStore({ ...match, portions: [second] }));
+    expect(control.status).toBe("resolved");
+    expect(control.quantity).toMatchObject({ grams: 22.5, portionId: 205 });
+
+    const portions = reverse ? [second, first] : [first, second];
+    const decision = await resolveFoodObservation(input, context, fakeStore({ ...match, portions }));
+    expect(decision.status).toBe("partially_resolved");
+    expect(decision.nextAction).toBe("clarify");
+    expect(decision.identity.variantId).toBe(match.variantId);
+    expect(decision.quantity).toMatchObject({ value: 1.5, unit: "fatia", grams: null,
+      portionId: null, portionSnapshot: null });
+    expect(decision.nutrition.consumed).toBeNull();
+    expect(decision.reasonCodes).toContain("quantity_conversion_unproven");
+    expect(decision.evidence.some(item => item.field === "quantity.grams" ||
+      item.field === "quantity.portionId")).toBe(false);
+    expect(parseFoodResolutionDecision(decision).ok).toBe(true);
+  });
+
+  it.each(["text", "audio_transcript"] as const)(
+    "não mede o 'tiquinho' histórico, mas mantém gramas explícitas na mesma via (%s)",
+    async (modality) => {
+      // Public legacy fixture from #427. Use the real parser and resolver
+      // with an empty test lexicon and an in-memory knowledge boundary.
+      const profile: GovernedFoodMatch = {
+        ...match, variantName: "Azeite", portions: [],
+        sourceReference: "https://example.invalid/1313/synthetic-profile",
+        nutrition: { caloriesKcal: 700, proteinG: 0, carbG: 0, fatG: 80,
+          basisQuantity: 100, basisUnit: "g" },
+      };
+      const knowledge: FoodKnowledgeStore = {
+        readLocal: vi.fn(async request => request.normalizedName === "azeite"
+          ? profile : { kind: "miss", reason: "not_found" }),
+        readPendingEvidence: vi.fn(async () => null),
+        stagePendingEvidence: vi.fn(async () => false),
+      };
+      const lexicon = { load: async () => [] };
+      const parse = (rawText: string) => comprehendFoodLanguage({
+        rawText, modality, sourceRef: `synthetic:1313:${modality}`,
+        ownerUserId: context.userId, lexiconRevision: "test:1313:empty-lexicon",
+      }, lexicon);
+
+      const vagueText = "um tiquinho de azeite";
+      const vague = await parse(vagueText);
+      expect(vague).toHaveLength(1);
+      expect(vague[0]).toMatchObject({
+        rawInput: vagueText, modality,
+        quantityHints: { value: null, unit: null },
+      });
+      expect(vague[0].evidence.some(e => e.field === "quantity.value")).toBe(false);
+      const pending = await resolveFoodObservation(vague[0], context, knowledge);
+      expect(pending).toMatchObject({
+        nextAction: "clarify",
+        quantity: { value: null, unit: null, grams: null, milliliters: null, evidenceIds: [] },
+        nutrition: { consumed: null, verified: false },
+      });
+      // Force a match for the same observation as a counterfactual. This
+      // tests quantity independently of the lookup miss, not identity parsing.
+      const availableProfile = fakeStore(profile);
+      const knownButUnmeasured = await resolveFoodObservation(vague[0], context, availableProfile);
+      expect(availableProfile.readLocal).toHaveBeenCalledTimes(1);
+      expect(knownButUnmeasured).toMatchObject({
+        status: "partially_resolved", nextAction: "clarify",
+        identity: { variantId: profile.variantId },
+        reasonCodes: ["quantity_missing"],
+        quantity: { value: null, unit: null, grams: null, milliliters: null, evidenceIds: [] },
+        nutrition: { consumed: null, verified: false },
+      });
+      expect(availableProfile.stagePendingEvidence).not.toHaveBeenCalled();
+      expect(parseFoodResolutionDecision(knownButUnmeasured).ok).toBe(true);
+      // No claim that the parser has isolated the food or that the user-facing
+      // question asks only about quantity. Use an explicit-quantity control to
+      // rule out a fixture that abstains from all inputs.
+      const exact = await parse("5 g de azeite");
+      expect(exact).toHaveLength(1);
+      expect(exact[0]).toMatchObject({ modality, rawInput: "5 g de azeite" });
+      const measured = await resolveFoodObservation(exact[0], context, knowledge);
+      expect(measured).toMatchObject({
+        status: "resolved", nextAction: "propose",
+        quantity: { value: 5, unit: "g", grams: 5, milliliters: null },
+        nutrition: { verified: true, consumed: { calories: 35, protein: 0, carbs: 0, fat: 4 } },
+      });
+      expect(knowledge.readLocal).toHaveBeenCalledWith(expect.objectContaining({ normalizedName: "azeite" }));
+      expect(knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+      expect(parseFoodResolutionDecision(pending).ok).toBe(true);
+      expect(parseFoodResolutionDecision(measured).ok).toBe(true);
+    },
+  );
 
   it("não ignora qualificador explícito para reutilizar a composição genérica", async () => {
     const observation = buildFoodObservationFixture({
