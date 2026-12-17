@@ -15,6 +15,44 @@ type Props = Readonly<{
   onRetry: () => void;
 }>;
 
+const panelPhase = {
+  inactive: { unavailable: true },
+  loading: { loading: true },
+  initialError: { failed: true },
+  current: {},
+  refreshing: { refreshing: true, stale: true },
+  refreshError: { failed: true, stale: true },
+} satisfies Record<string, PreviewIndicators>;
+
+type PreviewIndicators = Readonly<{
+  unavailable?: true;
+  loading?: true;
+  refreshing?: true;
+  stale?: true;
+  failed?: true;
+}>;
+
+// Only the request lifecycle determines the indicators. Keep the food
+// snapshot unchanged so the same result drives both the list and its count.
+function describePreview(state: RecentFoodsPreviewState): {
+  indicators: PreviewIndicators;
+  snapshot: readonly RecentFood[] | null;
+} {
+  switch (state.kind) {
+    case "inactive": return { indicators: panelPhase.inactive, snapshot: null };
+    case "loading": return { indicators: panelPhase.loading, snapshot: null };
+    case "error": return { indicators: panelPhase.initialError, snapshot: null };
+    case "ready": {
+      const refreshPhase = {
+        idle: panelPhase.current,
+        loading: panelPhase.refreshing,
+        error: panelPhase.refreshError,
+      };
+      return { indicators: refreshPhase[state.refresh], snapshot: state.foods };
+    }
+  }
+}
+
 /**
  * Isolated V2 presentation slice. A future caller supplies only data for the
  * current scope and must discard it when the scope changes. This component
@@ -23,41 +61,38 @@ type Props = Readonly<{
 export function RecentFoodsPreview({ state, onRetry }: Props) {
   const titleId = useId();
   const staleId = `${titleId}-stale`;
-  const ready = state.kind === "ready" ? state : null;
-  const loading = state.kind === "loading";
-  const refreshing = ready?.refresh === "loading";
-  const failed = state.kind === "error" || ready?.refresh === "error";
+  const { indicators, snapshot } = describePreview(state);
 
   return (
     <section aria-labelledby={titleId}>
       <h2 id={titleId}>Recentes</h2>
       <p>
         Alimentos recentes:{" "}
-        {ready ? (
+        {snapshot ? (
           <>
             <output
               aria-label="Quantidade de alimentos recentes"
-              aria-describedby={ready.refresh === "idle" ? undefined : staleId}
+              aria-describedby={indicators.stale ? staleId : undefined}
             >
-              {ready.foods.length}
+              {snapshot.length}
             </output>
-            {ready.refresh !== "idle" && <span id={staleId}> (última consulta)</span>}
+            {indicators.stale && <span id={staleId}> (última consulta)</span>}
           </>
         ) : (
           "contagem indisponível"
         )}
       </p>
 
-      {loading && <p role="status">Carregando alimentos recentes…</p>}
-      {refreshing && <p role="status">Atualizando alimentos recentes…</p>}
-      {state.kind === "inactive" && (
+      {indicators.loading && <p role="status">Carregando alimentos recentes…</p>}
+      {indicators.refreshing && <p role="status">Atualizando alimentos recentes…</p>}
+      {indicators.unavailable && (
         <p>Alimentos recentes indisponíveis nesta visualização.</p>
       )}
 
-      {failed && (
+      {indicators.failed && (
         <div>
           <p role="alert">
-            {ready
+            {snapshot
               ? "Não foi possível atualizar os recentes. Os dados são da última consulta."
               : "Não foi possível carregar os alimentos recentes."}
           </p>
@@ -67,11 +102,11 @@ export function RecentFoodsPreview({ state, onRetry }: Props) {
         </div>
       )}
 
-      {ready && (ready.foods.length > 0 ? (
+      {snapshot && (snapshot.length > 0 ? (
         <ul aria-label="Alimentos recentes">
-          {ready.foods.map(food => <li key={food.id}>{food.name}</li>)}
+          {snapshot.map(food => <li key={food.id}>{food.name}</li>)}
         </ul>
-      ) : ready.refresh === "idle" ? (
+      ) : !indicators.stale ? (
         <p>Nenhum alimento recente.</p>
       ) : null)}
     </section>
