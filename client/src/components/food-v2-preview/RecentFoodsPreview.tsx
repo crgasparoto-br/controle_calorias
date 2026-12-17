@@ -1,4 +1,4 @@
-import { useId } from "react";
+import React, { useId } from "react";
 
 type RecentFood = Readonly<{ id: string; name: string }>;
 
