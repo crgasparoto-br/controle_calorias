@@ -56,3 +56,46 @@ test("does not silently count an extra or duplicate row", () => {
   assert.throws(()=>summary([A],[scores[0],scores[0]],[]),/duplicate observation/);
   assert.throws(()=>summary([A,A],[],[]),/duplicate eligibility/);
 });
+
+test("reconciles partitions across strata with unequal eligibility and mixed observations", () => {
+  const quantity = { ...A, field: "quantity.value" };
+  const quantityNoScore = { ...B, field: "quantity.value" };
+  const unobservedRevision = { ...A, sourceRevision: "r2" };
+  const input = [A, B, C, quantity, quantityNoScore, unobservedRevision];
+  const scored = [scores[0], scores[1], { ...quantity, score: 0.5 }];
+  const reviewed = [correct, incorrect, { ...quantityNoScore, verdict: "incorrect" as const }];
+  const result = summary(input, scored, reviewed);
+  assert.equal(result.kind, "available");
+  assert.deepEqual(result.strata.map(({ eligibleCount, pair, review }) =>
+    [eligibleCount, pair, review]), [
+    [3, { correct: 1, incorrect: 1, unadjudicated: 0, scoreUnavailable: 0, bothUnavailable: 1 },
+      { absent: 1, unresolved: 0, adjudicated: 2, invalid: 0 }],
+    [1, { correct: 0, incorrect: 0, unadjudicated: 0, scoreUnavailable: 0, bothUnavailable: 1 },
+      { absent: 1, unresolved: 0, adjudicated: 0, invalid: 0 }],
+    [2, { correct: 0, incorrect: 0, unadjudicated: 1, scoreUnavailable: 1, bothUnavailable: 0 },
+      { absent: 1, unresolved: 0, adjudicated: 1, invalid: 0 }],
+  ]);
+  assert.equal(result.eligibleCount, input.length);
+  assert.equal(result.strata.reduce((n, row) => n + row.eligibleCount, 0), input.length);
+  for (const row of result.strata) {
+    for (const counts of [row.pair, row.review]) {
+      assert.equal(Object.values(counts).reduce((n, count) => n + count, 0), row.eligibleCount);
+    }
+  }
+  assert.deepEqual(summary([...input].reverse(), [...scored].reverse(), [...reviewed].reverse()), result);
+});
+
+test("rejects both identical and conflicting duplicate adjudications independently of scores", () => {
+  assert.throws(() => summary([A], [], [correct, { ...correct }]), /duplicate observation/);
+  assert.throws(
+    () => summary([A], [], [correct, { ...correct, verdict: "incorrect" }]),
+    /duplicate observation/,
+  );
+});
+
+test("rejects a review for an unadmitted source revision even without a score", () => {
+  assert.throws(
+    () => summary([A], [], [{ ...correct, sourceRevision: "r2" }]),
+    /outside eligibility universe/,
+  );
+});
