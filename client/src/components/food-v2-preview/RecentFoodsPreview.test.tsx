@@ -3,6 +3,7 @@ import React from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RecentFoodsPreview } from "./RecentFoodsPreview";
+import { createRecentFoodsPreviewRequests } from "./recentFoodsPreviewRequests";
 
 const foods = [
   { id: "example-1", name: "Aveia" },
@@ -100,4 +101,67 @@ describe("V2 Recentes preview (not wired to /foods)", () => {
     expect(screen.queryByText("Aveia")).toBeNull();
   });
 
+});
+
+describe("V2 Recentes preview with scoped requests", () => {
+  it("clears A when switching to B, ignores A's late response, and shows zero only after B succeeds", () => {
+    const requests = createRecentFoodsPreviewRequests();
+    const view = () => <RecentFoodsPreview state={requests.read()} onRetry={vi.fn()} />;
+    requests.setScope("A");
+    requests.settle(requests.start()!, { kind: "success", foods });
+    const initial = render(view());
+    expect(count()?.textContent).toBe("2");
+    expect(screen.getByText("Aveia")).not.toBeNull();
+
+    const delayedA = requests.start()!;
+    requests.setScope("B");
+    const firstB = requests.start()!;
+    initial.rerender(view());
+    expect(count()).toBeNull();
+    expect(screen.queryByText("Aveia")).toBeNull();
+
+    requests.settle(firstB, { kind: "error" });
+    expect(requests.settle(delayedA, { kind: "success", foods })).toBe(false);
+    initial.rerender(view());
+    expect(screen.getByRole("alert").textContent).toContain("Não foi possível carregar");
+    expect(count()).toBeNull();
+    expect(empty()).toBeNull();
+    expect(screen.queryByText("Aveia")).toBeNull();
+
+    requests.settle(requests.start()!, { kind: "success", foods: [] });
+    initial.rerender(view());
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(count()?.textContent).toBe("0");
+    expect(empty()).not.toBeNull();
+
+    requests.setScope("A");
+    expect(requests.settle(delayedA, { kind: "success", foods })).toBe(false);
+    initial.rerender(view());
+    expect(screen.queryByText("Aveia")).toBeNull();
+    expect(count()).toBeNull();
+  });
+
+  it("retains only the same scope's last result on refresh failure and discards superseded replies", () => {
+    const requests = createRecentFoodsPreviewRequests();
+    const view = () => <RecentFoodsPreview state={requests.read()} onRetry={vi.fn()} />;
+    requests.setScope("A");
+    requests.settle(requests.start()!, { kind: "success", foods });
+    const initial = render(view());
+
+    const old = requests.start()!;
+    requests.settle(requests.start()!, { kind: "error" });
+    expect(requests.settle(old, { kind: "success", foods: [] })).toBe(false);
+    initial.rerender(view());
+    expect(screen.getByRole("alert").textContent).toContain("última consulta");
+    expect(count()?.textContent).toBe("2");
+    expect(screen.getByText("Aveia")).not.toBeNull();
+
+    const delayed = requests.start()!;
+    requests.setScope(null);
+    expect(requests.start()).toBeNull();
+    expect(requests.settle(delayed, { kind: "success", foods })).toBe(false);
+    initial.rerender(view());
+    expect(count()).toBeNull();
+    expect(screen.queryByText("Aveia")).toBeNull();
+  });
 });
