@@ -75,11 +75,62 @@ export function diagnoseEligibleConfidenceEvidence(
     kind: "available" as const,
     rows: [...universe.rows.keys()].sort().map(scope => {
       const label = labels.get(scope);
-      const labelState = label === undefined ? "absent"
+      const labelState: "absent" | "unresolved" | "adjudicated" | "invalid" = label === undefined ? "absent"
         : label.verdict === "unresolved" ? "unresolved"
         : label.verdict === "correct" || label.verdict === "incorrect" ? "adjudicated"
         : "invalid";
       return { scope, status: observed.get(scope) ?? ("both_unavailable" as const), labelState };
     }),
+  };
+}
+
+// Counts for a frozen synthetic cohort. The input is the same independently
+// admitted universe as the row-level diagnostic. No case IDs, labels, scores,
+// evidence payloads, rates, thresholds, or candidate decisions are emitted.
+export function summarizeEligibleConfidenceEvidence(
+  ...inputs: Parameters<typeof diagnoseEligibleConfidenceEvidence>
+) {
+  const diagnostic = diagnoseEligibleConfidenceEvidence(...inputs);
+  if (diagnostic.kind === "unavailable") {
+    return { kind: "unavailable" as const, eligibleCount: null, strata: null };
+  }
+  type Stratum = {
+    field: string;
+    sourceId: string;
+    sourceRevision: string;
+    eligibleCount: number;
+    pair: { correct: number; incorrect: number; unadjudicated: number; scoreUnavailable: number; bothUnavailable: number };
+    review: { absent: number; unresolved: number; adjudicated: number; invalid: number };
+  };
+  const strata = new Map<string, Stratum>();
+  for (const row of diagnostic.rows) {
+    // Scope keys were validated and built by keyOf; never return the case ID.
+    const [, field, sourceId, sourceRevision] = JSON.parse(row.scope) as [string, string, string, string];
+    const stratumKey = JSON.stringify([field, sourceId, sourceRevision]);
+    let stratum = strata.get(stratumKey);
+    if (!stratum) {
+      stratum = {
+        field, sourceId, sourceRevision, eligibleCount: 0,
+        pair: { correct: 0, incorrect: 0, unadjudicated: 0, scoreUnavailable: 0, bothUnavailable: 0 },
+        review: { absent: 0, unresolved: 0, adjudicated: 0, invalid: 0 },
+      };
+      strata.set(stratumKey, stratum);
+    }
+    stratum.eligibleCount++;
+    stratum.review[row.labelState]++;
+    switch (row.status) {
+      case "paired_correct": stratum.pair.correct++; break;
+      case "paired_incorrect": stratum.pair.incorrect++; break;
+      case "unadjudicated": stratum.pair.unadjudicated++; break;
+      case "score_unavailable": stratum.pair.scoreUnavailable++; break;
+      case "both_unavailable": stratum.pair.bothUnavailable++; break;
+      // The diagnostic rejects duplicates before producing any eligible rows.
+      case "duplicate": throw new Error("confidence evidence: duplicate observation in summary");
+    }
+  }
+  return {
+    kind: "available" as const,
+    eligibleCount: diagnostic.rows.length,
+    strata: [...strata.keys()].sort().map(key => strata.get(key)!),
   };
 }
