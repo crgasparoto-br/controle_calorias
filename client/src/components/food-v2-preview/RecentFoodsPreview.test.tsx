@@ -220,6 +220,39 @@ describe("V2 Recentes preview with scoped requests", () => {
     expect(count()).toBeNull();
   });
 
+  it("does not restore a confirmed removal from a response that started before it", () => {
+    const requests = createRecentFoodsPreviewRequests();
+    requests.setScope("A");
+    requests.settle(requests.start()!, { kind: "success", foods });
+    const scope = requests.captureScope()!;
+    const previous = requests.start()!;
+    const view = () => <RecentFoodsPreview state={requests.read()} onRetry={vi.fn()} />;
+    const page = render(view());
+
+    const refreshed = requests.afterConfirmedRemoval(scope, "example-1")!;
+    expect(requests.settle(previous, { kind: "success", foods })).toBe(false);
+    expect(requests.settle(refreshed, { kind: "error" })).toBe(true);
+    page.rerender(view());
+
+    expect(count()?.textContent).toBe("1");
+    expect(screen.queryByText("Aveia")).toBeNull();
+    expect(screen.getByText("Maçã")).not.toBeNull();
+    expect(screen.getByRole("alert").textContent).toContain("última consulta");
+    expect(empty()).toBeNull();
+  });
+
+  it("ignores an old removal confirmation after switching back to the same scope", () => {
+    const requests = createRecentFoodsPreviewRequests();
+    requests.setScope("A");
+    const oldScope = requests.captureScope()!;
+    requests.setScope("B");
+    requests.setScope("A");
+    const current = requests.start()!;
+    expect(requests.afterConfirmedRemoval(oldScope, "example-1")).toBeNull();
+    expect(requests.settle(current, { kind: "success", foods })).toBe(true);
+    expect(requests.read()).toEqual({ kind: "ready", foods, refresh: "idle" });
+  });
+
   it("retains only the same scope's last result on refresh failure and discards superseded replies", () => {
     const requests = createRecentFoodsPreviewRequests();
     const view = () => <RecentFoodsPreview state={requests.read()} onRetry={vi.fn()} />;
