@@ -206,4 +206,78 @@ describe("#1311: tempo de chegada no replay sintético", () => {
     expect(later.counts?.total).toEqual({ eligible: 2, observed: 2, compared: 1 });
     expect(later.baseline).toMatchObject({ totalRuns: 2, rolloutEligible: false });
   });
+
+  type RollbackDisposition = {
+    observedAt: number;
+    traceId: string;
+    outcome: "stopped-before-comparison" | "completed-with-event";
+  };
+
+  function explainRollbackAt(
+    ledger: EligibleAttempt[],
+    arrivals: Arrival[],
+    dispositions: RollbackDisposition[],
+    cutoff: number,
+    eligibleThrough: number | null,
+    observedThrough: number | null,
+    dispositionsThrough: number | null,
+  ) {
+    const replay = viewAt(ledger, arrivals, cutoff, eligibleThrough, observedThrough);
+    // Fixture-only reconciliation. Each source asserts its own completeness.
+    if (replay.unobservedAtCutoff === null ||
+        dispositionsThrough === null || dispositionsThrough < cutoff) {
+      return { replay, stoppedBeforeComparison: null, unexplained: null };
+    }
+    const ids = new Set(ledger.map(row => row.traceId));
+    const visible = new Set(arrivals.filter(row => row.observedAt <= cutoff).map(row => row.event.traceId));
+    const seen = new Set<string>();
+    let stoppedBeforeComparison = 0;
+    for (const row of dispositions.filter(row => row.observedAt <= cutoff)) {
+      if (!ids.has(row.traceId) || seen.has(row.traceId) ||
+          (row.outcome === "completed-with-event") !== visible.has(row.traceId)) {
+        throw new TypeError("inconsistent-synthetic-rollback-disposition");
+      }
+      seen.add(row.traceId);
+      if (row.outcome === "stopped-before-comparison") stoppedBeforeComparison++;
+    }
+    return { replay, stoppedBeforeComparison, unexplained: replay.unobservedAtCutoff - stoppedBeforeComparison };
+  }
+
+  it("explains a late rollback disposition without changing the coverage denominator", () => {
+    const eligible = [attempt(301), attempt(302, "image")];
+    const arrives = [{ observedAt: 99, event: emit(eligible[0]) }];
+    const stops = [{ observedAt: 101, traceId: eligible[1].traceId, outcome: "stopped-before-comparison" as const }];
+    const early = explainRollbackAt(eligible, arrives, [], 100, 100, 100, 99);
+    expect(explainRollbackAt(eligible, arrives, stops, 100, 100, 100, 99)).toEqual(early);
+    const later = explainRollbackAt(eligible, arrives, stops, 101, 101, 101, 101);
+    expect(later.replay.counts?.total).toEqual({ eligible: 2, observed: 1, compared: 1 });
+    expect(later.replay.baseline).toEqual(early.replay.baseline);
+    expect(early.stoppedBeforeComparison).toBeNull();
+    expect(later).toMatchObject({ stoppedBeforeComparison: 1, unexplained: 0 });
+  });
+
+  it("retains an existing event when a task completed in flight", () => {
+    const row = attempt(303, "image");
+    const original = emit(row);
+    const arrivals = [{ observedAt: 100, event: original }];
+    const disposition = [{ observedAt: 100, traceId: row.traceId, outcome: "completed-with-event" as const }];
+    const result = explainRollbackAt([row], arrivals, disposition, 100, 100, 100, 100);
+    expect(result.replay.counts?.total).toEqual({ eligible: 1, observed: 1, compared: 1 });
+    expect(result.replay.baseline).toEqual(viewAt([row], arrivals, 100, 100, 100).baseline);
+    expect(result).toMatchObject({ stoppedBeforeComparison: 0, unexplained: 0 });
+  });
+
+  it("keeps incomplete sources unknown and rejects a disposition outside the known cut", () => {
+    const row = attempt(304);
+    const outside = { observedAt: 100, traceId: attempt(305).traceId, outcome: "stopped-before-comparison" as const };
+    for (const [a, b, c] of [[null, 100, 100], [100, null, 100], [100, 100, null]]) {
+      expect(explainRollbackAt([row], [], [], 100, a, b, c))
+        .toMatchObject({ stoppedBeforeComparison: null, unexplained: null });
+    }
+    expect(() => explainRollbackAt([row], [], [outside], 100, 100, 100, 100)).toThrow(/inconsistent-synthetic/);
+    const valid = { ...outside, traceId: row.traceId };
+    expect(() => explainRollbackAt([row], [], [valid, valid], 100, 100, 100, 100)).toThrow(/inconsistent-synthetic/);
+    const event = [{ observedAt: 100, event: emit(row) }];
+    expect(() => explainRollbackAt([row], event, [valid], 100, 100, 100, 100)).toThrow(/inconsistent-synthetic/);
+  });
 });
