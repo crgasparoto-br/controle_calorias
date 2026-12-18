@@ -6,6 +6,8 @@ on:
       - 'visual-tests/recent-foods-focus/**'
       - '.github/workflows/recent-foods-keyboard-evidence.yml'
       - 'client/src/components/food-v2-preview/RecentFoodsPreview.tsx'
+      - 'pnpm-lock.yaml'
+      - 'package.json'
 permissions:
   contents: read
 jobs:
