@@ -831,6 +831,34 @@ describe("#1307 / A-004: bounded C4 baseline diagnostics, never operational appr
       .toThrow("invalid-shadow-capability-cost");
   });
 
+  it("keeps observed capability cost distinct from a whole-segment cost with missing capture", () => {
+    const first = event({ traceId: "92000000-0000-4000-8000-000000000001" });
+    const priced = { capability: "MEAL_TEXT" as const, calls: 1, retries: 0,
+      totalLatencyMs: 1, costMeasuredCalls: 1, estimatedCostUsd: 0.01 };
+    const captured = { ...first, capabilityUsage: [priced] };
+    const noCalls = { ...first, traceId: "92000000-0000-4000-8000-000000000002", capabilityUsage: [] };
+    const noCapture = { ...first, traceId: "92000000-0000-4000-8000-000000000003", capabilityUsage: null };
+    const side = { ...first, traceId: "92000000-0000-4000-8000-000000000004", entrypoint: "whatsapp" as const,
+      capabilityUsage: [{ ...priced, estimatedCostUsd: 0.02 }] };
+
+    const replay = (...events: FoodShadowEvent[]) => replaySanitizedFoodShadowEvents(envelope(...events));
+    const observed = replay(captured, noCalls, noCapture, side);
+    expect(observed.baseline.segments.find(segment => segment.entrypoint === "web")).toMatchObject({
+      runs: 3, capabilityUsageObservedRuns: 2, capabilityUsageUnavailableRuns: 1, external: [priced],
+    });
+    const noPrice = { ...first, traceId: "92000000-0000-4000-8000-000000000005",
+      capabilityUsage: [{ ...priced, costMeasuredCalls: 0, estimatedCostUsd: null }] };
+    const partial = replay(captured, noCalls, noCapture, side, noPrice);
+    expect(partial.baseline.segments.find(segment => segment.entrypoint === "web")).toMatchObject({
+      runs: 4, capabilityUsageObservedRuns: 3, capabilityUsageUnavailableRuns: 1,
+      external: [{ ...priced, calls: 2, totalLatencyMs: 2, costMeasuredCalls: 1, estimatedCostUsd: null }],
+    });
+    expect(partial.baseline.segments.find(segment => segment.entrypoint === "whatsapp"))
+      .toEqual(observed.baseline.segments.find(segment => segment.entrypoint === "whatsapp"));
+    expect(partial).toMatchObject({ status: "diagnostic-only", gateAApproved: false,
+      baseline: { rolloutEligible: false, verifiedAccuracy: null } });
+  });
+
   it("A-021 prevents overflowed numeric nutrition from looking like a zero delta", () => {
     const compare = (calories: number, on: "v1" | "v2") => {
       const v1 = buildV1HistoricalSnapshotFixture();
