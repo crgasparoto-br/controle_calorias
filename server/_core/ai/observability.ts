@@ -115,11 +115,29 @@ export function getAiObservabilitySink(): AiObservabilitySink | null {
  * Never retain prompts, source texts, provider payloads, correlation or IDs.
  * A bounded/overflowed or uninstrumented capture reports unknown, not zero.
  */
+type AiAttemptOutcomeClass = "timeout" | "external_error" | "other";
+
 export type AiCapabilityAttemptMetric = Pick<AiInferenceEvent,
-  "capability" | "callRole" | "latencyMs" | "estimatedCostUsd">;
+  "capability" | "callRole" | "latencyMs" | "estimatedCostUsd"> & {
+  /** Opt-in only. Null means the attempt outcome was unrecognized. */
+  outcomeClass?: AiAttemptOutcomeClass | null;
+};
+
+function classifyAttemptOutcome(outcome: unknown): AiAttemptOutcomeClass | null {
+  switch (outcome) {
+    case "timeout": case "external_error":
+      return outcome;
+    case "success": case "rate_limit": case "safety_block": case "empty_output":
+    case "invalid_json": case "invalid_payload": case "invalid_configuration":
+      return "other";
+    default:
+      return null;
+  }
+}
 
 type AiRequestCapture = {
   attempts: AiCapabilityAttemptMetric[];
+  includeOutcomeClass: boolean;
   active: boolean;
   overflowed: boolean;
 };
@@ -130,8 +148,11 @@ const MAX_CAPTURED_ATTEMPTS_PER_REQUEST = 256;
 export async function withAiInferenceAttemptCapture<T>(
   operation: () => Promise<T>,
   onComplete: (attempts: readonly AiCapabilityAttemptMetric[] | null) => void,
+  options?: Readonly<{ includeOutcomeClass?: boolean }>,
 ): Promise<T> {
-  const scope: AiRequestCapture = { attempts: [], active: true, overflowed: false };
+  const scope: AiRequestCapture = {
+    attempts: [], active: true, overflowed: false, includeOutcomeClass: options?.includeOutcomeClass === true,
+  };
   return aiRequestCapture.run(scope, async () => {
     try {
       return await operation();
@@ -415,6 +436,7 @@ export async function emitAiInferenceEvents(
       capture.attempts.push({
         capability: event.capability, callRole: event.callRole,
         latencyMs: event.latencyMs, estimatedCostUsd: event.estimatedCostUsd,
+        ...(capture.includeOutcomeClass ? { outcomeClass: classifyAttemptOutcome(event.outcome) } : {}),
       });
     }
   }
