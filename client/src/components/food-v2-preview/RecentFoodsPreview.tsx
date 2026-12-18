@@ -1,4 +1,4 @@
-import React, { useId } from "react";
+import React, { useId, useRef } from "react";
 
 type RecentFood = Readonly<{ id: string; name: string }>;
 
@@ -60,12 +60,13 @@ function describePreview(state: RecentFoodsPreviewState): {
  */
 export function RecentFoodsPreview({ state, onRetry }: Props) {
   const titleId = useId();
+  const titleRef = useRef<HTMLHeadingElement>(null);
   const staleId = `${titleId}-stale`;
   const { indicators, snapshot } = describePreview(state);
 
   return (
     <section aria-labelledby={titleId}>
-      <h2 id={titleId}>Recentes</h2>
+      <h2 id={titleId} ref={titleRef} tabIndex={-1}>Recentes</h2>
       <p>
         Alimentos recentes:{" "}
         {snapshot ? (
@@ -96,7 +97,14 @@ export function RecentFoodsPreview({ state, onRetry }: Props) {
               ? "Não foi possível atualizar os recentes. Os dados são da última consulta."
               : "Não foi possível carregar os alimentos recentes."}
           </p>
-          <button type="button" onClick={onRetry}>
+          <button type="button" onClick={(event) => {
+            // The retry control can unmount as loading begins. Move focus
+            // only if it was on that control, not during background updates.
+            if (event.currentTarget.ownerDocument.activeElement === event.currentTarget) {
+              titleRef.current?.focus();
+            }
+            onRetry();
+          }}>
             Tentar novamente
           </button>
         </div>
