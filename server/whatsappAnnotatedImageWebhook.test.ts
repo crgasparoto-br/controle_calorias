@@ -175,7 +175,11 @@ function createResponse(): MockResponse {
   };
 }
 
-function createImageWebhookRequest(messageId = "image-with-foods", sourcePhone = "5511999999999") {
+function createImageWebhookRequest(
+  messageId = "image-with-foods",
+  sourcePhone = "5511999999999",
+  caption: string | null = "meu almoço",
+) {
   return {
     body: {
       entry: [
@@ -195,7 +199,7 @@ function createImageWebhookRequest(messageId = "image-with-foods", sourcePhone =
                     image: {
                       id: "image-media-id",
                       mime_type: "image/jpeg",
-                      caption: "meu almoço",
+                      ...(caption === null ? {} : { caption }),
                     },
                   },
                 ],
@@ -799,6 +803,26 @@ describe("handleWhatsAppWebhookWithTextIntent annotated image flow", () => {
       eventType: "whatsapp.processing_error",
       detail: "provider timeout",
     }));
+  });
+
+  it("avisa quando foto sem legenda não identifica alimento e não cria registro", async () => {
+    processMealInputMock.mockRejectedValueOnce(new MealInferenceError());
+
+    const res = createResponse();
+    await handleWhatsAppWebhookWithTextIntent(
+      createImageWebhookRequest("image-no-reliable-items", undefined, null) as never,
+      res as never,
+    );
+
+    expect(res.statusCode).toBe(200);
+    expect(processMealInputMock).toHaveBeenCalledTimes(1);
+    expect(fallbackWebhookMock).not.toHaveBeenCalled();
+    expect(requestWhatsappImageMealIdentityClarificationMock).not.toHaveBeenCalled();
+    expect(createPendingMealInferenceMock).not.toHaveBeenCalled();
+    expect(confirmPendingMealMock).not.toHaveBeenCalled();
+    expect(createUserWaterLogMock).not.toHaveBeenCalled();
+    expect(sentTextMessages).toHaveLength(1);
+    expect(sentTextMessages[0]).toContain("Não consegui identificar o alimento na imagem");
   });
 
   it("rejeita imagem acima do limite antes da persistência e envia fallback textual", async () => {
