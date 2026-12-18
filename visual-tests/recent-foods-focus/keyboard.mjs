@@ -66,7 +66,39 @@ try {
     await send("Input.dispatchKeyEvent", text ? { ...params, type: "keyDown", text, unmodifiedText: text } : { ...params, type: "rawKeyDown" });
     await send("Input.dispatchKeyEvent", { ...params, type: "keyUp" });
   }
+  async function readState(role) {
+    return evaluate(`(() => {
+      const panel = document.querySelector("section");
+      return {
+        message: panel.querySelector('[role=${JSON.stringify(role)}]')?.textContent ?? null,
+        count: panel.querySelector("output")?.textContent ?? null,
+        stale: panel.querySelector("output")?.hasAttribute("aria-describedby") ?? false,
+        item: panel.querySelector("ul li")?.textContent ?? null,
+      };
+    })()`);
+  }
+  function assertPhase(phase, role, actual) {
+    const refresh = phase === "refresh";
+    assert.deepEqual(actual, {
+      message: role === "alert"
+        ? (refresh ? "Não foi possível atualizar os recentes. Os dados são da última consulta." : "Não foi possível carregar os alimentos recentes.")
+        : (refresh ? "Atualizando alimentos recentes…" : "Carregando alimentos recentes…"),
+      count: refresh ? "1" : null,
+      stale: refresh,
+      item: refresh ? "Alimento sintético" : null,
+    }, "fixture phase mismatch: " + phase + "/" + role);
+  }
   await send("Page.enable");
+  const negative = new URL(url);
+  negative.searchParams.set("case", "refresh");
+  negative.searchParams.set("fault", "collapse-to-initial");
+  await send("Page.navigate", { url: negative.href });
+  await until(() => evaluate(`location.href === ${JSON.stringify(negative.href)} && Boolean(document.querySelector("section button"))`));
+  const collapsedState = await readState("alert");
+  assertPhase("initial", "alert", collapsedState);
+  assert.throws(() => assertPhase("refresh", "alert", collapsedState), error =>
+    error?.code === "ERR_ASSERTION" && error.message.includes("fixture phase mismatch: refresh/alert"));
+  console.log(JSON.stringify({ control: "refresh-collapsed-to-initial", result: "rejected" }));
   for (const phase of ["initial", "refresh"]) {
     for (const [key, code, value, typed] of [["Enter", "Enter", 13, "\r"], [" ", "Space", 32, " "]]) {
       const scenario = new URL(url);
@@ -74,12 +106,14 @@ try {
       scenario.searchParams.set("key", code);
       await send("Page.navigate", { url: scenario.href });
       await until(() => evaluate(`location.href === ${JSON.stringify(scenario.href)} && Boolean(document.querySelector("section button"))`));
+      assertPhase(phase, "alert", await readState("alert"));
       await press("Tab", "Tab", 9);
       assert.equal(await evaluate("document.activeElement.id"), "before");
       await press("Tab", "Tab", 9);
       assert.equal(await evaluate("document.activeElement === document.querySelector('section button') && document.activeElement.matches(':focus-visible')"), true);
       await press(key, code, value, typed);
       await until(() => evaluate("Boolean(document.querySelector('[role=status]'))"));
+      assertPhase(phase, "status", await readState("status"));
       const state = await evaluate(`(() => {
         const h = document.querySelector("section h2");
         const style = getComputedStyle(h);

@@ -2,7 +2,9 @@ import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { RecentFoodsPreview, type RecentFoodsPreviewState } from "../../client/src/components/food-v2-preview/RecentFoodsPreview";
 
-const refresh = new URLSearchParams(location.search).get("case") === "refresh";
+const query = new URLSearchParams(location.search);
+// Exercise a deliberately wrong fixture mapping, never a product code path.
+const refresh = query.get("case") === "refresh" && query.get("fault") !== "collapse-to-initial";
 const foods = [{ id: "synthetic", name: "Alimento sintético" }] as const;
 let retries = 0;
 function Fixture() {
