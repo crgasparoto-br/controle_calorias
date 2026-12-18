@@ -767,7 +767,7 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     expect(new Set([before.id, after.id, retired.id]).size).toBe(3);
   });
 
-  it("relê o alias confirmado após commit em outro processo sem vazar para outro titular", async () => {
+  it("reconcilia aquisição e revogação do alias em novos processos sem vazar para outro titular", async () => {
     const f = await firstAliasFixture("process-restart");
     const before = await onFreshDatabaseSession(async () => ({
       own: await resolveRestartFixture(f.normalizedAlias, owner),
@@ -782,37 +782,59 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     const stored = await f.rows();
     expect(stored).toMatchObject({aliases: [{id: created.receipt.aliasId, status: "active", current_slot: 1}], operations: 1});
 
-    const exchange = mkdtempSync(join(tmpdir(), "food-v2-alias-restart-"));
-    try {
-      const require = createRequire(import.meta.url);
-      const runner = join(dirname(require.resolve("vitest/package.json")), "vitest.mjs");
-      const child = spawnSync(process.execPath, [runner, "run", fileURLToPath(import.meta.url),
-        "--testNamePattern", restartReaderTitle, "--pool=threads", "--maxWorkers=1", "--minWorkers=1"], {
-        env: {
-          PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
-          NODE_ENV: "test",
-          FOOD_V2_TEST_DB_ISOLATED: "1", FOOD_V2_TEST_MODE: "upgrade",
-          FOOD_V2_REVOCATION_TEST_DB: databaseUrl!, FOOD_V2_ALIAS_FIXTURE_READER: "1",
-          FOOD_V2_ALIAS_FIXTURE_HOLDER: String(owner), FOOD_V2_ALIAS_FIXTURE_OTHER: String(other),
-          FOOD_V2_ALIAS_FIXTURE_DIRECTORY: exchange,
-        },
-        encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024,
-      });
-      if (child.error) throw child.error;
-      expect(child.status, child.stderr || child.stdout).toBe(0);
-      const after = JSON.parse(readFileSync(join(exchange, "result.json"), "utf8"));
-      expect(after.pid).toBe(child.pid);
-      expect(after.pid).not.toBe(process.pid);
-      expect(after.session).toMatch(/^[1-9][0-9]*$/);
-      expect(after.session).not.toBe(before.id);
-      expect(after.own).toMatchObject({
-        action: "propose", variantId: created.receipt.variantId, grams: 65, calories: 65, origin: "memory",
-      });
-      expect(after.foreign.action).not.toBe("propose");
-      expect(after.foreign).toMatchObject({variantId: null, calories: null});
-      expect(await f.rows()).toEqual(stored);
-    } finally { rmSync(exchange, {recursive: true, force: true}); }
-  }, 45_000);
+    const readInNewProcess = () => {
+      const exchange = mkdtempSync(join(tmpdir(), "food-v2-alias-restart-"));
+      try {
+        const require = createRequire(import.meta.url);
+        const runner = join(dirname(require.resolve("vitest/package.json")), "vitest.mjs");
+        const child = spawnSync(process.execPath, [runner, "run", fileURLToPath(import.meta.url),
+          "--testNamePattern", restartReaderTitle, "--pool=threads", "--maxWorkers=1", "--minWorkers=1"], {
+          env: {
+            PATH: `${dirname(process.execPath)}:/usr/bin:/bin`,
+            NODE_ENV: "test",
+            FOOD_V2_TEST_DB_ISOLATED: "1", FOOD_V2_TEST_MODE: "upgrade",
+            FOOD_V2_REVOCATION_TEST_DB: databaseUrl!, FOOD_V2_ALIAS_FIXTURE_READER: "1",
+            FOOD_V2_ALIAS_FIXTURE_HOLDER: String(owner), FOOD_V2_ALIAS_FIXTURE_OTHER: String(other),
+            FOOD_V2_ALIAS_FIXTURE_DIRECTORY: exchange,
+          },
+          encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024,
+        });
+        if (child.error) throw child.error;
+        expect(child.status, child.stderr || child.stdout).toBe(0);
+        const after = JSON.parse(readFileSync(join(exchange, "result.json"), "utf8"));
+        expect(after.pid).toBe(child.pid);
+        expect(after.pid).not.toBe(process.pid);
+        expect(after.session).toMatch(/^[1-9][0-9]*$/);
+        return after;
+      } finally { rmSync(exchange, {recursive: true, force: true}); }
+    };
+
+    const after = readInNewProcess();
+    expect(after.session).not.toBe(before.id);
+    expect(after.own).toMatchObject({
+      action: "propose", variantId: created.receipt.variantId, grams: 65, calories: 65, origin: "memory",
+    });
+    expect(after.foreign.action).not.toBe("propose");
+    expect(after.foreign).toMatchObject({variantId: null, calories: null});
+    expect(await f.rows()).toEqual(stored);
+
+    expect(await f.revoker(created.receipt, db)({
+      ...created.receipt, requestKey: "ci_exact_process_restart_revoked",
+    })).toMatchObject({kind: "revoked"});
+    const revoked = await f.rows();
+    expect(revoked).toMatchObject({
+      aliases: [{id: created.receipt.aliasId, status: "revoked", current_slot: null}],
+      evidence: stored.evidence, operations: stored.operations,
+    });
+    const retired = readInNewProcess();
+    expect(retired.pid).not.toBe(after.pid);
+    expect(new Set([before.id, after.session, retired.session]).size).toBe(3);
+    for (const result of [retired.own, retired.foreign]) {
+      expect(result.action).not.toBe("propose");
+      expect(result).toMatchObject({variantId: null, calories: null});
+    }
+    expect(await f.rows()).toEqual(revoked);
+  }, 75_000);
 
   it("prefere o novo alimento explícito ao alias pessoal anterior do mesmo titular", async () => {
     const personal = await seed("explicit-food-precedence", undefined, {
