@@ -26,17 +26,28 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cd visual-tests/recent-foods-focus
-          pnpm exec vite build --outDir dist
-          pnpm exec vite preview --host 127.0.0.1 --port 4181 --strictPort > /tmp/recent-focus-preview.log 2>&1 &
+          fixture=visual-tests/recent-foods-focus
+          work=$(mktemp -d)
+          server=""
+          cleanup() {
+            if [ -n "$server" ]; then kill "$server" 2>/dev/null || true; fi
+            rm -rf -- "$work"
+          }
+          trap cleanup EXIT
+          sed 's@type="module" src="./main.tsx"@defer src="./bundle.js"@' "$fixture/index.html" > "$work/index.html"
+          grep -Fq './bundle.js' "$work/index.html"
+          pnpm exec esbuild "$fixture/main.tsx" --bundle --platform=browser --jsx=transform --outfile="$work/bundle.js" --metafile="$work/build.json"
+          node -e 'const assert=require("node:assert/strict"), fs=require("node:fs"); const files=Object.keys(JSON.parse(fs.readFileSync(process.argv[1])).inputs).filter(p=>!p.startsWith("node_modules/")).sort(); assert.deepEqual(files,["client/src/components/food-v2-preview/RecentFoodsPreview.tsx","visual-tests/recent-foods-focus/main.tsx"]); console.log("Isolated bundle inputs:",files)' "$work/build.json"
+          rm "$work/build.json"
+          python3 -m http.server 4181 --bind 127.0.0.1 --directory "$work" > "$work/server.log" 2>&1 &
           server=$!
-          trap 'kill "$server" 2>/dev/null || true' EXIT
           for attempt in $(seq 1 50); do
-            if curl -fsS http://127.0.0.1:4181/ > /dev/null; then break; fi
+            if curl -fs http://127.0.0.1:4181/bundle.js -o /dev/null; then break; fi
+            if ! kill -0 "$server" 2>/dev/null; then cat "$work/server.log"; exit 1; fi
             sleep 0.2
           done
-          curl -fsS http://127.0.0.1:4181/ > /dev/null
+          curl -fsS http://127.0.0.1:4181/bundle.js -o /dev/null || { cat "$work/server.log"; exit 1; }
           google-chrome --version
           git rev-parse HEAD HEAD^{tree}
-          git hash-object ../../client/src/components/food-v2-preview/RecentFoodsPreview.tsx
-          timeout 120 node keyboard.mjs http://127.0.0.1:4181/
+          git hash-object client/src/components/food-v2-preview/RecentFoodsPreview.tsx
+          timeout 120 node "$fixture/keyboard.mjs" http://127.0.0.1:4181/
