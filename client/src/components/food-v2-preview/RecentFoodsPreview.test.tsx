@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import React from "react";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RecentFoodsPreview } from "./RecentFoodsPreview";
 import { createRecentFoodsPreviewRequests } from "./recentFoodsPreviewRequests";
@@ -59,6 +60,49 @@ describe("V2 Recentes preview (not wired to /foods)", () => {
     expect(retry).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole("button", { name: "Tentar novamente" })).toBeNull();
     expect(document.activeElement).toBe(heading);
+  });
+
+  it.each([
+    ["initial", "{Enter}"],
+    ["initial", " "],
+    ["refresh", "{Enter}"],
+    ["refresh", " "],
+  ] as const)("moves focus before retry callback for %s with key %j", async (phase, key) => {
+    const user = userEvent.setup();
+    const focusDuringRetry: (Element | null)[] = [];
+    const retry = vi.fn(() => { focusDuringRetry.push(document.activeElement); });
+    const before = phase === "initial"
+      ? { kind: "error" } as const
+      : { kind: "ready", foods, refresh: "error" } as const;
+    const next = phase === "initial"
+      ? { kind: "loading" } as const
+      : { kind: "ready", foods, refresh: "loading" } as const;
+    const { rerender } = render(<RecentFoodsPreview state={before} onRetry={retry} />);
+    const button = screen.getByRole("button", { name: "Tentar novamente" });
+    const heading = screen.getByRole("heading", { name: "Recentes" });
+    await user.tab();
+    expect(document.activeElement).toBe(button);
+    await user.keyboard(key);
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(focusDuringRetry[0]).toBe(heading);
+    rerender(<RecentFoodsPreview state={next} onRetry={retry} />);
+    expect(screen.queryByRole("button", { name: "Tentar novamente" })).toBeNull();
+    expect(document.activeElement).toBe(heading);
+  });
+
+  it("does not move external focus for activation without focusing retry", () => {
+    const focusDuringRetry: (Element | null)[] = [];
+    const retry = vi.fn(() => { focusDuringRetry.push(document.activeElement); });
+    render(<>
+      <button type="button">Outra ação</button>
+      <RecentFoodsPreview state={{ kind: "error" }} onRetry={retry} />
+    </>);
+    const outside = screen.getByRole("button", { name: "Outra ação" });
+    outside.focus();
+    fireEvent.click(screen.getByRole("button", { name: "Tentar novamente" }));
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(focusDuringRetry[0]).toBe(outside);
+    expect(document.activeElement).toBe(outside);
   });
 
   it("does not take keyboard focus from outside the preview during updates", () => {
