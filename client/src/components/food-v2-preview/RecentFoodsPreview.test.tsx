@@ -41,6 +41,41 @@ describe("V2 Recentes preview (not wired to /foods)", () => {
     expect(retry).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["initial", "refresh"] as const)("keeps keyboard focus in Recentes on %s retry", (phase) => {
+    const retry = vi.fn();
+    const before = phase === "initial"
+      ? { kind: "error" } as const
+      : { kind: "ready", foods, refresh: "error" } as const;
+    const next = phase === "initial"
+      ? { kind: "loading" } as const
+      : { kind: "ready", foods, refresh: "loading" } as const;
+    const { rerender } = render(<RecentFoodsPreview state={before} onRetry={retry} />);
+    const button = screen.getByRole("button", { name: "Tentar novamente" });
+    const heading = screen.getByRole("heading", { name: "Recentes" });
+    button.focus();
+    expect(document.activeElement).toBe(button);
+    fireEvent.click(button);
+    rerender(<RecentFoodsPreview state={next} onRetry={retry} />);
+    expect(retry).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole("button", { name: "Tentar novamente" })).toBeNull();
+    expect(document.activeElement).toBe(heading);
+  });
+
+  it("does not take keyboard focus from outside the preview during updates", () => {
+    const retry = vi.fn();
+    const { rerender } = render(
+      <><button type="button">Outra ação</button><RecentFoodsPreview state={{ kind: "ready", foods, refresh: "loading" }} onRetry={retry} /></>
+    );
+    const outside = screen.getByRole("button", { name: "Outra ação" });
+    outside.focus();
+    rerender(
+      <><button type="button">Outra ação</button><RecentFoodsPreview state={{ kind: "ready", foods, refresh: "error" }} onRetry={retry} /></>
+    );
+    expect(document.activeElement).toBe(outside);
+    expect(screen.getByRole("alert")).not.toBeNull();
+    expect(retry).not.toHaveBeenCalled();
+  });
+
   it("displays zero only after a completed empty response", () => {
     render(<RecentFoodsPreview state={{ kind: "ready", foods: [], refresh: "idle" }} onRetry={vi.fn()} />);
     expect(count()?.textContent).toBe("0");
