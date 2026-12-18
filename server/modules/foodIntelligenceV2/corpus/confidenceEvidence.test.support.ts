@@ -15,6 +15,10 @@ type EvidenceStatus =
   | "score_unavailable"
   | "duplicate";
 
+function isValidScore(score: unknown): score is number {
+  return typeof score === "number" && Number.isFinite(score) && score >= 0 && score <= 1;
+}
+
 function keyOf(row: ConfidenceScope): string {
   const identity = [row.caseId, row.field, row.sourceId, row.sourceRevision];
   if (identity.some(part => typeof part !== "string" || !part.trim() || part.trim() !== part)) {
@@ -48,7 +52,7 @@ export function diagnoseConfidenceEvidence(
     let status: EvidenceStatus;
     if (emitted.duplicates.has(scope) || expected.duplicates.has(scope)) status = "duplicate";
     else if (verdict !== "correct" && verdict !== "incorrect") status = "unadjudicated";
-    else if (typeof score !== "number" || !Number.isFinite(score) || score < 0 || score > 1) {
+    else if (!isValidScore(score)) {
       status = "score_unavailable";
     } else status = verdict === "correct" ? "paired_correct" : "paired_incorrect";
     return { scope, status };
@@ -101,8 +105,10 @@ export function summarizeEligibleConfidenceEvidence(
     eligibleCount: number;
     pair: { correct: number; incorrect: number; unadjudicated: number; scoreUnavailable: number; bothUnavailable: number };
     review: { absent: number; unresolved: number; adjudicated: number; invalid: number };
+    scoring: { absent: number; explicitNull: number; valid: number; invalid: number };
   };
   const strata = new Map<string, Stratum>();
+  const emitted = indexByScope(inputs[1]).rows;
   for (const row of diagnostic.rows) {
     // Scope keys were validated and built by keyOf; never return the case ID.
     const [, field, sourceId, sourceRevision] = JSON.parse(row.scope) as [string, string, string, string];
@@ -113,11 +119,18 @@ export function summarizeEligibleConfidenceEvidence(
         field, sourceId, sourceRevision, eligibleCount: 0,
         pair: { correct: 0, incorrect: 0, unadjudicated: 0, scoreUnavailable: 0, bothUnavailable: 0 },
         review: { absent: 0, unresolved: 0, adjudicated: 0, invalid: 0 },
+        scoring: { absent: 0, explicitNull: 0, valid: 0, invalid: 0 },
       };
       strata.set(stratumKey, stratum);
     }
     stratum.eligibleCount++;
     stratum.review[row.labelState]++;
+    // Pairing gives missing review precedence; score coverage is independent.
+    const observation = emitted.get(row.scope);
+    if (!observation) stratum.scoring.absent++;
+    else if (observation.score === null) stratum.scoring.explicitNull++;
+    else if (isValidScore(observation.score)) stratum.scoring.valid++;
+    else stratum.scoring.invalid++;
     switch (row.status) {
       case "paired_correct": stratum.pair.correct++; break;
       case "paired_incorrect": stratum.pair.incorrect++; break;

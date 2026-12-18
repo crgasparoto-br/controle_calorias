@@ -21,7 +21,7 @@ test("uses all eligible rows, not just resolved pairs; both projections reconcil
   assert.equal(r.eligibleCount, 6);
   assert.deepEqual(r.strata[0].pair, {correct:1,incorrect:1,unadjudicated:2,scoreUnavailable:1,bothUnavailable:1});
   assert.deepEqual(r.strata[0].review,{absent:1,unresolved:1,adjudicated:3,invalid:1});
-  for (const bucket of [r.strata[0].pair,r.strata[0].review]) {
+  for (const bucket of [r.strata[0].pair,r.strata[0].review,r.strata[0].scoring]) {
     assert.equal(Object.values(bucket).reduce((a,b)=>a+b,0),r.strata[0].eligibleCount);
   }
   assert.doesNotMatch(JSON.stringify(r), /private-case|0\.9754321|verdict|threshold|accuracy/);
@@ -78,7 +78,7 @@ test("reconciles partitions across strata with unequal eligibility and mixed obs
   assert.equal(result.eligibleCount, input.length);
   assert.equal(result.strata.reduce((n, row) => n + row.eligibleCount, 0), input.length);
   for (const row of result.strata) {
-    for (const counts of [row.pair, row.review]) {
+    for (const counts of [row.pair, row.review, row.scoring]) {
       assert.equal(Object.values(counts).reduce((n, count) => n + count, 0), row.eligibleCount);
     }
   }
@@ -98,4 +98,35 @@ test("rejects a review for an unadmitted source revision even without a score", 
     () => summary([A], [], [{ ...correct, sourceRevision: "r2" }]),
     /outside eligibility universe/,
   );
+});
+
+test("distinguishes scoring coverage even when pairing and review counts agree", () => {
+  const labels = [A,B,C,D].map(scope => ({ ...scope, verdict: "unresolved" as const }));
+  const observed = summary([A,B,C,D], [
+    { ...A, score: 0 }, { ...B, score: 1 }, { ...C, score: null }, { ...D, score: Infinity },
+  ], labels);
+  const missing = summary([A,B,C,D], [], labels);
+  assert.equal(observed.kind, "available");
+  assert.equal(missing.kind, "available");
+  assert.deepEqual(observed.strata[0].pair, missing.strata[0].pair);
+  assert.deepEqual(observed.strata[0].review, missing.strata[0].review);
+  assert.deepEqual(observed.strata[0].scoring, { absent:0, explicitNull:1, valid:2, invalid:1 });
+  assert.deepEqual(missing.strata[0].scoring, { absent:4, explicitNull:0, valid:0, invalid:0 });
+});
+
+test("preserves per-revision score counts without publishing identities or values", () => {
+  const r2 = { ...A, sourceRevision: "r2" };
+  const eligible = [A,B,C,D,E,F,r2];
+  const emitted = [
+    { ...A, score: 0.92345678 }, { ...B, score: NaN }, { ...C, score: -0.01 },
+    { ...D, score: 1.01 }, { ...E, score: null }, { ...r2, score: 0 },
+  ];
+  const result = summary(eligible, emitted, []);
+  assert.equal(result.kind, "available");
+  assert.deepEqual(result.strata.map(row => [row.sourceRevision, row.scoring]), [
+    ["r1", { absent:1, explicitNull:1, valid:1, invalid:3 }],
+    ["r2", { absent:0, explicitNull:0, valid:1, invalid:0 }],
+  ]);
+  assert.deepEqual(result, summary([...eligible].reverse(), [...emitted].reverse(), []));
+  assert.doesNotMatch(JSON.stringify(result), /private-case|0\.92345678|threshold|accuracy/);
 });
