@@ -1,0 +1,42 @@
+name: Recentes V2 keyboard browser evidence
+on:
+  pull_request:
+    branches: [develop]
+    paths:
+      - 'visual-tests/recent-foods-focus/**'
+      - '.github/workflows/recent-foods-keyboard-evidence.yml'
+      - 'client/src/components/food-v2-preview/RecentFoodsPreview.tsx'
+permissions:
+  contents: read
+jobs:
+  native-keyboard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Run isolated fixture in Chrome
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd visual-tests/recent-foods-focus
+          pnpm exec vite build --outDir dist
+          pnpm exec vite preview --host 127.0.0.1 --port 4181 --strictPort > /tmp/recent-focus-preview.log 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true' EXIT
+          for attempt in $(seq 1 50); do
+            if curl -fsS http://127.0.0.1:4181/ > /dev/null; then break; fi
+            sleep 0.2
+          done
+          curl -fsS http://127.0.0.1:4181/ > /dev/null
+          google-chrome --version
+          git rev-parse HEAD HEAD^{tree}
+          git hash-object ../../client/src/components/food-v2-preview/RecentFoodsPreview.tsx
+          timeout 120 node keyboard.mjs http://127.0.0.1:4181/
