@@ -144,12 +144,15 @@ async function observeFoodV2Shadow(
   v1Ms: number,
   v1Start: number,
 ): Promise<void> {
+  // Admission and execution are separate turns. Do not start verification after OFF.
+  if (!configuredShadowEnabled(deps.enabled)) return;
   const verifyGateA = deps.verifyGateA;
   if (!verifyGateA) return;
   let approval: GateAApproval | null;
   try { approval = await verifyGateA(); }
   catch { return; }
-  if (!validGateA(approval)) return;
+  // OFF can arrive while Gate A is pending; do not start V2 reads then.
+  if (!validGateA(approval) || !configuredShadowEnabled(deps.enabled)) return;
 
   // Never use user identifiers or user content as telemetry correlation values.
   const traceId = deps.traceId && /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(deps.traceId)

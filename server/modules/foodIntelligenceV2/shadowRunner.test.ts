@@ -619,6 +619,56 @@ describe("#1307 read-only V1/V2 shadow execution", () => {
     expect(JSON.stringify(f.emit.mock.calls[0][0])).not.toContain("private tracker failure");
   });
 
+  it.each(["queued", "gate-pending"] as const)(
+    "#1312 starts no V2 reads when OFF is observed at %s",
+    async boundary => {
+      const f = fixture();
+      const deps = { ...f.deps, enabled: undefined };
+      const previousFlag = process.env.FOOD_V2_SHADOW_ENABLED;
+      const expected = baseV1();
+      f.runV1.mockResolvedValueOnce(expected);
+      let release!: () => void;
+      const gateBarrier = new Promise<void>(resolve => { release = resolve; });
+      if (boundary === "gate-pending") {
+        f.verifyGateA.mockImplementationOnce(async () => {
+          await gateBarrier;
+          return {
+            status: "approved" as const,
+            baseSha: "4ff6202ec7e0b9a895791c3f930cefdc43b97e3e",
+            evidenceReference: "actions:gate-a-approved-artifact",
+          };
+        });
+      }
+      try {
+        process.env.FOOD_V2_SHADOW_ENABLED = "true";
+        expect(await runMealWithFoodV2Shadow({ text: "100 g de arroz" }, deps)).toBe(expected);
+        if (boundary === "gate-pending") {
+          await vi.waitFor(() => expect(f.verifyGateA).toHaveBeenCalledOnce());
+        } else {
+          expect(f.verifyGateA).not.toHaveBeenCalled();
+        }
+        process.env.FOOD_V2_SHADOW_ENABLED = "false";
+        release();
+        await f.waitForShadow();
+        expect(f.runV1).toHaveBeenCalledOnce();
+        expect(f.verifyGateA).toHaveBeenCalledTimes(boundary === "queued" ? 0 : 1);
+        expect(f.load).not.toHaveBeenCalled();
+        expect(f.readLocal).not.toHaveBeenCalled();
+        expect(f.readPendingEvidence).not.toHaveBeenCalled();
+        expect(f.stagePendingEvidence).not.toHaveBeenCalled();
+        expect(f.emit).not.toHaveBeenCalled();
+      } finally {
+        release();
+        try {
+          await f.waitForShadow();
+        } finally {
+          if (previousFlag === undefined) delete process.env.FOOD_V2_SHADOW_ENABLED;
+          else process.env.FOOD_V2_SHADOW_ENABLED = previousFlag;
+        }
+      }
+    },
+  );
+
   it("#1311 admits no new shadow request after OFF while a previous Gate A is pending", async () => {
     const f = fixture();
     const oldInput = { text: "100 g de arroz" };
