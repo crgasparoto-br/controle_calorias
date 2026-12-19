@@ -207,6 +207,38 @@ describe("#1311: tempo de chegada no replay sintético", () => {
     expect(later.baseline).toMatchObject({ totalRuns: 2, rolloutEligible: false });
   });
 
+  it("mantém o subtotal de chamadas observadas separado do custo de tentativas sem evento (#1311)", () => {
+    const ledger = [attempt(205), attempt(206)];
+    const priced = (row: EligibleAttempt, usd: number): FoodShadowEvent => ({
+      ...emit(row),
+      capabilityUsage: [{
+        capability: "MEAL_TEXT", calls: 1, retries: 0, totalLatencyMs: 1,
+        costMeasuredCalls: 1, estimatedCostUsd: usd,
+      }],
+    });
+    const early = { observedAt: 100, event: priced(ledger[0], 0.01) };
+    const lateWithNoCalls = { observedAt: 101, event: { ...emit(ledger[1]), capabilityUsage: [] } };
+    const lateWithCost = { observedAt: 101, event: priced(ledger[1], 0.03) };
+    const frozen = viewAt(ledger, [early, lateWithNoCalls], 100, 100, 100);
+    expect(viewAt(ledger, [early, lateWithCost], 100, 100, 100)).toEqual(frozen);
+    expect(frozen.counts?.total).toEqual({ eligible: 2, observed: 1, compared: 1 });
+    expect(frozen.unobservedAtCutoff).toBe(1);
+    expect(frozen.baseline?.segments[0]).toMatchObject({
+      runs: 1, capabilityUsageObservedRuns: 1, capabilityUsageUnavailableRuns: 0,
+      external: [{ calls: 1, costMeasuredCalls: 1, estimatedCostUsd: 0.01 }],
+    });
+    const laterNoCalls = viewAt(ledger, [early, lateWithNoCalls], 101, 101, 101);
+    const laterWithCost = viewAt(ledger, [early, lateWithCost], 101, 101, 101);
+    expect(laterNoCalls.unobservedAtCutoff).toBe(0);
+    expect(laterWithCost.unobservedAtCutoff).toBe(0);
+    expect(laterNoCalls.baseline?.segments[0].external?.[0]).toMatchObject({
+      calls: 1, costMeasuredCalls: 1, estimatedCostUsd: 0.01,
+    });
+    expect(laterWithCost.baseline?.segments[0].external?.[0]).toMatchObject({
+      calls: 2, costMeasuredCalls: 2, estimatedCostUsd: 0.04,
+    });
+  });
+
   type RollbackDisposition = {
     observedAt: number;
     traceId: string;
