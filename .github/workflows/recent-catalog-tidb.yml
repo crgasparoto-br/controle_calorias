@@ -161,7 +161,7 @@ jobs:
           FOOD_V2_CONFIRMED_DIARY_TIDB: "1"
         run: |
           set -euo pipefail
-          pnpm exec vitest run server/modules/foodIntelligenceV2/confirmedDiaryRecent.preview.test.ts server/modules/foodIntelligenceV2/confirmedDiaryRecent.tidb.test.ts --reporter=json --outputFile="${RUNNER_TEMP}/confirmed-diary-results.json"
+          pnpm exec vitest run server/modules/foodIntelligenceV2/confirmedDiaryRecent.preview.test.ts server/modules/foodIntelligenceV2/confirmedDiaryRecent.tidb.test.ts --reporter=default --reporter=json --outputFile="${RUNNER_TEMP}/confirmed-diary-results.json"
           node --input-type=module <<'NODE'
           import { readFile } from "node:fs/promises";
           const result = JSON.parse(await readFile(process.env.RUNNER_TEMP + "/confirmed-diary-results.json", "utf8"));
