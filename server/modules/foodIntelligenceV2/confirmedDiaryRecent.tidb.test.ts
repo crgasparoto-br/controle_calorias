@@ -1,10 +1,22 @@
 import { randomUUID } from "node:crypto";
 import { createConnection, type ResultSetHeader } from "mysql2/promise";
-import { describe, expect, it } from "vitest";
+import { drizzle } from "drizzle-orm/mysql2";
+import { describe, expect, it, vi } from "vitest";
+import { getDb } from "../../db";
+import { listGlobalRecentlyUsedFoods } from "../foods/service";
 import { confirmedDiaryMysqlReader, readConfirmedDiaryRecentPreview as read } from "./confirmedDiaryRecent.preview";
 
+vi.mock("../../db", () => ({
+  createUserFood: vi.fn(),
+  getDb: vi.fn(),
+  listRecentFoods: vi.fn(),
+  searchFoods: vi.fn(),
+  updateUserFood: vi.fn(),
+  upsertFavoriteFood: vi.fn(),
+}));
+
 describe.skipIf(process.env.FOOD_V2_CONFIRMED_DIARY_TIDB !== "1")("Confirmed diary read against disposable TiDB", () => {
-  it("distinguishes confirmed empty from a query error and enforces owner/status at the database", async () => {
+  it("keeps confirmed empty and read failure distinct while the same user's catalog has usage", async () => {
     if (process.env.CI !== "true" || process.env.GITHUB_ACTIONS !== "true") {
       throw new Error("This fixture requires the isolated GitHub Actions runner");
     }
@@ -47,13 +59,34 @@ describe.skipIf(process.env.FOOD_V2_CONFIRMED_DIARY_TIDB !== "1")("Confirmed dia
         diaryItemId: kept, canonicalName: "Fixture confirmed", foodName: "Fixture confirmed",
         foodCatalogId: null, occurredAt: new Date("2026-01-03T10:00:00Z"),
       }] });
+      const catalogName = `Fixture Catalog-only ${suffix}`;
+      const [catalogItem] = await conn.execute<ResultSetHeader>(
+        `INSERT INTO foods
+          (name, normalized_name, calories_kcal_per_100g, protein_grams_per_100g,
+           carbs_grams_per_100g, fat_grams_per_100g)
+          VALUES (?, ?, 125, 4, 25, 1)`,
+        [catalogName, catalogName.toLowerCase()]
+      );
+      await conn.execute(
+        "INSERT INTO user_food_usage_stats (user_id, food_id, usage_count, last_used_at) VALUES (?, ?, 1, ?)",
+        [draftOnly, catalogItem.insertId, "2026-01-03 11:00:00"]
+      );
+      // Reuse the transaction so the real service reads the same fixture.
+      vi.mocked(getDb).mockResolvedValue(drizzle(conn) as never);
+      const catalog = async () => (await listGlobalRecentlyUsedFoods(draftOnly))
+        .map(({ id, name, userSignals }) => [id, name, userSignals.usageCount]);
+      const expectedCatalog = [[catalogItem.insertId, catalogName, 1]];
+      expect(await catalog()).toEqual(expectedCatalog);
       expect(await read(draftOnly, reader)).toEqual({ kind: "complete", rows: [] });
+      expect(await catalog()).toEqual(expectedCatalog);
       const failed = confirmedDiaryMysqlReader(() => conn.execute(
         "SELECT id FROM ci_confirmed_diary_intentionally_missing_fixture"
       ));
-      expect(await read(owner, failed)).toEqual({ kind: "unavailable" });
-      expect(await read(owner, null)).toEqual({ kind: "unavailable" });
+      expect(await read(draftOnly, failed)).toEqual({ kind: "unavailable" });
+      expect(await read(draftOnly, null)).toEqual({ kind: "unavailable" });
+      expect(await catalog()).toEqual(expectedCatalog);
     } finally {
+      vi.mocked(getDb).mockReset();
       try { await conn.rollback(); } finally { await conn.end(); }
     }
   }, 30000);
