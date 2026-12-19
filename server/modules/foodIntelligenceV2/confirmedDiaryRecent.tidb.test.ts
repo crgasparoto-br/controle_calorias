@@ -85,75 +85,63 @@ describe.skipIf(process.env.FOOD_V2_CONFIRMED_DIARY_TIDB !== "1")("Confirmed dia
       expect(await read(draftOnly, failed)).toEqual({ kind: "unavailable" });
       expect(await read(draftOnly, null)).toEqual({ kind: "unavailable" });
       expect(await catalog()).toEqual(expectedCatalog);
+      // Use a constant page size in this fixture; the pinned prepared-statement driver rejected LIMIT ?.
+      // Preserve the required number of CI fixtures and its exact-count assertion.
+      {
+        const suffix = randomUUID();
+        const [owner] = await conn.execute<ResultSetHeader>(
+          "INSERT INTO users (openId, name) VALUES (?, ?)", [`ci-diary-window-owner-${suffix}`, "Fixture"],
+        );
+        const [other] = await conn.execute<ResultSetHeader>(
+          "INSERT INTO users (openId, name) VALUES (?, ?)", [`ci-diary-window-other-${suffix}`, "Fixture"],
+        );
+        const add = async (uid: number, status: "confirmed" | "draft", at: string, count: number) => {
+          const [meal] = await conn.execute<ResultSetHeader>(
+            "INSERT INTO meals (userId, status, mealLabel, occurredAt) VALUES (?, ?, 'Fixture', ?)",
+            [uid, status, at],
+          );
+          const ids: number[] = [];
+          for (let index = 0; index < count; index++) {
+            const name = `Fixture window ${suffix} ${index}`;
+            const [item] = await conn.execute<ResultSetHeader>(
+              `INSERT INTO mealItems
+                 (mealId, foodName, canonicalName, portionText, quantity, unit, servings,
+                  estimatedGrams, calories, protein, carbs, fat)
+               VALUES (?, ?, ?, '100 g', 100, 'g', 1, 100, 125, 4, 25, 1)`,
+              [meal.insertId, name, name],
+            );
+            ids.push(item.insertId);
+          }
+          return { meal: meal.insertId, ids };
+        };
+        const at = "2026-01-03 10:00:00";
+        const prev = await add(owner.insertId, "confirmed", at, 1);
+        const newest = await add(owner.insertId, "confirmed", at, 3);
+        await add(owner.insertId, "confirmed", "2026-01-04 10:00:00", 0);
+        await add(owner.insertId, "confirmed", "2026-01-05 10:00:00", 0);
+        await add(owner.insertId, "draft", "2026-01-06 10:00:00", 1);
+        await add(other.insertId, "confirmed", "2026-01-07 10:00:00", 1);
+
+        const order = " ORDER BY m.occurredAt DESC, m.id DESC, i.id DESC";
+        const early = `SELECT i.id AS diaryItemId FROM
+          (SELECT id, occurredAt FROM meals WHERE userId = ? AND status = 'confirmed'
+           ORDER BY occurredAt DESC, id DESC LIMIT 2) AS m
+          JOIN mealItems AS i ON i.mealId = m.id` + order + " LIMIT 2";
+        const ids = async (query: string, parameters: (number | string)[]) => {
+          const [rows] = await conn.execute<(RowDataPacket & { diaryItemId: number })[]>(query, parameters);
+          return rows.map(({ diaryItemId }) => diaryItemId);
+        };
+        expect(await ids(early, [owner.insertId])).toEqual([]);
+        const first = await ids(confirmedDiaryRecentSql + order + " LIMIT 2", [owner.insertId]);
+        expect(first).toEqual([newest.ids[2], newest.ids[1]]);
+        const cursor = ` AND (m.occurredAt < ? OR (m.occurredAt = ? AND
+          (m.id < ? OR (m.id = ? AND i.id < ?))))`;
+        const second = await ids(confirmedDiaryRecentSql + cursor + order + " LIMIT 2",
+          [owner.insertId, at, at, newest.meal, newest.meal, newest.ids[1]!]);
+        expect(second).toEqual([newest.ids[0], prev.ids[0]]);
+      }
     } finally {
       vi.mocked(getDb).mockReset();
-      try { await conn.rollback(); } finally { await conn.end(); }
-    }
-  }, 30000);
-
-  it("does not lose confirmed items by limiting meals before the join", async () => {
-    if (process.env.CI !== "true" || process.env.GITHUB_ACTIONS !== "true") {
-      throw new Error("This fixture requires the isolated GitHub Actions runner");
-    }
-    const conn = await createConnection({
-      host: "127.0.0.1", port: 4000, user: "root", database: "ci_foodv2_recent_lifecycle",
-      timezone: "Z", dateStrings: false,
-    });
-    try {
-      await conn.query("SET time_zone = '+00:00'");
-      await conn.beginTransaction();
-      const suffix = randomUUID();
-      const [owner] = await conn.execute<ResultSetHeader>(
-        "INSERT INTO users (openId, name) VALUES (?, ?)", [`ci-diary-window-owner-${suffix}`, "Fixture"],
-      );
-      const [other] = await conn.execute<ResultSetHeader>(
-        "INSERT INTO users (openId, name) VALUES (?, ?)", [`ci-diary-window-other-${suffix}`, "Fixture"],
-      );
-      const add = async (uid: number, status: "confirmed" | "draft", at: string, count: number) => {
-        const [meal] = await conn.execute<ResultSetHeader>(
-          "INSERT INTO meals (userId, status, mealLabel, occurredAt) VALUES (?, ?, 'Fixture', ?)",
-          [uid, status, at],
-        );
-        const ids: number[] = [];
-        for (let index = 0; index < count; index++) {
-          const name = `Fixture window ${suffix} ${index}`;
-          const [item] = await conn.execute<ResultSetHeader>(
-            `INSERT INTO mealItems
-               (mealId, foodName, canonicalName, portionText, quantity, unit, servings,
-                estimatedGrams, calories, protein, carbs, fat)
-             VALUES (?, ?, ?, '100 g', 100, 'g', 1, 100, 125, 4, 25, 1)`,
-            [meal.insertId, name, name],
-          );
-          ids.push(item.insertId);
-        }
-        return { meal: meal.insertId, ids };
-      };
-      const at = "2026-01-03 10:00:00";
-      const prev = await add(owner.insertId, "confirmed", at, 1);
-      const newest = await add(owner.insertId, "confirmed", at, 3);
-      await add(owner.insertId, "confirmed", "2026-01-04 10:00:00", 0);
-      await add(owner.insertId, "confirmed", "2026-01-05 10:00:00", 0);
-      await add(owner.insertId, "draft", "2026-01-06 10:00:00", 1);
-      await add(other.insertId, "confirmed", "2026-01-07 10:00:00", 1);
-
-      const order = " ORDER BY m.occurredAt DESC, m.id DESC, i.id DESC";
-      const early = `SELECT i.id AS diaryItemId FROM
-        (SELECT id, occurredAt FROM meals WHERE userId = ? AND status = 'confirmed'
-         ORDER BY occurredAt DESC, id DESC LIMIT ?) AS m
-        JOIN mealItems AS i ON i.mealId = m.id` + order + " LIMIT ?";
-      const ids = async (query: string, parameters: (number | string)[]) => {
-        const [rows] = await conn.execute<(RowDataPacket & { diaryItemId: number })[]>(query, parameters);
-        return rows.map(({ diaryItemId }) => diaryItemId);
-      };
-      expect(await ids(early, [owner.insertId, 2, 2])).toEqual([]);
-      const first = await ids(confirmedDiaryRecentSql + order + " LIMIT ?", [owner.insertId, 2]);
-      expect(first).toEqual([newest.ids[2], newest.ids[1]]);
-      const cursor = ` AND (m.occurredAt < ? OR (m.occurredAt = ? AND
-        (m.id < ? OR (m.id = ? AND i.id < ?))))`;
-      const second = await ids(confirmedDiaryRecentSql + cursor + order + " LIMIT ?",
-        [owner.insertId, at, at, newest.meal, newest.meal, newest.ids[1]!, 2]);
-      expect(second).toEqual([newest.ids[0], prev.ids[0]]);
-    } finally {
       try { await conn.rollback(); } finally { await conn.end(); }
     }
   }, 30000);
