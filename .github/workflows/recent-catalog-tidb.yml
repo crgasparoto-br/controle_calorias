@@ -5,6 +5,7 @@ on:
     paths:
       - ".github/workflows/recent-catalog-tidb.yml"
       - "server/modules/foodIntelligenceV2/recentCatalogDriver.tidb.test.ts"
+      - "server/modules/foodIntelligenceV2/recentCatalogMealLifecycle.tidb.test.ts"
       - "server/modules/foodIntelligenceV2/recentCatalogRows.preview*.ts"
       - "server/modules/foods/service.ts"
       - "drizzle/0000_icy_wilson_fisk.sql"
@@ -90,6 +91,39 @@ jobs:
 
       - name: Preserve existing offline decoder coverage
         run: pnpm exec vitest run server/modules/foodIntelligenceV2/recentCatalogRows.preview.test.ts
+
+      - name: Bootstrap a separate meal lifecycle fixture schema
+        env:
+          DATABASE_URL: mysql://root@127.0.0.1:4000/ci_foodv2_recent_lifecycle
+          TIDB_ENABLE_SSL: "false"
+        run: |
+          set -euo pipefail
+          node --input-type=module <<'NODE'
+          import mysql from "mysql2/promise";
+          const connection = await mysql.createConnection({ host: "127.0.0.1", port: 4000, user: "root" });
+          try {
+            await connection.query("SET GLOBAL tidb_enable_check_constraint=ON");
+            await connection.query("CREATE DATABASE ci_foodv2_recent_lifecycle");
+          } finally {
+            await connection.end();
+          }
+          NODE
+          pnpm exec drizzle-kit push --force
+
+      - name: Characterize persistent recent-food behavior after meal save and delete
+        env:
+          FOOD_V2_RECENT_LIFECYCLE_TIDB: "1"
+        run: |
+          set -euo pipefail
+          pnpm exec vitest run server/modules/foodIntelligenceV2/recentCatalogMealLifecycle.tidb.test.ts --reporter=json --outputFile="${RUNNER_TEMP}/recent-lifecycle-results.json"
+          node --input-type=module <<'NODE'
+          import { readFile } from "node:fs/promises";
+          const result = JSON.parse(await readFile(process.env.RUNNER_TEMP + "/recent-lifecycle-results.json", "utf8"));
+          if (result.success !== true || result.numTotalTests !== 1 || result.numPassedTests !== 1) {
+            throw new Error("Expected the meal lifecycle scenario to run and pass");
+          }
+          console.log("Recent catalog meal lifecycle: 1/1 executed and passed");
+          NODE
 
       - name: Clean up disposable TiDB
         if: always()
