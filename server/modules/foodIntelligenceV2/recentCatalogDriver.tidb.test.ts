@@ -31,6 +31,7 @@ describe.skipIf(process.env.FOOD_V2_RECENT_CATALOG_TIDB !== "1")(
     let observed: unknown;
     let userWithUsage: number;
     let userWithoutUsage: number;
+    let sourceId: number;
     const ids: number[] = [];
     const name = "Fixture Recentes";
     const database = "ci_foodv2_recent_contract";
@@ -55,6 +56,11 @@ describe.skipIf(process.env.FOOD_V2_RECENT_CATALOG_TIDB !== "1")(
       };
       userWithUsage = await addUser("used");
       userWithoutUsage = await addUser("empty");
+      const [source] = await connection.execute<ResultSetHeader>(
+        "INSERT INTO food_sources (slug, name, version) VALUES (?, ?, ?)",
+        ["ci-recent-source", "Fonte sintética", "fixture-v1"]
+      );
+      sourceId = source.insertId;
       for (let index = 0; index < 2; index++) {
         const [result] = await connection.execute<ResultSetHeader>(
           `INSERT INTO foods
@@ -64,6 +70,22 @@ describe.skipIf(process.env.FOOD_V2_RECENT_CATALOG_TIDB !== "1")(
           [name, name.toLowerCase()]
         );
         ids.push(result.insertId);
+        if (index === 0) {
+          await connection.execute(
+            `UPDATE foods SET source_id = ?, source_food_code = 'SYN-01',
+                   brand_name = 'Marca sintética', category = 'Categoria sintética',
+                   description = 'Descrição sintética', fiber_grams_per_100g = 2,
+                   sugar_grams_per_100g = 5, sodium_mg_per_100g = 13,
+                   nutrients_json = ?
+             WHERE id = ?`,
+            [sourceId, '{"iron_mg":0.1}', result.insertId]
+          );
+        } else {
+          await connection.execute(
+            "UPDATE foods SET owner_user_id = ? WHERE id = ?",
+            [userWithUsage, result.insertId]
+          );
+        }
         await connection.execute(
           "INSERT INTO user_food_usage_stats (user_id, food_id, usage_count, last_used_at) VALUES (?, ?, 4, '2026-01-02 12:00:00')",
           [userWithUsage, result.insertId]
@@ -103,10 +125,45 @@ describe.skipIf(process.env.FOOD_V2_RECENT_CATALOG_TIDB !== "1")(
         kind: "complete",
         foods: result.map(({ id, name }) => ({ id, name })),
       });
-      expect(result.find((row) => row.id === ids[0])).toMatchObject({
+      const byId = new Map(result.map((row) => [row.id, row] as const));
+      expect(byId.size).toBe(2);
+      expect(byId.get(ids[0]!)).toStrictEqual({
+        id: ids[0],
         scope: "global",
-        nutrientsPer100g: { caloriesKcal: 128 },
+        ownerUserId: null,
+        source: { id: sourceId, slug: "ci-recent-source", name: "Fonte sintética", version: "fixture-v1", foodCode: "SYN-01" },
+        name: "Fixture Recentes",
+        normalizedName: "fixture recentes",
+        brandName: "Marca sintética",
+        category: "Categoria sintética",
+        description: "Descrição sintética",
+        status: "active",
+        mergedIntoFoodId: null,
         userSignals: { favorite: true, usageCount: 4, lastUsedAt: "2026-01-02 12:00:00" },
+        nutrientsPer100g: {
+          caloriesKcal: 128, proteinGrams: 3, carbsGrams: 25, fatGrams: 1,
+          fiberGrams: 2, sugarGrams: 5, sodiumMg: 13, extra: { iron_mg: 0.1 },
+        },
+        portions: [],
+      });
+      expect(byId.get(ids[1]!)).toStrictEqual({
+        id: ids[1],
+        scope: "user",
+        ownerUserId: userWithUsage,
+        source: null,
+        name: "Fixture Recentes",
+        normalizedName: "fixture recentes",
+        brandName: null,
+        category: null,
+        description: null,
+        status: "active",
+        mergedIntoFoodId: null,
+        userSignals: { favorite: false, usageCount: 4, lastUsedAt: "2026-01-02 12:00:00" },
+        nutrientsPer100g: {
+          caloriesKcal: 128, proteinGrams: 3, carbsGrams: 25, fatGrams: 1,
+          fiberGrams: null, sugarGrams: null, sodiumMg: null, extra: null,
+        },
+        portions: [],
       });
     });
 
