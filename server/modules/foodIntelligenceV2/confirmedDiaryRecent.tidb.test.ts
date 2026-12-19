@@ -32,8 +32,8 @@ describe.skipIf(process.env.FOOD_V2_CONFIRMED_DIARY_TIDB !== "1")("Confirmed dia
         const [item] = await conn.execute<ResultSetHeader>(
           `INSERT INTO mealItems
              (mealId, foodName, canonicalName, portionText, quantity, unit, servings,
-              estimatedGrams, calories, protein, carbs, fat, confidence)
-             VALUES (?, ?, ?, '100 g', 100, 'g', 1, 100, 125, 4, 25, 1, 1)`,
+              estimatedGrams, calories, protein, carbs, fat)
+             VALUES (?, ?, ?, '100 g', 100, 'g', 1, 100, 125, 4, 25, 1)`,
           [meal.insertId, label, label]
         );
         return item.insertId;
