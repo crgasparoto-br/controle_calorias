@@ -6,6 +6,7 @@ on:
       - ".github/workflows/recent-catalog-tidb.yml"
       - "server/modules/foodIntelligenceV2/recentCatalogDriver.tidb.test.ts"
       - "server/modules/foodIntelligenceV2/recentCatalogMealLifecycle.tidb.test.ts"
+      - "server/modules/foodIntelligenceV2/recentCatalogFailedSave.tidb.test.ts"
       - "server/modules/foodIntelligenceV2/recentCatalogRows.preview*.ts"
       - "server/modules/foods/service.ts"
       - "drizzle/0000_icy_wilson_fisk.sql"
@@ -123,6 +124,21 @@ jobs:
             throw new Error("Expected the meal lifecycle scenario to run and pass");
           }
           console.log("Recent catalog meal lifecycle: 1/1 executed and passed");
+          NODE
+
+      - name: Compare Recentes after a rejected manual meal insert
+        env:
+          FOOD_V2_RECENT_FAILED_SAVE_TIDB: "1"
+        run: |
+          set -euo pipefail
+          pnpm exec vitest run server/modules/foodIntelligenceV2/recentCatalogFailedSave.tidb.test.ts --reporter=json --outputFile="${RUNNER_TEMP}/recent-failed-save-results.json"
+          node --input-type=module <<'NODE'
+          import { readFile } from "node:fs/promises";
+          const result = JSON.parse(await readFile(process.env.RUNNER_TEMP + "/recent-failed-save-results.json", "utf8"));
+          if (result.success !== true || result.numTotalTests !== 1 || result.numPassedTests !== 1) {
+            throw new Error("Expected the failed-save scenario to run and pass");
+          }
+          console.log("Recent catalog failed save: 1/1 executed and passed");
           NODE
 
       - name: Clean up disposable TiDB
