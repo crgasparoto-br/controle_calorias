@@ -1,0 +1,99 @@
+name: Recent catalog TiDB contract
+
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/recent-catalog-tidb.yml"
+      - "server/modules/foodIntelligenceV2/recentCatalogDriver.tidb.test.ts"
+      - "server/modules/foodIntelligenceV2/recentCatalogRows.preview*.ts"
+      - "server/modules/foods/service.ts"
+      - "drizzle/0000_icy_wilson_fisk.sql"
+      - "drizzle/0000_global_food_catalog.sql"
+      - "drizzle/0002_global_food_catalog_user_signals.sql"
+      - "pnpm-lock.yaml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  recent-catalog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+
+      - name: Bootstrap the exact catalog DDL in disposable TiDB
+        run: |
+          set -euo pipefail
+          docker run -d --name recent-catalog-tidb -p 127.0.0.1:4000:4000 pingcap/tidb:v8.5.1
+          node --input-type=module <<'NODE'
+          import { readFile } from "node:fs/promises";
+          import { setTimeout } from "node:timers/promises";
+          import mysql from "mysql2/promise";
+
+          const options = { host: "127.0.0.1", port: 4000, user: "root", connectTimeout: 2000 };
+          let connection;
+          for (let attempt = 0; attempt < 60; attempt++) {
+            try {
+              connection = await mysql.createConnection(options);
+              break;
+            } catch (e) {
+              if (attempt === 59) throw e;
+              await setTimeout(1000);
+            }
+          }
+          try {
+            await connection.query("CREATE DATABASE ci_foodv2_recent_contract");
+            await connection.changeUser({ database: "ci_foodv2_recent_contract" });
+            async function statements(file) {
+              return (await readFile(file, "utf8")).split("--> statement-breakpoint")
+                .map(statement => statement.trim()).filter(Boolean);
+            }
+            const users = (await statements("drizzle/0000_icy_wilson_fisk.sql"))
+              .filter(statement => statement.startsWith("CREATE TABLE `users` ("));
+            if (users.length !== 1) throw new Error("Expected the exact users DDL");
+            for (const statement of [
+              ...users,
+              ...await statements("drizzle/0000_global_food_catalog.sql"),
+              ...await statements("drizzle/0002_global_food_catalog_user_signals.sql"),
+            ]) await connection.query(statement);
+          } finally {
+            await connection.end();
+          }
+          NODE
+
+      - name: Verify real driver and legacy catalog DTO
+        env:
+          FOOD_V2_RECENT_CATALOG_TIDB: "1"
+        run: |
+          set -euo pipefail
+          pnpm exec vitest run server/modules/foodIntelligenceV2/recentCatalogDriver.tidb.test.ts --reporter=json --outputFile="${RUNNER_TEMP}/recent-catalog-results.json"
+          node --input-type=module <<'NODE'
+          import { readFile } from "node:fs/promises";
+          const result = JSON.parse(await readFile(process.env.RUNNER_TEMP + "/recent-catalog-results.json", "utf8"));
+          if (result.success !== true || result.numTotalTests !== 5 || result.numPassedTests !== 5) {
+            throw new Error("Expected five executed and passing TiDB cases");
+          }
+          console.log("Recent catalog TiDB: 5/5 executed and passed");
+          NODE
+
+      - name: Preserve existing offline decoder coverage
+        run: pnpm exec vitest run server/modules/foodIntelligenceV2/recentCatalogRows.preview.test.ts
+
+      - name: Clean up disposable TiDB
+        if: always()
+        run: |
+          if docker inspect recent-catalog-tidb >/dev/null 2>&1; then
+            docker rm -f recent-catalog-tidb
+          fi
