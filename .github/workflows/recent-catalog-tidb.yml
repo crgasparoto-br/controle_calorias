@@ -8,6 +8,7 @@ on:
       - "server/modules/foodIntelligenceV2/recentCatalogMealLifecycle.tidb.test.ts"
       - "server/modules/foodIntelligenceV2/recentCatalogFailedSave.tidb.test.ts"
       - "server/modules/foodIntelligenceV2/recentCatalogRows.preview*.ts"
+      - "server/modules/foodIntelligenceV2/confirmedDiaryRecent.*.ts"
       - "server/modules/foods/service.ts"
       - "server/db.ts"
       - "server/dbImplementation.ts"
@@ -153,6 +154,21 @@ jobs:
             throw new Error("Expected the failed-save scenario to run and pass");
           }
           console.log("Recent catalog failed save: 1/1 executed and passed");
+          NODE
+
+      - name: Verify confirmed diary source and availability using MySQL2 and TiDB
+        env:
+          FOOD_V2_CONFIRMED_DIARY_TIDB: "1"
+        run: |
+          set -euo pipefail
+          pnpm exec vitest run server/modules/foodIntelligenceV2/confirmedDiaryRecent.preview.test.ts server/modules/foodIntelligenceV2/confirmedDiaryRecent.tidb.test.ts --reporter=default --reporter=json --outputFile="${RUNNER_TEMP}/confirmed-diary-results.json"
+          node --input-type=module <<'NODE'
+          import { readFile } from "node:fs/promises";
+          const result = JSON.parse(await readFile(process.env.RUNNER_TEMP + "/confirmed-diary-results.json", "utf8"));
+          if (result.success !== true || result.numTotalTests !== 5 || result.numPassedTests !== 5) {
+            throw new Error("Expected four offline cases and the single actual confirmed diary fixture");
+          }
+          console.log("Confirmed diary: 5/5 executed and passed");
           NODE
 
       - name: Clean up disposable TiDB
