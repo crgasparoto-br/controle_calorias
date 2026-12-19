@@ -335,6 +335,8 @@ export function projectCapacityAlertPreview(
   const { capacity, fitting, outside, unknown, pendingAssessment } =
     projectEstimatedReviewPrefix(input, estimates);
   const { exceedsCapacity } = capacity;
+  // Pending assessment is separate from the numerical demand observation.
+  const pendingAssessmentCount = pendingAssessment.length;
   // A partial prefix can prove overload but cannot disprove an aggregate.
   // Require actual estimates for every ranked case and no unassessed cases.
   const allFit = fitting.length > 0 && outside.length === 0 &&
@@ -344,6 +346,7 @@ export function projectCapacityAlertPreview(
     return {
       status: "inconsistent",
       capacity,
+      pendingAssessmentCount,
       evidence: {
         aggregate: exceedsCapacity ? "overloaded" : "fits",
         ordered: exceedsCapacity ? "fits" : "overloaded",
@@ -356,6 +359,7 @@ export function projectCapacityAlertPreview(
       status: exceedsCapacity === false && unknown.length === 0
         ? "not_overloaded" : "unknown",
       capacity,
+      pendingAssessmentCount,
     } as const;
   }
   const cases = outside.map(row => ({
@@ -369,6 +373,7 @@ export function projectCapacityAlertPreview(
     status: "overload_preview",
     basis: outside.length > 0 ? "ordered_estimates" : "aggregate_only",
     capacity,
+    pendingAssessmentCount,
     cases,
     unattributedRankedIds: unknown.map(row => row.id),
     pendingAssessmentIds: pendingAssessment.map(row => row.id),
@@ -413,8 +418,11 @@ export function projectCapacityAlertPreviewForSnapshot(
     spentMinutesThisWeek: sameSnapshot(input.spentMinutesThisWeek),
     outstandingDemandMinutes: sameSnapshot(input.outstandingDemandMinutes),
   }, cases === null ? null : sameSnapshot(estimates));
-  if (cases === null && preview.status === "not_overloaded") {
-    return { status: "unknown", capacity: preview.capacity } as const;
+  if (cases === null) {
+    if (preview.status === "not_overloaded") {
+      return { status: "unknown", capacity: preview.capacity, pendingAssessmentCount: null } as const;
+    }
+    return { ...preview, pendingAssessmentCount: null };
   }
   return preview;
 }

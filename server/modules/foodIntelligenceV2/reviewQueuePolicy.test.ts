@@ -772,6 +772,28 @@ describe("prévia inativa de alerta consolidado de capacidade", () => {
       }, null)).toMatchObject({ status: "not_overloaded", capacity: { exceedsCapacity: false } });
     });
 
+    it("separa a contagem de avaliação pendente da folga agregada e da fila indisponível", () => {
+      const inputWithSpareCapacity = { ...snapshot, outstandingDemandMinutes: bind(0) };
+      const unassessedOnly = { ...caseSnapshot, cases: [activeCase(5, { factors: null })] };
+      const casesWithNoPending = { ...caseSnapshot, cases: [] };
+      expect(projectCapacityAlertPreviewForSnapshot({
+        ...inputWithSpareCapacity, caseSnapshot: unassessedOnly,
+      }, null)).toMatchObject({ status: "not_overloaded", pendingAssessmentCount: 1 });
+      expect(projectCapacityAlertPreviewForSnapshot({
+        ...inputWithSpareCapacity, caseSnapshot: casesWithNoPending,
+      }, null)).toMatchObject({ status: "not_overloaded", pendingAssessmentCount: 0 });
+      for (const unavailable of [null, { ...unassessedOnly, snapshotId: "old" }]) {
+        expect(projectCapacityAlertPreviewForSnapshot({
+          ...inputWithSpareCapacity, caseSnapshot: unavailable,
+        }, null)).toMatchObject({ status: "unknown", pendingAssessmentCount: null });
+        expect(projectCapacityAlertPreviewForSnapshot({
+          ...snapshot, caseSnapshot: unavailable,
+        }, null)).toMatchObject({
+          status: "overload_preview", basis: "aggregate_only", pendingAssessmentCount: null,
+        });
+      }
+    });
+
     it("muda o caso excedente ao mudar a ordem, mas só atribui com versões coerentes", () => {
       const order = (weights: number[]) => weights.map((affectedUsers90d, i) => ({
         id: i + 1, cycleOpenedAtMs: asOfMs - 3 * 86_400_000, recordedDeadlineDate: null,
