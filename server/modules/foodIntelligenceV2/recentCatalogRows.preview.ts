@@ -25,16 +25,14 @@ export function decodeRecentCatalogRows(value: unknown): RecentCatalogRows {
     return { kind: "unavailable" };
   }
 
-  const foods: RecentCatalogRow[] = [];
-  const seen = new Set<number>();
+  const rowsById = new Map<number, RecentCatalogRow>();
   for (const row of rows) {
     if (!isRecord(row) || typeof row.id !== "number" ||
         !Number.isSafeInteger(row.id) || row.id <= 0 ||
-        typeof row.name !== "string" || row.name.trim().length === 0 || seen.has(row.id)) {
+        typeof row.name !== "string" || row.name.trim().length === 0 || rowsById.has(row.id)) {
       return { kind: "unavailable" };
     }
-    seen.add(row.id);
-    foods.push({ id: row.id, name: row.name });
+    rowsById.set(row.id, { id: row.id, name: row.name });
   }
-  return { kind: "complete", foods };
+  return { kind: "complete", foods: Array.from(rowsById.values()) };
 }
