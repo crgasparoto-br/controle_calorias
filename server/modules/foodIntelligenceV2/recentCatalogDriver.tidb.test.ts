@@ -2,11 +2,12 @@ import { randomUUID } from "node:crypto";
 import { eq, type SQL } from "drizzle-orm";
 import { int, mysqlTable, varchar } from "drizzle-orm/mysql-core";
 import { drizzle } from "drizzle-orm/mysql2";
-import { createConnection, type Connection, type ResultSetHeader } from "mysql2/promise";
+import { createConnection, type Connection, type ResultSetHeader, type RowDataPacket } from "mysql2/promise";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { getDb } from "../../db";
 import { listGlobalRecentlyUsedFoods } from "../foods/service";
+import { createRecentCatalogPreviewReader } from "./recentCatalogRead.preview";
 import { decodeRecentCatalogRows } from "./recentCatalogRows.preview";
 
 vi.mock("../../db", () => ({
@@ -44,6 +45,7 @@ describe.skipIf(process.env.FOOD_V2_RECENT_CATALOG_TIDB !== "1")(
         host: "127.0.0.1", port: 4000, user: "root", database,
         timezone: "Z", dateStrings: true,
       });
+      await connection.query("SET SESSION time_zone = '+00:00'");
       db = drizzle(connection);
       await connection.beginTransaction();
       const suffix = randomUUID();
@@ -186,6 +188,43 @@ describe.skipIf(process.env.FOOD_V2_RECENT_CATALOG_TIDB !== "1")(
       const first = await listGlobalRecentlyUsedFoods(userWithUsage, { limit: 1 });
       expect(first).toHaveLength(1);
       expect(ids).toContain(first[0]?.id);
+
+      // Extend the existing mandatory driver case; the workflow still rejects
+      // fewer than five executed cases, and the preceding legacy checks remain.
+      const cx = connection!;
+      const [session] = await cx.query<RowDataPacket[]>("SELECT @@session.time_zone AS zone");
+      expect(session[0]?.zone).toBe("+00:00");
+      const eligible = [...ids];
+      for (let index = 0; index < 20; index++) {
+        const hiddenFromCaller = index === 19;
+        const [food] = await cx.execute<ResultSetHeader>(
+          `INSERT INTO foods
+             (name, normalized_name, owner_user_id,
+              calories_kcal_per_100g, protein_grams_per_100g,
+              carbs_grams_per_100g, fat_grams_per_100g)
+           VALUES (?, ?, ?, 128, 3, 25, 1)`,
+          [name, name.toLowerCase(), hiddenFromCaller ? userWithoutUsage : null],
+        );
+        await cx.execute(
+          `INSERT INTO user_food_usage_stats (user_id, food_id, usage_count, last_used_at)
+           VALUES (?, ?, 4, '2026-01-02 12:00:00')`,
+          [userWithUsage, food.insertId],
+        );
+        if (!hiddenFromCaller) eligible.push(food.insertId);
+      }
+      const port = { executeSelect: (query: string, params: readonly (number|string)[]) =>
+        cx.execute(query, [...params]) };
+      const reader = createRecentCatalogPreviewReader(port, userWithUsage);
+      const pageOne = await reader.read();
+      if (pageOne.kind !== "complete" || !pageOne.next) {
+        throw new Error("Expected a bounded first page and a continuation from the actual driver");
+      }
+      expect(pageOne.foods.map(row => row.id)).toEqual(eligible.slice(0,20));
+      const other = createRecentCatalogPreviewReader(port, userWithoutUsage);
+      expect(await other.read(pageOne.next)).toEqual({kind:"unavailable"});
+      expect(await other.read()).toEqual({kind:"complete",foods:[],next:null});
+      const pageTwo = await reader.read(pageOne.next);
+      expect(pageTwo).toEqual({kind:"complete",foods:[{id:eligible[20],name}],next:null});
     });
   }
 );
