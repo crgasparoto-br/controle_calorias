@@ -1,10 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { createConnection, type ResultSetHeader } from "mysql2/promise";
+import { createConnection, type ResultSetHeader, type RowDataPacket } from "mysql2/promise";
 import { drizzle } from "drizzle-orm/mysql2";
 import { describe, expect, it, vi } from "vitest";
 import { getDb } from "../../db";
 import { listGlobalRecentlyUsedFoods } from "../foods/service";
-import { confirmedDiaryMysqlReader, readConfirmedDiaryRecentPreview as read } from "./confirmedDiaryRecent.preview";
+import { confirmedDiaryRecentSql, confirmedDiaryMysqlReader, readConfirmedDiaryRecentPreview as read } from "./confirmedDiaryRecent.preview";
 
 vi.mock("../../db", () => ({
   createUserFood: vi.fn(),
@@ -85,6 +85,75 @@ describe.skipIf(process.env.FOOD_V2_CONFIRMED_DIARY_TIDB !== "1")("Confirmed dia
       expect(await read(draftOnly, failed)).toEqual({ kind: "unavailable" });
       expect(await read(draftOnly, null)).toEqual({ kind: "unavailable" });
       expect(await catalog()).toEqual(expectedCatalog);
+      // Use a constant page size in this fixture; the pinned prepared-statement driver rejected LIMIT ?.
+      // Preserve the required number of CI fixtures and its exact-count assertion.
+      {
+        const suffix = randomUUID();
+        const [owner] = await conn.execute<ResultSetHeader>(
+          "INSERT INTO users (openId, name) VALUES (?, ?)", [`ci-diary-window-owner-${suffix}`, "Fixture"],
+        );
+        const [other] = await conn.execute<ResultSetHeader>(
+          "INSERT INTO users (openId, name) VALUES (?, ?)", [`ci-diary-window-other-${suffix}`, "Fixture"],
+        );
+        const addMeal = async (uid: number, status: "confirmed" | "draft", at: string) => {
+          const [meal] = await conn.execute<ResultSetHeader>(
+            "INSERT INTO meals (userId, status, mealLabel, occurredAt) VALUES (?, ?, 'Fixture', ?)",
+            [uid, status, at],
+          );
+          return meal.insertId;
+        };
+        const addItem = async (mealId: number, label: string) => {
+          const name = `Fixture window ${suffix} ${label}`;
+          const [item] = await conn.execute<ResultSetHeader>(
+            `INSERT INTO mealItems
+               (mealId, foodName, canonicalName, portionText, quantity, unit, servings,
+                estimatedGrams, calories, protein, carbs, fat)
+             VALUES (?, ?, ?, '100 g', 100, 'g', 1, 100, 125, 4, 25, 1)`,
+            [mealId, name, name],
+          );
+          return item.insertId;
+        };
+        const at = "2026-01-03 10:00:00";
+        const draftMeal = await addMeal(owner.insertId, "draft", at);
+        const foreignMeal = await addMeal(other.insertId, "confirmed", at);
+        const prevMeal = await addMeal(owner.insertId, "confirmed", at);
+        const newest = await addMeal(owner.insertId, "confirmed", at);
+        const olderAt = "2026-01-02 10:00:00";
+        const older = await addItem(await addMeal(owner.insertId, "confirmed", olderAt), "older");
+        await addMeal(owner.insertId, "confirmed", "2026-01-04 10:00:00");
+        await addMeal(owner.insertId, "confirmed", "2026-01-05 10:00:00");
+        const firstInNewest = await addItem(newest, "first on newest meal");
+        const secondInNewest = await addItem(newest, "second on newest meal");
+        const thirdInNewest = await addItem(newest, "third on newest meal");
+        const prev = await addItem(prevMeal, "late insert on previous meal");
+        // These both qualify for the equal-timestamp OR branch of the cursor
+        // but must be excluded by the outer titular/status filters.
+        await addItem(draftMeal, "draft at cursor boundary");
+        await addItem(foreignMeal, "other titular at cursor boundary");
+        expect([draftMeal, foreignMeal, prevMeal].every(id => id < newest)).toBe(true);
+        expect(prev).toBeGreaterThan(thirdInNewest);
+
+        const order = " ORDER BY m.occurredAt DESC, m.id DESC, i.id DESC";
+        const early = `SELECT i.id AS diaryItemId FROM
+          (SELECT id, occurredAt FROM meals WHERE userId = ? AND status = 'confirmed'
+           ORDER BY occurredAt DESC, id DESC LIMIT 2) AS m
+          JOIN mealItems AS i ON i.mealId = m.id` + order + " LIMIT 2";
+        const ids = async (query: string, parameters: (number | string)[]) => {
+          const [rows] = await conn.execute<(RowDataPacket & { diaryItemId: number })[]>(query, parameters);
+          return rows.map(({ diaryItemId }) => diaryItemId);
+        };
+        expect(await ids(early, [owner.insertId])).toEqual([]);
+        const first = await ids(confirmedDiaryRecentSql + order + " LIMIT 2", [owner.insertId]);
+        expect(first).toEqual([thirdInNewest, secondInNewest]);
+        const cursor = ` AND (m.occurredAt < ? OR (m.occurredAt = ? AND
+          (m.id < ? OR (m.id = ? AND i.id < ?))))`;
+        const second = await ids(confirmedDiaryRecentSql + cursor + order + " LIMIT 2",
+          [owner.insertId, at, at, newest, newest, secondInNewest]);
+        expect(second).toEqual([firstInNewest, prev]);
+        const third = await ids(confirmedDiaryRecentSql + cursor + order + " LIMIT 2",
+          [owner.insertId, at, at, prevMeal, prevMeal, prev]);
+        expect(third).toEqual([older]);
+      }
     } finally {
       vi.mocked(getDb).mockReset();
       try { await conn.rollback(); } finally { await conn.end(); }
