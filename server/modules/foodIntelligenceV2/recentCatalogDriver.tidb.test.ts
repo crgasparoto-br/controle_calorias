@@ -244,13 +244,16 @@ describe.skipIf(process.env.FOOD_V2_RECENT_CATALOG_TIDB !== "1")(
           }
         }
         const operations: Array<"zone" | "catalog"> = [];
+        let injectUtcMetadata: (() => unknown) | undefined;
         const leased = createLeasedRecentCatalogPreviewReader({
           async getConnection() {
             const lease = await pool.getConnection();
             return {
-              execute(sql, params) {
-                operations.push(sql === "SELECT @@session.time_zone AS zone" ? "zone" : "catalog");
-                return lease.execute(sql, params);
+              async execute(sql, params) {
+                const isZone = sql === "SELECT @@session.time_zone AS zone";
+                operations.push(isZone ? "zone" : "catalog");
+                const [rows, fields] = await lease.execute(sql, params);
+                return [rows, isZone && injectUtcMetadata ? injectUtcMetadata() : fields];
               },
               release() { lease.release(); },
             };
@@ -266,6 +269,18 @@ describe.skipIf(process.env.FOOD_V2_RECENT_CATALOG_TIDB !== "1")(
         expect(operations.splice(0)).toEqual(["zone"]);
 
         await fixtureZone("+00:00");
+        expect(await leased.read()).toEqual({kind:"complete",foods:[],next:null});
+        expect(operations.splice(0)).toEqual(["zone", "catalog"]);
+
+        // Keep the actual UTC row; inject only malformed metadata. None of
+        // these responses may authorize the catalog SELECT on the lease.
+        for (const invalid of [null, [], [null], [{name:"wrong"}],
+          [{name:"zone"}, {name:"zone"}]]) {
+          injectUtcMetadata = () => invalid;
+          expect(await leased.read()).toEqual({kind:"unavailable"});
+          expect(operations.splice(0)).toEqual(["zone"]);
+        }
+        injectUtcMetadata = undefined;
         expect(await leased.read()).toEqual({kind:"complete",foods:[],next:null});
         expect(operations).toEqual(["zone", "catalog"]);
       } finally {
