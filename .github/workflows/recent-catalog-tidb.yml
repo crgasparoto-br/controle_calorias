@@ -4,6 +4,12 @@ on:
   pull_request:
     paths:
       - ".github/workflows/recent-catalog-tidb.yml"
+      - "scripts/integration/recentCatalogRefresh.tidb.test.ts"
+      - "scripts/integration/recentCatalogRefresh.vitest.config.ts"
+      - "client/src/components/food-v2-preview/recentFoodsPagedPreview.ts"
+      - "client/src/components/food-v2-preview/recentFoodsPreviewController.ts"
+      - "client/src/components/food-v2-preview/recentFoodsPreviewRequests.ts"
+      - "server/modules/foodIntelligenceV2/recentCatalogLeasedReader.preview.ts"
       - "server/modules/foodIntelligenceV2/recentCatalogDriver.tidb.test.ts"
       - "server/modules/foodIntelligenceV2/recentCatalogMealLifecycle.tidb.test.ts"
       - "server/modules/foodIntelligenceV2/recentCatalogFailedSave.tidb.test.ts"
@@ -103,6 +109,21 @@ jobs:
             throw new Error("Expected five executed and passing TiDB cases");
           }
           console.log("Recent catalog TiDB: 5/5 executed and passed");
+          NODE
+
+      - name: Verify confirmed refresh across catalog reader and preview
+        env:
+          FOOD_V2_RECENT_CATALOG_TIDB: "1"
+        run: |
+          set -euo pipefail
+          pnpm exec vitest run --config scripts/integration/recentCatalogRefresh.vitest.config.ts --reporter=default --reporter=json --outputFile="${RUNNER_TEMP}/recent-refresh-results.json"
+          node --input-type=module <<'NODE'
+          import { readFile } from "node:fs/promises";
+          const report = JSON.parse(await readFile(process.env.RUNNER_TEMP + "/recent-refresh-results.json", "utf8"));
+          if (report.success !== true || report.numTotalTests !== 1 || report.numPassedTests !== 1 || report.numPendingTests !== 0) {
+            throw new Error("Expected the single confirmed refresh TiDB scenario to execute and pass");
+          }
+          console.log("Recent catalog confirmed refresh: 1/1 executed and passed");
           NODE
 
       - name: Preserve existing offline decoder coverage
