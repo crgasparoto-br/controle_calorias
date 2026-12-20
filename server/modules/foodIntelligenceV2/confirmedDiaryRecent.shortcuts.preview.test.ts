@@ -35,19 +35,24 @@ function preview(rows: ReturnType<typeof row>[], options: { zone?: string; error
 describe("Inactive confirmed diary search shortcuts", () => {
   it("continues after repeated destinations, retaining unlinked and distinct literal queries", async () => {
     const stack = preview([...repeats(40), row(360, "Maçã"), row(359, "Refrigerante zero"), row(358, "Refrigerante tradicional")]);
-    const first = await stack.reader.read();
+    const initial = stack.reader.read();
+    expect(await stack.reader.read()).toEqual({ kind: "unavailable" });
+    const first = await initial;
     if (first.kind !== "partial") throw new Error("expected bounded continuation");
     expect(first.shortcuts).toEqual([{ diaryItemId: 400, query: "Iogurte" }]);
     const foreign = preview([]);
     expect(await foreign.reader.read(first.next)).toEqual({ kind: "unavailable" });
     expect(foreign.counts()).toEqual([0, 0]);
-    expect(await stack.reader.read(first.next)).toEqual({
+    const continued = stack.reader.read(first.next);
+    expect(await stack.reader.read(first.next)).toEqual({ kind: "unavailable" });
+    expect(await continued).toEqual({
       kind: "exhausted",
       shortcuts: [
         { diaryItemId: 400, query: "Iogurte" }, { diaryItemId: 360, query: "Maçã" },
         { diaryItemId: 359, query: "Refrigerante zero" }, { diaryItemId: 358, query: "Refrigerante tradicional" },
       ],
     });
+    expect(await stack.reader.read(first.next)).toEqual({ kind: "unavailable" });
     expect(stack.counts()).toEqual([3, 3]);
   });
 
@@ -58,9 +63,13 @@ describe("Inactive confirmed diary search shortcuts", () => {
   });
 
   it("discards a partial result when the next query fails and releases both leases", async () => {
-    const stack = preview(repeats(23), { errorOn: 2 });
+    const stack = preview(repeats(61), { errorOn: 4 });
+    const first = await stack.reader.read();
+    if (first.kind !== "partial") throw new Error("expected bounded continuation");
+    expect(await stack.reader.read(first.next)).toEqual({ kind: "unavailable" });
+    expect(await stack.reader.read(first.next)).toEqual({ kind: "unavailable" });
     expect(await stack.reader.read()).toEqual({ kind: "unavailable" });
-    expect(stack.counts()).toEqual([2, 2]);
+    expect(stack.counts()).toEqual([4, 4]);
   });
 
   it("does not publish even a readable result if the lease failed to release", async () => {
@@ -83,6 +92,7 @@ describe("Inactive confirmed diary search shortcuts", () => {
       result = await stack.reader.read(result.next);
     }
     expect(result).toEqual({ kind: "scan-limit", shortcuts: [{ diaryItemId: 400, query: "Iogurte" }] });
+    expect(await stack.reader.read()).toEqual({ kind: "unavailable" });
     expect(stack.counts()).toEqual([16, 16]);
   });
 });
