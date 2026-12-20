@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { getDb } from "../../db";
 import { listGlobalRecentlyUsedFoods } from "../foods/service";
 import { createLeasedConfirmedDiaryRecentPreview } from "./confirmedDiaryRecentLeased.preview";
+import { createConfirmedDiaryShortcutsPreview } from "./confirmedDiaryRecent.shortcuts.preview";
 import { confirmedDiaryRecentSql, confirmedDiaryMysqlReader, readConfirmedDiaryRecentPreview as read } from "./confirmedDiaryRecent.preview";
 
 vi.mock("../../db", () => ({
@@ -185,6 +186,28 @@ describe.skipIf(process.env.FOOD_V2_CONFIRMED_DIARY_TIDB !== "1")("Confirmed dia
         expect(secondPage.diaryItems.map(({ id }) => id)).toEqual(expected.slice(20));
         expect(secondPage.next).toBeNull();
         expect(releaseCount).toBe(2);
+
+        const shortcutOwner = await addUser("shortcut-window");
+        const shortcutOlder = await addMeal(shortcutOwner, "confirmed", "2026-01-02 10:00:00");
+        const traditional = await addItem(shortcutOlder, "Refrigerante tradicional");
+        const zero = await addItem(shortcutOlder, "Refrigerante zero");
+        const apple = await addItem(shortcutOlder, "Maçã");
+        const shortcutNew = await addMeal(shortcutOwner, "confirmed", "2026-01-03 10:00:00");
+        let latest = 0;
+        for (let index = 0; index < 20; index++) latest = await addItem(shortcutNew, "Iogurte");
+        const projected = createConfirmedDiaryShortcutsPreview(
+          createLeasedConfirmedDiaryRecentPreview(transactionPool, shortcutOwner),
+        );
+        expect(await projected.read()).toEqual({
+          kind: "exhausted",
+          shortcuts: [
+            { diaryItemId: latest, query: `Fixture window ${suffix} Iogurte` },
+            { diaryItemId: apple, query: `Fixture window ${suffix} Maçã` },
+            { diaryItemId: zero, query: `Fixture window ${suffix} Refrigerante zero` },
+            { diaryItemId: traditional, query: `Fixture window ${suffix} Refrigerante tradicional` },
+          ],
+        });
+        expect(releaseCount).toBe(4);
       }
     } finally {
       vi.mocked(getDb).mockReset();
