@@ -1,3 +1,4 @@
+import { inspectInactiveOriginalClarificationDisposition } from "./whatsappR4OriginalClarificationDisposition.preview";
 import { describe, expect, it } from "vitest";
 import {
   diagnoseFoodMaterialClarificationEvidence,
@@ -155,5 +156,64 @@ describe("R4 recusa evidência usada como autoridade", () => {
       clarificationEvidence: { ...first.clarificationEvidence!, operatorEvidenceId: second.evidence[0].evidenceId },
     };
     expect(parseFoodMaterialClarificationObservationBatch([first, transplanted]).ok).toBe(false);
+  });
+});
+
+describe("N8-20: disposition of the original text, not a reply proposal", () => {
+  // Public historical fixture 13edeb594131f18c231b6c8a118d1a1995386c73; not a holdout.
+  const rawText = "café com uma colher de chá de açúcar e um bolo com açúcar e 2 saquinhos de açúcar";
+  const input = { ...request(rawText), sourceRef: "public-fixture:N8-20", ownerUserId: 17 };
+
+  it("preserves exact literal anchors without forwarding a material observation", async () => {
+    const canonical = await diagnoseFoodMaterialClarificationEvidence(input, lexicon());
+    if (canonical.ok || canonical.reason !== "unproven-material") throw new Error("expected canonical ambiguity");
+    const result = await inspectInactiveOriginalClarificationDisposition(input, lexicon());
+    if (result.status !== "clarification-needed") throw new Error(`expected clarification, got ${result.status}`);
+    const literal = (row: typeof canonical.affected[number]) => {
+      const span = row.surfaceSpan.span;
+      if (!span) throw new Error("expected text span");
+      return { observationId: row.observationId, start: span.start, end: span.end,
+        literal: rawText.slice(span.start, span.end) };
+    };
+    expect(result).toStrictEqual({
+      status: "clarification-needed", reason: "unproven-material",
+      source: { sourceRef: input.sourceRef, ownerUserId: 17, lexiconRevision: input.lexiconRevision, modality: "text" },
+      retained: canonical.observations.map(literal),
+      affected: canonical.affected.map(literal),
+    });
+    expect(result.retained.some(row => row.start === 0 && row.literal.startsWith("café"))).toBe(true);
+    const affected = result.affected.find(row => row.literal.includes("2 saquinhos de açúcar"));
+    expect(affected).toBeDefined();
+    expect(affected?.end).toBe(rawText.length);
+    expect(result.retained.map(row => row.observationId)).not.toContain(affected?.observationId);
+  });
+
+  it("pins owner, origin, revision, clock and text across the lexicon read", async () => {
+    const first = { ...input, now: new Date(input.now!.getTime()) };
+    const baseline = await inspectInactiveOriginalClarificationDisposition(first, lexicon());
+    expect(baseline.status).toBe("clarification-needed");
+    let calls = 0;
+    const actual = await inspectInactiveOriginalClarificationDisposition(first, { load: async query => {
+      expect(query).toMatchObject({ ownerUserId: 17, revision: input.lexiconRevision, now: input.now });
+      ++calls;
+      first.ownerUserId = 18;
+      first.sourceRef = "public-fixture:other";
+      first.lexiconRevision = "other";
+      first.rawText = "x".repeat(rawText.length);
+      first.now!.setUTCFullYear(2030);
+      return [];
+    } });
+    expect(calls).toBe(1);
+    expect(actual).toStrictEqual(baseline);
+  });
+
+  it("does not turn unsupported input, a failed read or ordinary text into a question", async () => {
+    expect(await inspectInactiveOriginalClarificationDisposition({ ...input, now: undefined }, lexicon()))
+      .toEqual({ status: "unavailable", reason: "unsupported-input" });
+    expect(await inspectInactiveOriginalClarificationDisposition(input, {
+      load: async () => { throw new Error("fixture lexicon unavailable"); },
+    })).toEqual({ status: "unavailable", reason: "diagnostic-failed" });
+    expect(await inspectInactiveOriginalClarificationDisposition({ ...input, rawText: "café" }, lexicon()))
+      .toEqual({ status: "no-material-question" });
   });
 });
