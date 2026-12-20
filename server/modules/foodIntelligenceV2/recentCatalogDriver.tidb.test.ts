@@ -2,11 +2,12 @@ import { randomUUID } from "node:crypto";
 import { eq, type SQL } from "drizzle-orm";
 import { int, mysqlTable, varchar } from "drizzle-orm/mysql-core";
 import { drizzle } from "drizzle-orm/mysql2";
-import { createConnection, type Connection, type ResultSetHeader, type RowDataPacket } from "mysql2/promise";
+import { createConnection, createPool, type Connection, type ResultSetHeader, type RowDataPacket } from "mysql2/promise";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { getDb } from "../../db";
 import { listGlobalRecentlyUsedFoods } from "../foods/service";
+import { createLeasedRecentCatalogPreviewReader } from "./recentCatalogLeasedReader.preview";
 import { createRecentCatalogPreviewReader } from "./recentCatalogRead.preview";
 import { decodeRecentCatalogRows } from "./recentCatalogRows.preview";
 
@@ -225,6 +226,51 @@ describe.skipIf(process.env.FOOD_V2_RECENT_CATALOG_TIDB !== "1")(
       expect(await other.read()).toEqual({kind:"complete",foods:[],next:null});
       const pageTwo = await reader.read(pageOne.next);
       expect(pageTwo).toEqual({kind:"complete",foods:[{id:eligible[20],name}],next:null});
+
+      // Separate, genuine one-connection pool with no queue: any leaked lease
+      // causes the next checkout to fail. The transaction fixture above stays private.
+      const pool = createPool({
+        host: "127.0.0.1", port: 4000, user: "root", database,
+        timezone: "Z", dateStrings: true, connectionLimit: 1, waitForConnections: false,
+      });
+      try {
+        async function fixtureZone(zone: "+00:00" | "-03:00") {
+          const lease = await pool.getConnection();
+          try {
+            if (zone === "+00:00") await lease.query("SET SESSION time_zone = '+00:00'");
+            else await lease.query("SET SESSION time_zone = '-03:00'");
+          } finally {
+            lease.release();
+          }
+        }
+        const operations: Array<"zone" | "catalog"> = [];
+        const leased = createLeasedRecentCatalogPreviewReader({
+          async getConnection() {
+            const lease = await pool.getConnection();
+            return {
+              execute(sql, params) {
+                operations.push(sql === "SELECT @@session.time_zone AS zone" ? "zone" : "catalog");
+                return lease.execute(sql, params);
+              },
+              release() { lease.release(); },
+            };
+          },
+        }, userWithoutUsage);
+
+        await fixtureZone("+00:00");
+        expect(await leased.read()).toEqual({kind:"complete",foods:[],next:null});
+        expect(operations.splice(0)).toEqual(["zone", "catalog"]);
+
+        await fixtureZone("-03:00");
+        expect(await leased.read()).toEqual({kind:"unavailable"});
+        expect(operations.splice(0)).toEqual(["zone"]);
+
+        await fixtureZone("+00:00");
+        expect(await leased.read()).toEqual({kind:"complete",foods:[],next:null});
+        expect(operations).toEqual(["zone", "catalog"]);
+      } finally {
+        await pool.end();
+      }
     });
   }
 );
