@@ -1,12 +1,14 @@
+export const confirmedDiaryScopeSql = `FROM mealItems AS i
+JOIN meals AS m ON i.mealId = m.id
+WHERE m.userId = ? AND m.status = 'confirmed'`;
+
 /**
  * Inactive read contract. The caller supplies an authenticated user identity
  * and a database reader, not a cache or a catalog fallback.
  */
 export const confirmedDiaryRecentSql = `
 SELECT i.id AS diaryItemId, i.canonicalName, i.foodName, i.foodCatalogId, m.occurredAt
-FROM mealItems AS i
-JOIN meals AS m ON i.mealId = m.id
-WHERE m.userId = ? AND m.status = 'confirmed'`;
+${confirmedDiaryScopeSql}`;
 
 type DiaryRow = Readonly<{ diaryItemId: number; canonicalName: string; foodName: string;
   foodCatalogId: number | null; occurredAt: Date }>;

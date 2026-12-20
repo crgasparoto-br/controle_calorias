@@ -4,6 +4,7 @@ import { drizzle } from "drizzle-orm/mysql2";
 import { describe, expect, it, vi } from "vitest";
 import { getDb } from "../../db";
 import { listGlobalRecentlyUsedFoods } from "../foods/service";
+import { createLeasedConfirmedDiaryRecentPreview } from "./confirmedDiaryRecentLeased.preview";
 import { confirmedDiaryRecentSql, confirmedDiaryMysqlReader, readConfirmedDiaryRecentPreview as read } from "./confirmedDiaryRecent.preview";
 
 vi.mock("../../db", () => ({
@@ -153,6 +154,37 @@ describe.skipIf(process.env.FOOD_V2_CONFIRMED_DIARY_TIDB !== "1")("Confirmed dia
         const third = await ids(confirmedDiaryRecentSql + cursor + order + " LIMIT 2",
           [owner.insertId, at, at, prevMeal, prevMeal, prev]);
         expect(third).toEqual([older]);
+
+        // Exercise the bounded reader itself, not only the equivalent SQL above.
+        const extraMeal = await addMeal(owner.insertId, "confirmed", "2026-01-01 10:00:00");
+        const extraItems: number[] = [];
+        for (let index = 0; index < 16; index++) {
+          extraItems.push(await addItem(extraMeal, "older paged item " + index));
+        }
+        // The current fixture transaction owns conn exclusively. Releasing
+        // the logical lease does not commit or share the fixture transaction.
+        let releaseCount = 0;
+        const transactionPool = {
+          async getConnection() {
+            return {
+              execute: (query: string, params: (string | number)[]) => conn.execute(query, params),
+              release: () => { releaseCount++; },
+            };
+          },
+        };
+        const paged = createLeasedConfirmedDiaryRecentPreview(transactionPool, owner.insertId);
+        const expected = [thirdInNewest, secondInNewest, firstInNewest, prev, older, ...extraItems.reverse()];
+        const firstPage = await paged.read();
+        if (firstPage.kind !== "complete" || !firstPage.next) throw new Error("Expected confirmed diary continuation");
+        expect(firstPage.diaryItems.map(({ id }) => id)).toEqual(expected.slice(0, 20));
+        const differentOwner = createLeasedConfirmedDiaryRecentPreview(transactionPool, other.insertId);
+        expect(await differentOwner.read(firstPage.next)).toEqual({ kind: "unavailable" });
+        expect(releaseCount).toBe(1);
+        const secondPage = await paged.read(firstPage.next);
+        if (secondPage.kind !== "complete") throw new Error("Expected final confirmed diary page");
+        expect(secondPage.diaryItems.map(({ id }) => id)).toEqual(expected.slice(20));
+        expect(secondPage.next).toBeNull();
+        expect(releaseCount).toBe(2);
       }
     } finally {
       vi.mocked(getDb).mockReset();
