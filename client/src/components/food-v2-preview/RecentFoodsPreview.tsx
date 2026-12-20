@@ -13,6 +13,7 @@ export type RecentFoodsPreviewState =
 type Props = Readonly<{
   state: RecentFoodsPreviewState;
   onRetry: () => void;
+  paging?: Readonly<{ busy: boolean; load: () => void }> | null;
 }>;
 
 const panelPhase = {
@@ -58,7 +59,7 @@ function describePreview(state: RecentFoodsPreviewState): {
  * current scope and must discard it when the scope changes. This component
  * has no query, routing, persistence, or permission side effects.
  */
-export function RecentFoodsPreview({ state, onRetry }: Props) {
+export function RecentFoodsPreview({ state, onRetry, paging }: Props) {
   const titleId = useId();
   const titleRef = useRef<HTMLHeadingElement>(null);
   const staleId = `${titleId}-stale`;
@@ -117,6 +118,18 @@ export function RecentFoodsPreview({ state, onRetry }: Props) {
       ) : !indicators.stale ? (
         <p>Nenhum alimento recente.</p>
       ) : null)}
+      {paging && (
+        <button type="button" aria-disabled={paging.busy} onClick={(event) => {
+          if (paging.busy) return;
+          // The control can disappear when the last page resolves or read fails.
+          if (event.currentTarget.ownerDocument.activeElement === event.currentTarget) {
+            titleRef.current?.focus();
+          }
+          paging.load();
+        }}>
+          Carregar mais
+        </button>
+      )}
     </section>
   );
 }
