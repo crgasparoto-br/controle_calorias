@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { createConnection, type ResultSetHeader, type RowDataPacket } from "mysql2/promise";
+import { createConnection, createPool, type ResultSetHeader, type RowDataPacket } from "mysql2/promise";
 import { describe, expect, it, vi } from "vitest";
+import { createLeasedConfirmedDiaryRecentPreview } from "./confirmedDiaryRecentLeased.preview";
 
 describe.skipIf(process.env.FOOD_V2_RECENT_FAILED_SAVE_TIDB !== "1")(
   "Recentes: rejected manual meal persistence",
@@ -15,7 +16,13 @@ describe.skipIf(process.env.FOOD_V2_RECENT_FAILED_SAVE_TIDB !== "1")(
         host: "127.0.0.1", port: 4000, user: "root",
         database: "ci_foodv2_recent_lifecycle",
       });
+      const previewPool = createPool({
+        host: "127.0.0.1", port: 4000, user: "root", database: "ci_foodv2_recent_lifecycle",
+        connectionLimit: 1, waitForConnections: false,
+      });
       try {
+        const lease = await previewPool.getConnection();
+        try { await lease.query("SET SESSION time_zone = '+00:00'"); } finally { lease.release(); }
         // This named constraint exists only in the disposable fixture schema,
         // and rejects a valid manual input at the real meal INSERT.
         await connection.query(
@@ -31,6 +38,7 @@ describe.skipIf(process.env.FOOD_V2_RECENT_FAILED_SAVE_TIDB !== "1")(
           [`ci-recent-reject-${suffix}`, "Usuário sintético"]
         );
         const userId = owner.insertId;
+        const diaryPreview = createLeasedConfirmedDiaryRecentPreview(previewPool, userId);
         const addFood = async (label: string) => {
           const name = `Fixture ${label} ${suffix}`;
           const [row] = await connection.execute<ResultSetHeader>(
@@ -84,14 +92,20 @@ describe.skipIf(process.env.FOOD_V2_RECENT_FAILED_SAVE_TIDB !== "1")(
         expect(await diaryRows()).toEqual([]);
         expect(await listRecentFoods(userId)).toEqual([]);
         expect(await usage()).toEqual([[rejected.id, 1]]);
+        expect(await diaryPreview.read()).toEqual({ kind: "complete", foods: [], next: null });
 
         const control = await createManualMeal(userId, input(saved, "Controle de sucesso"));
         expect(await diaryRows()).toEqual([control.id]);
         expect((await listRecentFoods(userId)).map(({ name }) => name)).toEqual([saved.name]);
         expect(await usage()).toEqual([[rejected.id, 1], [saved.id, 1]]);
+        const refreshed = await diaryPreview.read();
+        expect(refreshed.kind).toBe("complete");
+        if (refreshed.kind !== "complete") throw new Error("Expected a confirmed diary page");
+        expect(refreshed.foods.map(({ name }) => name)).toEqual([saved.name]);
+        expect(refreshed.next).toBeNull();
       } finally {
-        await connection.end();
-        vi.unstubAllEnvs();
+        try { await previewPool.end(); }
+        finally { try { await connection.end(); } finally { vi.unstubAllEnvs(); } }
       }
     }, 30_000);
   }
