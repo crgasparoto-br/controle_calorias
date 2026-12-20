@@ -1,3 +1,4 @@
+import { createInactiveOriginalClarificationDisposition } from "./whatsappR4OriginalClarificationDisposition.preview";
 import { describe, expect, it } from "vitest";
 import {
   diagnoseFoodMaterialClarificationEvidence,
@@ -155,5 +156,42 @@ describe("R4 recusa evidência usada como autoridade", () => {
       clarificationEvidence: { ...first.clarificationEvidence!, operatorEvidenceId: second.evidence[0].evidenceId },
     };
     expect(parseFoodMaterialClarificationObservationBatch([first, transplanted]).ok).toBe(false);
+  });
+});
+
+describe("N8-20: disposition of the original text, not a reply proposal", () => {
+  // Public historical regression, not an independent family or a holdout:
+  // 13edeb594131f18c231b6c8a118d1a1995386c73, fixture N8-20.
+  const rawText = "café com uma colher de chá de açúcar e um bolo com açúcar e 2 saquinhos de açúcar";
+  const input = { ...request(rawText), sourceRef: "public-fixture:N8-20", ownerUserId: 17 };
+  const original = createInactiveOriginalClarificationDisposition(diagnoseFoodMaterialClarificationEvidence);
+
+  it("carries retained coffee and the competing sugar span into a clarification, without material authority", async () => {
+    const result = await original(input, lexicon());
+    if (result.status !== "clarification-needed") throw new Error(`expected explicit material clarification, received ${result.status}`);
+    expect(result.reason).toBe("unproven-material");
+    const textOf = (span: { start: number; end: number } | null) =>
+      span ? rawText.slice(span.start, span.end) : "";
+    const coffee = result.retained.find(row =>
+      textOf(row.surfaceSpan.span).toLocaleLowerCase("pt-BR").includes("café"));
+    const increment = result.affected.find(row => textOf(row.surfaceSpan.span).includes("saquinhos"));
+    expect(coffee).toBeDefined();
+    expect(increment).toBeDefined();
+    expect(coffee?.observationId).not.toBe(increment?.observationId);
+    expect(coffee?.surfaceSpan.sourceRef).toBe(input.sourceRef);
+    expect(increment?.surfaceSpan.sourceRef).toBe(input.sourceRef);
+    expect(increment?.pendingObservation?.quantityHints.value ?? null).toBeNull();
+    expect(Object.keys(result).sort()).toEqual(["affected", "reason", "retained", "status"]);
+  });
+
+  it("does not mistake lost ambiguity, unsupported input or an ordinary observation for the intended question", async () => {
+    const real = await diagnoseFoodMaterialClarificationEvidence(input, lexicon());
+    if (real.ok || real.reason !== "unproven-material") throw new Error("expected material ambiguity");
+    const dropped = createInactiveOriginalClarificationDisposition(async () => ({ ...real, affected: [] }));
+    const unsupported = createInactiveOriginalClarificationDisposition(async () => ({ ok: false, reason: "unsupported-input" }));
+    const promoted = createInactiveOriginalClarificationDisposition(async () => ({ ok: true, observations: real.observations }));
+    expect(await dropped(input, lexicon())).toEqual({ status: "unavailable", reason: "missing-ambiguity" });
+    expect(await unsupported(input, lexicon())).toEqual({ status: "unavailable", reason: "unsupported-input" });
+    expect(await promoted(input, lexicon())).toEqual({ status: "no-material-question" });
   });
 });
