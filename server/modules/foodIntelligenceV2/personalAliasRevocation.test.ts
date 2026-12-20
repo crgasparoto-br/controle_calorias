@@ -521,6 +521,7 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     function service(options: {
       holder?: number; approved?: Omit<typeof command, "requestKey"> & { requestKey: string }; fail?: boolean;
       fixedClock?: number; staged?: (receipt: CreationReceipt) => never;
+      checkout?: Parameters<typeof withPersonalAliasTiDB>[0];
       committed?: (receipt: CreationReceipt) => never;
     } = {}) {
       const holder = options.holder ?? owner;
@@ -531,7 +532,19 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
         nowMs: options.fixedClock === undefined ? Date.now : () => options.fixedClock!,
         transact: async work => {
           let writtenReceipt: CreationReceipt | undefined;
-          const result = await withPersonalAliasTiDB(pool, holder, c => ({
+          const checkout = options.checkout ?? {
+            async getConnection() {
+              const c = await pool.getConnection();
+              try {
+                await c.query("SET SESSION time_zone = '+00:00'");
+                return c;
+              } catch (error) {
+                c.destroy();
+                throw error;
+              }
+            },
+          };
+          const result = await withPersonalAliasTiDB(checkout, holder, c => ({
               async readBinding(user, key) {
                 const [[r]] = await c.execute<RowDataPacket[]>(`SELECT fingerprint, receipt_json, alias_id
                   FROM ${fixtureOperationTable} WHERE holder=? AND request_key=? FOR UPDATE`, [user, key]);
@@ -614,6 +627,87 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     }
     return { command, failure, freezeSyntheticProof, normalizedAlias, revoker, rows, service, seedDanglingBinding };
   }
+
+  it("recusa sessão não UTC antes da autoridade e preserva as tabelas", async () => {
+    const f = await firstAliasFixture("non-utc-refusal");
+    const before = await f.rows();
+    const locked = vi.fn(() => { throw new Error("must not create transaction ports"); });
+    const work = vi.fn(async () => { throw new Error("must not run transaction"); });
+    const isolated = createPool({ uri: databaseUrl!, connectionLimit: 1, timezone: "Z" });
+    try {
+      await expect(withPersonalAliasTiDB({
+        async getConnection() {
+          const c = await isolated.getConnection();
+          try {
+            await c.query("SET SESSION time_zone = '+03:00'");
+            return c;
+          } catch (error) {
+            c.destroy();
+            throw error;
+          }
+        },
+      }, owner, locked, work)).rejects.toThrow("explicit UTC session required");
+      expect(locked).not.toHaveBeenCalled();
+      expect(work).not.toHaveBeenCalled();
+      expect(await f.rows()).toStrictEqual(before);
+    } finally {
+      await isolated.end();
+    }
+  });
+
+  it("persiste epoch UTC e o mesmo recibo com decodificação do driver não UTC", async () => {
+    const f = await firstAliasFixture("utc-independent-session");
+    const fixedClock = Math.floor(Date.now() / 1000) * 1000;
+    const proof = await f.freezeSyntheticProof(fixedClock);
+    const writer = createPool({ uri: databaseUrl!, connectionLimit: 1, timezone: "+07:00" });
+    const reader = createPool({ uri: databaseUrl!, connectionLimit: 1, timezone: "Z" });
+    let writerId = "";
+    const writerCheckout = {
+      async getConnection() {
+        const c = await writer.getConnection();
+        try {
+          await c.query("SET SESSION time_zone = '+00:00'");
+          const [[r]] = await c.query<RowDataPacket[]>("SELECT CONNECTION_ID() AS id");
+          writerId = String(r.id);
+          return c;
+        } catch (error) {
+          c.destroy();
+          throw error;
+        }
+      },
+    };
+    try {
+      const result = await f.service({ fixedClock, checkout: writerCheckout })(f.command);
+      if (result.kind !== "created") throw new Error("fixture: expected committed alias");
+      const { receipt } = result;
+      const c = await reader.getConnection();
+      try {
+        await c.query("SET SESSION time_zone = '+00:00'");
+        const [[session]] = await c.query<RowDataPacket[]>("SELECT CONNECTION_ID() AS id");
+        expect(writerId).toMatch(/^[1-9][0-9]*$/);
+        expect(String(session.id)).not.toBe(writerId);
+        const [[stored]] = await c.execute<RowDataPacket[]>(`SELECT
+          UNIX_TIMESTAMP(a.confirmed_at) AS confirmed_s,
+          UNIX_TIMESTAMP(e.captured_at) AS captured_s,
+          UNIX_TIMESTAMP(e.retention_until) AS retained_s,
+          o.receipt_json
+          FROM user_food_aliases a JOIN food_evidence e ON e.owner_user_id=a.user_id
+          JOIN ${fixtureOperationTable} o ON o.holder=a.user_id AND o.alias_id=a.id
+          WHERE a.user_id=? AND a.id=? AND e.id=? AND o.request_key=?`,
+          [owner, receipt.aliasId, receipt.confirmationId, f.command.requestKey]);
+        expect(Number(stored.confirmed_s) * 1000).toBe(proof.confirmedAtMs);
+        expect(Number(stored.captured_s) * 1000).toBe(proof.confirmedAtMs);
+        expect(Number(stored.retained_s) * 1000).toBe(proof.evidenceUntilMs);
+        expect(JSON.parse(stored.receipt_json)).toStrictEqual(receipt);
+        const [row] = await drizzle(c).select().from(userFoodAliases).where(eq(userFoodAliases.id, receipt.aliasId));
+        expect(personalAliasRevision(row)).toBe(receipt.aliasRevision);
+      } finally { c.release(); }
+      expect(await f.service({ fixedClock: fixedClock + 1 })(f.command))
+        .toStrictEqual({ kind: "replayed", receipt });
+    } finally {
+      await Promise.all([writer.end(), reader.end()]);
+    }
+  });
 
   it("recusa vínculo existente sem alias do titular sem criar evento ou recibo", async () => {
     const f = await firstAliasFixture("dangling-binding");
