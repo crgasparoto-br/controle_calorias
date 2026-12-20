@@ -12,7 +12,8 @@ import { createPool } from "mysql2/promise";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { foodEvidence, userFoodAliases } from "../../../drizzle/food-intelligence-v2-schema";
 import { normalizeFoodName } from "../../../scripts/import-foods/normalize_food_name";
-import { createFirstPrivateAlias, type CreationReceipt, type PersonalAliasCreationTx } from "./personalAliasAcquisition";
+import { createFirstPrivateAlias, type CreationReceipt } from "./personalAliasAcquisition";
+import { withPersonalAliasTiDB } from "./personalAliasAcquisitionTiDB";
 import { getDb } from "../../db";
 import { buildFoodObservationFixture } from "./fixtures";
 import {
@@ -529,24 +530,13 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
         normalizeAlias: normalizeFoodName,
         nowMs: options.fixedClock === undefined ? Date.now : () => options.fixedClock!,
         transact: async work => {
-          const c = await pool.getConnection();
-          try {
-            await c.query("BEGIN PESSIMISTIC");
-            const [[actor]] = await c.execute<RowDataPacket[]>(
-              "SELECT id FROM users WHERE id=? FOR UPDATE", [holder]);
-            if (actor?.id !== holder) throw new Error("fixture: missing holder");
-            let writtenReceipt: CreationReceipt | undefined;
-            const tx: PersonalAliasCreationTx = {
-              async readRequest(user, key) {
-                const [[r]] = await c.execute<RowDataPacket[]>(`SELECT o.fingerprint, o.receipt_json, a.status
-                  FROM ${fixtureOperationTable} o JOIN user_food_aliases a ON a.id=o.alias_id AND a.user_id=o.holder
-                  WHERE o.holder=? AND o.request_key=? FOR UPDATE`, [user, key]);
-                return r ? { fingerprint: r.fingerprint, state: r.status, receipt: JSON.parse(r.receipt_json) } : null;
-              },
-              async readExistingAlias(user, normalized) {
-                const [[r]] = await c.execute<RowDataPacket[]>(`SELECT id FROM user_food_aliases
-                  WHERE user_id=? AND normalized_alias=? LIMIT 1 FOR UPDATE`, [user, normalized]);
-                return !!r;
+          let writtenReceipt: CreationReceipt | undefined;
+          const result = await withPersonalAliasTiDB(pool, holder, c => ({
+              async readBinding(user, key) {
+                const [[r]] = await c.execute<RowDataPacket[]>(`SELECT fingerprint, receipt_json, alias_id
+                  FROM ${fixtureOperationTable} WHERE holder=? AND request_key=? FOR UPDATE`, [user, key]);
+                return r ? { fingerprint: r.fingerprint, aliasId: r.alias_id,
+                  receipt: JSON.parse(r.receipt_json) } : null;
               },
               async readProof(target) {
                 if (options.fixedClock !== undefined) {
@@ -571,27 +561,6 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
                   WHERE id=? AND status='active' AND governance_status='verified' FOR UPDATE`, [id]);
                 return r?.id === id;
               },
-              async insertAndReadAlias(t, at) {
-                const [w] = await c.execute<ResultSetHeader>(`INSERT INTO user_food_aliases
-                  (user_id,food_variant_id,alias,normalized_alias,source,confirmed_at)
-                  VALUES(?,?,?,?,'user_confirmed',?)`,
-                [t.holderId,t.variantId,t.alias,t.normalizedAlias,new Date(Math.floor(at / 1000) * 1000)]);
-                const [[r]] = await c.execute<RowDataPacket[]>(`SELECT id,user_id,food_variant_id,alias,normalized_alias,
-                  source,confidence,status,current_slot,created_at,confirmed_at FROM user_food_aliases WHERE id=? FOR UPDATE`, [w.insertId]);
-                if (!r || r.status !== "active" || r.current_slot !== 1) throw new Error("fixture: invalid alias readback");
-                return { id:r.id, holderId:r.user_id, variantId:r.food_variant_id, alias:r.alias,
-                  normalizedAlias:r.normalized_alias, source:r.source, confidence:r.confidence,
-                  confirmedAtMs:r.confirmed_at.valueOf(), createdAtMs:r.created_at.valueOf() };
-              },
-              async insertEvidence(e) {
-                if (options.fail) throw failure;
-                const [w] = await c.execute<ResultSetHeader>(`INSERT INTO food_evidence
-                  (subject_key,food_variant_id,evidence_type,owner_user_id,content_hash,payload_json,captured_at,retention_until)
-                  VALUES(?,?,'user_correction',?,?,?,?,?)`,
-                [e.subjectKey,e.variantId,e.holderId,e.contentHash,e.payloadJson,
-                  new Date(e.capturedAtMs),new Date(e.retentionUntilMs)]);
-                return w.insertId;
-              },
               async recordRequest(user,key,fingerprint,receipt) {
                 await c.execute(`INSERT INTO ${fixtureOperationTable}
                   (holder,request_key,fingerprint,alias_id,receipt_json) VALUES(?,?,?,?,?)`,
@@ -599,16 +568,16 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
                 writtenReceipt = receipt;
                 if (options.staged) options.staged(receipt);
               },
-            };
-            const result = await work(tx);
+          }), async tx => {
+            const result = await work(options.fail ? {
+              ...tx,
+              async insertEvidence() { throw failure; },
+            } : tx);
             if (options.committed && !writtenReceipt) throw new Error("fixture: missing newly written receipt");
-            await c.commit();
-            if (options.committed && writtenReceipt) options.committed(writtenReceipt);
             return result;
-          } catch (error) {
-            await c.rollback();
-            throw error;
-          } finally { c.release(); }
+          });
+          if (options.committed && writtenReceipt) options.committed(writtenReceipt);
+          return result;
         },
       });
     }
@@ -635,8 +604,25 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
         WHERE holder=? AND request_key=?`, [owner,command.requestKey]);
       return { aliases, evidence:Number(e.total), operations:Number(o.total) };
     }
-    return { command, failure, freezeSyntheticProof, normalizedAlias, revoker, rows, service };
+    async function seedDanglingBinding() {
+      const missingId = 2_147_483_647;
+      const [[row]] = await pool.execute<RowDataPacket[]>("SELECT id FROM user_food_aliases WHERE id=?", [missingId]);
+      if (row) throw new Error("fixture: expected missing alias");
+      await pool.execute(`INSERT INTO ${fixtureOperationTable}
+        (holder,request_key,fingerprint,alias_id,receipt_json) VALUES(?,?,?,?,?)`,
+        [owner,command.requestKey,digest("fixture-dangling"),missingId,JSON.stringify({ aliasId: missingId })]);
+    }
+    return { command, failure, freezeSyntheticProof, normalizedAlias, revoker, rows, service, seedDanglingBinding };
   }
+
+  it("recusa vínculo existente sem alias do titular sem criar evento ou recibo", async () => {
+    const f = await firstAliasFixture("dangling-binding");
+    await f.seedDanglingBinding();
+    const before = await f.rows();
+    expect(before).toMatchObject({ aliases: [], evidence: 0, operations: 1 });
+    await expect(f.service()(f.command)).rejects.toThrow("unresolved request binding");
+    expect(await f.rows()).toEqual(before);
+  });
 
   it("primeira confirmação deixa recibo legível; retry após revogação não ressuscita", async () => {
     const f = await firstAliasFixture("lifecycle");
