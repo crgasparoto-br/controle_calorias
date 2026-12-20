@@ -1,4 +1,4 @@
-import { createInactiveOriginalClarificationDisposition } from "./whatsappR4OriginalClarificationDisposition.preview";
+import { inspectInactiveOriginalClarificationDisposition } from "./whatsappR4OriginalClarificationDisposition.preview";
 import { describe, expect, it } from "vitest";
 import {
   diagnoseFoodMaterialClarificationEvidence,
@@ -160,38 +160,60 @@ describe("R4 recusa evidência usada como autoridade", () => {
 });
 
 describe("N8-20: disposition of the original text, not a reply proposal", () => {
-  // Public historical regression, not an independent family or a holdout:
-  // 13edeb594131f18c231b6c8a118d1a1995386c73, fixture N8-20.
+  // Public historical fixture 13edeb594131f18c231b6c8a118d1a1995386c73; not a holdout.
   const rawText = "café com uma colher de chá de açúcar e um bolo com açúcar e 2 saquinhos de açúcar";
   const input = { ...request(rawText), sourceRef: "public-fixture:N8-20", ownerUserId: 17 };
-  const original = createInactiveOriginalClarificationDisposition(diagnoseFoodMaterialClarificationEvidence);
 
-  it("carries retained coffee and the competing sugar span into a clarification, without material authority", async () => {
-    const result = await original(input, lexicon());
-    if (result.status !== "clarification-needed") throw new Error(`expected explicit material clarification, received ${result.status}`);
-    expect(result.reason).toBe("unproven-material");
-    const textOf = (span: { start: number; end: number } | null) =>
-      span ? rawText.slice(span.start, span.end) : "";
-    const coffee = result.retained.find(row =>
-      textOf(row.surfaceSpan.span).toLocaleLowerCase("pt-BR").includes("café"));
-    const increment = result.affected.find(row => textOf(row.surfaceSpan.span).includes("saquinhos"));
-    expect(coffee).toBeDefined();
-    expect(increment).toBeDefined();
-    expect(coffee?.observationId).not.toBe(increment?.observationId);
-    expect(coffee?.surfaceSpan.sourceRef).toBe(input.sourceRef);
-    expect(increment?.surfaceSpan.sourceRef).toBe(input.sourceRef);
-    expect(increment?.pendingObservation?.quantityHints.value ?? null).toBeNull();
-    expect(Object.keys(result).sort()).toEqual(["affected", "reason", "retained", "status"]);
+  it("preserves exact literal anchors without forwarding a material observation", async () => {
+    const canonical = await diagnoseFoodMaterialClarificationEvidence(input, lexicon());
+    if (canonical.ok || canonical.reason !== "unproven-material") throw new Error("expected canonical ambiguity");
+    const result = await inspectInactiveOriginalClarificationDisposition(input, lexicon());
+    if (result.status !== "clarification-needed") throw new Error(`expected clarification, got ${result.status}`);
+    const literal = (row: typeof canonical.affected[number]) => {
+      const span = row.surfaceSpan.span;
+      if (!span) throw new Error("expected text span");
+      return { observationId: row.observationId, start: span.start, end: span.end,
+        literal: rawText.slice(span.start, span.end) };
+    };
+    expect(result).toStrictEqual({
+      status: "clarification-needed", reason: "unproven-material",
+      source: { sourceRef: input.sourceRef, ownerUserId: 17, lexiconRevision: input.lexiconRevision, modality: "text" },
+      retained: canonical.observations.map(literal),
+      affected: canonical.affected.map(literal),
+    });
+    expect(result.retained.some(row => row.start === 0 && row.literal.startsWith("café"))).toBe(true);
+    const affected = result.affected.find(row => row.literal.includes("2 saquinhos de açúcar"));
+    expect(affected).toBeDefined();
+    expect(affected?.end).toBe(rawText.length);
+    expect(result.retained.map(row => row.observationId)).not.toContain(affected?.observationId);
   });
 
-  it("does not mistake lost ambiguity, unsupported input or an ordinary observation for the intended question", async () => {
-    const real = await diagnoseFoodMaterialClarificationEvidence(input, lexicon());
-    if (real.ok || real.reason !== "unproven-material") throw new Error("expected material ambiguity");
-    const dropped = createInactiveOriginalClarificationDisposition(async () => ({ ...real, affected: [] }));
-    const unsupported = createInactiveOriginalClarificationDisposition(async () => ({ ok: false, reason: "unsupported-input" }));
-    const promoted = createInactiveOriginalClarificationDisposition(async () => ({ ok: true, observations: real.observations }));
-    expect(await dropped(input, lexicon())).toEqual({ status: "unavailable", reason: "missing-ambiguity" });
-    expect(await unsupported(input, lexicon())).toEqual({ status: "unavailable", reason: "unsupported-input" });
-    expect(await promoted(input, lexicon())).toEqual({ status: "no-material-question" });
+  it("pins owner, origin, revision, clock and text across the lexicon read", async () => {
+    const first = { ...input, now: new Date(input.now!.getTime()) };
+    const baseline = await inspectInactiveOriginalClarificationDisposition(first, lexicon());
+    expect(baseline.status).toBe("clarification-needed");
+    let calls = 0;
+    const actual = await inspectInactiveOriginalClarificationDisposition(first, { load: async query => {
+      expect(query).toMatchObject({ ownerUserId: 17, revision: input.lexiconRevision, now: input.now });
+      ++calls;
+      first.ownerUserId = 18;
+      first.sourceRef = "public-fixture:other";
+      first.lexiconRevision = "other";
+      first.rawText = "x".repeat(rawText.length);
+      first.now!.setUTCFullYear(2030);
+      return [];
+    } });
+    expect(calls).toBe(1);
+    expect(actual).toStrictEqual(baseline);
+  });
+
+  it("does not turn unsupported input, a failed read or ordinary text into a question", async () => {
+    expect(await inspectInactiveOriginalClarificationDisposition({ ...input, now: undefined }, lexicon()))
+      .toEqual({ status: "unavailable", reason: "unsupported-input" });
+    expect(await inspectInactiveOriginalClarificationDisposition(input, {
+      load: async () => { throw new Error("fixture lexicon unavailable"); },
+    })).toEqual({ status: "unavailable", reason: "diagnostic-failed" });
+    expect(await inspectInactiveOriginalClarificationDisposition({ ...input, rawText: "café" }, lexicon()))
+      .toEqual({ status: "no-material-question" });
   });
 });
