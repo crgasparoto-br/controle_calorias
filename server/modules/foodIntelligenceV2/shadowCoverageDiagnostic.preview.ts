@@ -7,6 +7,7 @@ import { MAX_SHADOW_REPLAY_EVENTS } from "./shadowPairing";
 const eligibleSchema = sanitizedFoodShadowEventSchema.pick({
   traceId: true, modality: true, entrypoint: true, scenarioClass: true,
 }).strict();
+const eventIdentity = sanitizedFoodShadowEventSchema.pick({ traceId: true }).passthrough();
 const clock = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const inputSchema = z.object({
   eligible: z.array(eligibleSchema).max(MAX_SHADOW_REPLAY_EVENTS),
@@ -33,6 +34,14 @@ export function diagnoseShadowCoverageAt(raw: unknown) {
   const eligibilityComplete = eligibleThrough !== null && eligibleThrough >= cutoff;
   const observationsComplete = observedThrough !== null && observedThrough >= cutoff;
   const events = arrivals.filter(row => row.observedAt <= cutoff).map(row => row.event);
+  const seen = new Set<string>();
+  for (const event of events) {
+    const identity = eventIdentity.safeParse(event);
+    if (!identity.success) throw new TypeError("invalid-sanitized-shadow-events");
+    const id = identity.data.traceId.toLowerCase();
+    if (seen.has(id)) throw new TypeError("duplicate-shadow-trace-id");
+    seen.add(id);
+  }
   const baseline = events.length
     ? replaySanitizedFoodShadowEvents({
         schemaVersion: 1, kind: "food-v2-sanitized-shadow-events", events,
@@ -54,15 +63,12 @@ export function diagnoseShadowCoverageAt(raw: unknown) {
     group.eligible++;
     bySegment.set(key, group);
   }
-  const seen = new Set<string>();
   // Every visible event has already passed the replay's strict event schema.
   for (const event of events as FoodShadowEvent[]) {
     const id = event.traceId.toLowerCase();
     const key = segment(event);
     const group = bySegment.get(key);
     if (!group || byId.get(id) !== key) throw new TypeError("shadow-event-outside-ledger");
-    if (seen.has(id)) throw new TypeError("duplicate-shadow-trace-id");
-    seen.add(id);
     group.observed++;
     if (event.run === "compared") group.compared++;
   }

@@ -66,6 +66,19 @@ describe("#1311: synthetic eligible attempts are not the events received", () =>
       .toEqual({ eligible: 1, observed: 1, compared: 0 });
   });
 
+  it.each([true, false])("rejects case aliases of a visible event with eligibility known=%s", known => {
+    const row = attempt(1);
+    const original = emit(row);
+    const sameAttempt = { ...original, traceId: original.traceId.toUpperCase() };
+    const input = {
+      cutoff: 100, eligible: [row], eligibleThrough: known ? 100 : null, observedThrough: 100,
+      arrivals: [{ observedAt: 100, event: original }, { observedAt: 101, event: sameAttempt }],
+    };
+    expect(diagnoseShadowCoverageAt(input).baseline?.totalRuns).toBe(1);
+    expect(() => diagnoseShadowCoverageAt({ ...input, cutoff: 101 }))
+      .toThrow(/duplicate-shadow-trace-id/);
+  });
+
   it("rejects duplicate attempts, duplicate events and unknown or changed segment IDs", () => {
     const text = attempt(1);
     const delivered = emit(text);
