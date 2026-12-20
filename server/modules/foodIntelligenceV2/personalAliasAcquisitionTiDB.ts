@@ -93,10 +93,26 @@ export async function withPersonalAliasTiDB<T>(
       },
       async insertEvidence(e) {
         requireHolder(e.holderId);
+        // TIMESTAMP(0) cannot represent a fractional deadline. Do not let
+        // implicit rounding extend (or otherwise change) the authorized value.
+        if (e.retentionUntilMs % 1000 !== 0) {
+          throw new Error("personal-alias-create: unrepresentable evidence retention");
+        }
         const [w] = await c.execute<ResultSetHeader>(`INSERT INTO food_evidence
           (subject_key,food_variant_id,evidence_type,owner_user_id,content_hash,payload_json,captured_at,retention_until)
           VALUES(?,?,'user_correction',?,?,?,?,?)`, [e.subjectKey,e.variantId,holderId,e.contentHash,e.payloadJson,
           utcTimestampText(e.capturedAtMs),utcTimestampText(e.retentionUntilMs)]);
+        if (!Number.isSafeInteger(w.insertId) || w.insertId <= 0) {
+          throw new Error("personal-alias-create: missing evidence ID");
+        }
+        const [[stored]] = await c.execute<RowDataPacket[]>(`SELECT
+          UNIX_TIMESTAMP(captured_at) AS captured_seconds,
+          UNIX_TIMESTAMP(retention_until) AS retained_seconds
+          FROM food_evidence WHERE id=? AND owner_user_id=? FOR UPDATE`, [w.insertId, holderId]);
+        if (!stored || readEpochMs(stored.captured_seconds) !== e.capturedAtMs
+          || readEpochMs(stored.retained_seconds) !== e.retentionUntilMs) {
+          throw new Error("personal-alias-create: inconsistent evidence timestamps");
+        }
         return w.insertId;
       },
       async recordRequest(user, key, fingerprint, receipt) {
