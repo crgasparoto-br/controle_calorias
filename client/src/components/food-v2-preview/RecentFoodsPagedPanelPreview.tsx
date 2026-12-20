@@ -15,8 +15,7 @@ export function RecentFoodsPagedPanelPreview({ scope, reader }: Props) {
     return () => { void controller.activate(null, null); };
   }, [controller, scope, reader]);
 
-  const page = snapshot.state.kind === "ready" && snapshot.state.refresh !== "error" &&
-    snapshot.hasMore ? { busy: snapshot.loading, load: () => { void controller.loadMore(); } } : null;
+  const page = snapshot.canLoadMore ? { busy: snapshot.loading, load: () => { void controller.loadMore(); } } : null;
 
   return <RecentFoodsPreview
     state={snapshot.state}

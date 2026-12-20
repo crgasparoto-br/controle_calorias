@@ -2,14 +2,21 @@ import { createRecentCatalogConsumer } from "./recentFoodsPagedPreview";
 
 type Consumer = ReturnType<typeof createRecentCatalogConsumer>;
 type Mount = Parameters<Consumer["mount"]>;
-type Snapshot = ReturnType<Consumer["read"]>;
+type ReadState = ReturnType<Consumer["read"]>;
+type Snapshot = ReadState & { canLoadMore: boolean };
+
+function present(current: ReadState): Snapshot {
+  const state = current.state;
+  return { ...current, canLoadMore: current.hasMore &&
+    state.kind === "ready" && state.refresh !== "error" };
+}
 
 // In-process preview composition. The caller owns the authenticated reader;
 // this controller neither derives identity from the browser nor transports cursors.
 export function createRecentFoodsPreviewController() {
   const consumer = createRecentCatalogConsumer();
   const listeners = new Set<() => void>();
-  let snapshot: Snapshot = consumer.read();
+  let snapshot: Snapshot = present(consumer.read());
   let action: "refresh" | "more" = "refresh";
   let invocation = 0;
 
@@ -17,7 +24,7 @@ export function createRecentFoodsPreviewController() {
     const current = consumer.read();
     if (snapshot.state === current.state && snapshot.hasMore === current.hasMore &&
         snapshot.loading === current.loading) return;
-    snapshot = current;
+    snapshot = present(current);
     for (const listener of [...listeners]) {
       if (!listeners.has(listener)) continue;
       try { listener(); } catch { /* Rendering must not change the read result. */ }
@@ -54,7 +61,7 @@ export function createRecentFoodsPreviewController() {
     },
     read: () => snapshot,
     loadMore() {
-      if (!snapshot.hasMore || snapshot.loading) return Promise.resolve(false);
+      if (!snapshot.canLoadMore || snapshot.loading) return Promise.resolve(false);
       return perform("more", () => consumer.more());
     },
     retry() {
