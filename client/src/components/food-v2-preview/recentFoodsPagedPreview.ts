@@ -20,12 +20,16 @@ export function createRecentCatalogConsumer() {
       if (view.settle(token,{kind:"error"})) next=continuation;
       return false;
     }
-    const foods=[...prior,...page.foods.map(({id,name})=>({id:String(id),name}))];
-    if(new Set(foods.map(f=>f.id)).size!==foods.length) {
-      if (view.settle(token,{kind:"error"})) next=null;
-      return false;
+    const rowsById = new Map(prior.map(row => [row.id, row] as const));
+    for (const row of page.foods) {
+      const id = String(row.id);
+      if (rowsById.has(id)) {
+        if (view.settle(token, {kind:"error"})) next = null;
+        return false;
+      }
+      rowsById.set(id, {id, name:row.name});
     }
-    if (!view.settle(token,{kind:"success",foods})) return false;
+    if (!view.settle(token,{kind:"success",foods:Array.from(rowsById.values())})) return false;
     next=page.next;
     return true;
   }
