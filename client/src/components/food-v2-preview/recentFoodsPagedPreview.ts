@@ -63,6 +63,12 @@ export function createRecentCatalogConsumer() {
       return launch(view.start(),next,state.foods);
     },
     captureScope: view.captureScope,
+    /** A committed write invalidates the cursor for this reader only. */
+    afterConfirmedSave(scope:Scope) {
+      if (scope !== view.captureScope()) return Promise.resolve(false);
+      next=null;
+      return launch(view.start(),null,[]);
+    },
     afterConfirmedRemoval(scope:Scope, id:number) {
       const token=view.afterConfirmedRemoval(scope,String(id));
       if (!token) return Promise.resolve(false);

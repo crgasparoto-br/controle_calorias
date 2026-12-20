@@ -75,6 +75,10 @@ export function createRecentFoodsPreviewController() {
         : perform("refresh", () => consumer.refresh());
     },
     captureScope: consumer.captureScope,
+    afterConfirmedSave(scope: NonNullable<ReturnType<Consumer["captureScope"]>>) {
+      if (scope !== consumer.captureScope()) return Promise.resolve(false);
+      return perform("refresh", () => consumer.afterConfirmedSave(scope));
+    },
     afterConfirmedRemoval(scope: NonNullable<ReturnType<Consumer["captureScope"]>>, id: number) {
       if (scope !== consumer.captureScope()) return Promise.resolve(false);
       return perform("refresh", () => consumer.afterConfirmedRemoval(scope, id));
