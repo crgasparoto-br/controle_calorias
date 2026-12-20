@@ -1,3 +1,4 @@
+import { summarizePairedCalibration } from "./pairedCalibrationComparison.test.support";
 /**
  * Issue #1306 — experimental C3 selection, never a production threshold policy.
  * This module only compares independently labelled Golden Corpus measurements.
@@ -588,6 +589,30 @@ function comparable(baseline: SplitEvidence, trial: SplitEvidence): string[] {
     }
   }
   return reasons;
+}
+
+/** Optional descriptive report on preregistered calibration trials, independent of selection and holdout locks. */
+export function describePairedCalibration(
+  plan: CalibrationPlan,
+  baseline: SplitEvidence,
+  candidates: readonly SplitEvidence[],
+) {
+  verifyCalibrationPlan(plan);
+  const partitionDigest = verifyCalibrationPartitions(plan.partitionManifest, plan.corpusVersion);
+  assertEvidence(plan, plan.baseline, baseline, "calibration", partitionDigest);
+  if (candidates.length !== plan.candidates.length ||
+      new Set(candidates.map(trial => trial.candidateId)).size !== candidates.length ||
+      new Set([baseline, ...candidates].map(trial => trial.runId)).size !== candidates.length + 1) {
+    throw new Error("calibration: incomplete or repeated paired trials");
+  }
+  return plan.candidates.map(candidate => {
+    const trial = candidates.find(value => value.candidateId === candidate.id);
+    if (!trial) throw new Error("calibration: paired candidate not measured");
+    assertEvidence(plan, candidate, trial, "calibration", partitionDigest);
+    const reasons = comparable(baseline, trial);
+    return { candidateId: candidate.id, reasons,
+      paired: reasons.includes("case_universe_mismatch") ? null : summarizePairedCalibration(baseline, trial) };
+  });
 }
 
 export type CalibrationLock = {
