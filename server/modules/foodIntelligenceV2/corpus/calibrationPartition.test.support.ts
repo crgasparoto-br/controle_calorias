@@ -3,21 +3,13 @@ import { createHash } from "node:crypto";
 import type { GoldenCorpusCase } from "./contracts";
 import { goldenFoodCorpus } from "./data";
 
-export type CalibrationSplit = "calibration" | "holdout";
+import { ordered, type CalibrationPartitionManifest, type CalibrationPartitionMember,
+  type CalibrationSplit } from "./calibrationMembership.test.support";
+export { assertCalibrationMembership } from "./calibrationMembership.test.support";
+export type { CalibrationPartitionManifest, CalibrationPartitionMember,
+  CalibrationSplit } from "./calibrationMembership.test.support";
+
 const splits = ["calibration", "holdout"] as const;
-
-export type CalibrationPartitionMember = Readonly<{
-  caseId: string;
-  semanticGroups: readonly string[];
-}>;
-
-export type CalibrationPartitionManifest = Readonly<
-  {
-    schemaVersion: 1;
-    corpusVersion: string;
-  } & Record<CalibrationSplit, readonly CalibrationPartitionMember[]>
->;
-
 type CorpusIdentity = Pick<
   GoldenCorpusCase,
   "caseId" | "split" | "metamorphicGroup" | "learningScenarioId"
@@ -27,15 +19,6 @@ function identity(value: string): boolean {
   return (
     typeof value === "string" && value.length > 0 && value.trim() === value
   );
-}
-
-function ordered(rows: readonly CalibrationPartitionMember[]) {
-  return rows
-    .map(({ caseId, semanticGroups }) => ({
-      caseId,
-      semanticGroups: [...semanticGroups].sort(),
-    }))
-    .sort((a, b) => a.caseId.localeCompare(b.caseId));
 }
 
 function disjoint(
@@ -159,18 +142,4 @@ export function verifyCalibrationPartitions(
     );
   }
   return digest;
-}
-
-export function assertCalibrationMembership(
-  manifest: CalibrationPartitionManifest,
-  split: CalibrationSplit,
-  facts: readonly CalibrationPartitionMember[]
-): void {
-  if (
-    JSON.stringify(ordered(manifest[split])) !== JSON.stringify(ordered(facts))
-  ) {
-    throw new Error(
-      "calibration: split membership mismatch (case or semantic group)"
-    );
-  }
 }
