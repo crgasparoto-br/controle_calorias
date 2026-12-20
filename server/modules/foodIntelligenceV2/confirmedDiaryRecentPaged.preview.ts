@@ -10,7 +10,7 @@ type Key = Readonly<{ at: string; meal: number; item: number }>;
 type Cursor = Readonly<{ diaryRecentPage: symbol }>;
 type Port = { executeSelect(sql: string, values: readonly (string | number)[]): Promise<unknown> };
 type Result = { kind: "unavailable" } |
-  { kind: "complete"; foods: readonly { id: number; name: string }[]; next: Cursor | null };
+  { kind: "complete"; diaryItems: readonly { id: number; name: string }[]; next: Cursor | null };
 const unavailable = { kind: "unavailable" } as const;
 
 function id(value: unknown): value is number {
@@ -46,7 +46,7 @@ export function createConfirmedDiaryRecentPagedPreview(port: Port, authenticated
         if (!Array.isArray(rows) || rows.length > pageSize + 1 || !Array.isArray(fields) ||
             fields.length !== rowFields.length || !rowFields.every((name, n) => fields[n]?.name === name)) return unavailable;
         const seen = new Set<number>();
-        const foods: { id: number; name: string }[] = [];
+        const diaryItems: { id: number; name: string }[] = [];
         let previous = key;
         let boundary: Key | undefined;
         for (const row of rows) {
@@ -59,15 +59,15 @@ export function createConfirmedDiaryRecentPagedPreview(port: Port, authenticated
           if (previous && !follows(previous, current)) return unavailable;
           seen.add(diaryItemId);
           previous = current;
-          if (foods.length < pageSize) {
-            foods.push({ id: diaryItemId, name: canonicalName.trim() || foodName.trim() });
+          if (diaryItems.length < pageSize) {
+            diaryItems.push({ id: diaryItemId, name: canonicalName.trim() || foodName.trim() });
             boundary = current;
           }
         }
-        if (rows.length <= pageSize || !boundary) return { kind: "complete", foods, next: null };
+        if (rows.length <= pageSize || !boundary) return { kind: "complete", diaryItems, next: null };
         const next = Object.freeze({ diaryRecentPage: Symbol() });
         cursors.set(next, boundary);
-        return { kind: "complete", foods, next };
+        return { kind: "complete", diaryItems, next };
       } catch {
         return unavailable;
       }

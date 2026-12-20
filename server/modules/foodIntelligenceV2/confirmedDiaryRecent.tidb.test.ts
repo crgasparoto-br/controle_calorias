@@ -176,13 +176,13 @@ describe.skipIf(process.env.FOOD_V2_CONFIRMED_DIARY_TIDB !== "1")("Confirmed dia
         const expected = [thirdInNewest, secondInNewest, firstInNewest, prev, older, ...extraItems.reverse()];
         const firstPage = await paged.read();
         if (firstPage.kind !== "complete" || !firstPage.next) throw new Error("Expected confirmed diary continuation");
-        expect(firstPage.foods.map(({ id }) => id)).toEqual(expected.slice(0, 20));
+        expect(firstPage.diaryItems.map(({ id }) => id)).toEqual(expected.slice(0, 20));
         const differentOwner = createLeasedConfirmedDiaryRecentPreview(transactionPool, other.insertId);
         expect(await differentOwner.read(firstPage.next)).toEqual({ kind: "unavailable" });
         expect(releaseCount).toBe(1);
         const secondPage = await paged.read(firstPage.next);
         if (secondPage.kind !== "complete") throw new Error("Expected final confirmed diary page");
-        expect(secondPage.foods.map(({ id }) => id)).toEqual(expected.slice(20));
+        expect(secondPage.diaryItems.map(({ id }) => id)).toEqual(expected.slice(20));
         expect(secondPage.next).toBeNull();
         expect(releaseCount).toBe(2);
       }

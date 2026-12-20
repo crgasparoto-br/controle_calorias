@@ -92,7 +92,7 @@ describe.skipIf(process.env.FOOD_V2_RECENT_FAILED_SAVE_TIDB !== "1")(
         expect(await diaryRows()).toEqual([]);
         expect(await listRecentFoods(userId)).toEqual([]);
         expect(await usage()).toEqual([[rejected.id, 1]]);
-        expect(await diaryPreview.read()).toEqual({ kind: "complete", foods: [], next: null });
+        expect(await diaryPreview.read()).toEqual({ kind: "complete", diaryItems: [], next: null });
 
         const control = await createManualMeal(userId, input(saved, "Controle de sucesso"));
         expect(await diaryRows()).toEqual([control.id]);
@@ -101,7 +101,7 @@ describe.skipIf(process.env.FOOD_V2_RECENT_FAILED_SAVE_TIDB !== "1")(
         const refreshed = await diaryPreview.read();
         expect(refreshed.kind).toBe("complete");
         if (refreshed.kind !== "complete") throw new Error("Expected a confirmed diary page");
-        expect(refreshed.foods.map(({ name }) => name)).toEqual([saved.name]);
+        expect(refreshed.diaryItems.map(({ name }) => name)).toEqual([saved.name]);
         expect(refreshed.next).toBeNull();
       } finally {
         try { await previewPool.end(); }
