@@ -617,9 +617,12 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
 
   it("recusa vínculo existente sem alias do titular sem criar evento ou recibo", async () => {
     const f = await firstAliasFixture("dangling-binding");
+    const baseline = await f.rows();
+    // The trusted variant seed already records one unrelated confirmation.
+    expect(baseline).toEqual({ aliases: [], evidence: 1, operations: 0 });
     await f.seedDanglingBinding();
     const before = await f.rows();
-    expect(before).toMatchObject({ aliases: [], evidence: 0, operations: 1 });
+    expect(before).toEqual({ ...baseline, operations: 1 });
     await expect(f.service()(f.command)).rejects.toThrow("unresolved request binding");
     expect(await f.rows()).toEqual(before);
   });
