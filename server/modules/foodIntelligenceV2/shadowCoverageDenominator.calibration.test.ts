@@ -4,50 +4,15 @@ import {
   buildFoodResolutionDecisionFixture,
   buildV1HistoricalSnapshotFixture,
 } from "./fixtures";
-import { replaySanitizedFoodShadowEvents } from "./shadowBaselineReplay";
 import { buildFoodShadowEvent, type FoodShadowEvent } from "./shadowComparison";
 
-type EligibleAttempt = Pick<FoodShadowEvent, "traceId" | "modality" | "entrypoint" | "scenarioClass">;
-type Counts = { eligible: number; observed: number; compared: number };
-const segment = (x: EligibleAttempt) => [x.modality, x.entrypoint, x.scenarioClass].join(":");
-const counts = (): Counts => ({ eligible: 0, observed: 0, compared: 0 });
+import { diagnoseShadowCoverageAt, type EligibleShadowAttempt as EligibleAttempt } from "./shadowCoverageDiagnostic.preview";
 
-// #1311: test-only, synthetic transport coverage. This is not the Gate A
-// measure of real consumption mapped to canonical foods (§8.12/§25 item 23).
-// The externally prepared fixture declares attempts BEFORE observing delivery.
 function reconcileFixture(ledger: readonly EligibleAttempt[] | null, events: FoodShadowEvent[]) {
-  const baseline = events.length
-    ? replaySanitizedFoodShadowEvents({
-        schemaVersion: 1, kind: "food-v2-sanitized-shadow-events", events,
-      }).baseline
-    : null;
-  if (ledger === null) {
-    return { status: "denominator-unknown", counts: null, baseline };
-  }
-  const byId = new Map(ledger.map(row => [row.traceId, segment(row)]));
-  if (byId.size !== ledger.length) throw new TypeError("duplicate-synthetic-attempt");
-  const segments = new Map<string, Counts>();
-  for (const row of ledger) {
-    const key = segment(row);
-    const group = segments.get(key) ?? counts();
-    group.eligible++;
-    segments.set(key, group);
-  }
-  for (const event of events) {
-    const group = segments.get(segment(event));
-    if (!group || byId.get(event.traceId) !== segment(event)) {
-      throw new TypeError("synthetic-event-outside-ledger");
-    }
-    group.observed++;
-    if (event.run === "compared") group.compared++;
-  }
-  const joined = Object.fromEntries([...segments].sort(([a], [b]) => a.localeCompare(b)));
-  const total = Object.values(joined).reduce((sum, row) => ({
-    eligible: sum.eligible + row.eligible,
-    observed: sum.observed + row.observed,
-    compared: sum.compared + row.compared,
-  }), counts());
-  return { status: "fixture-only", counts: { total, bySegment: joined }, baseline };
+  return diagnoseShadowCoverageAt({
+    eligible: ledger ?? [], arrivals: events.map(event => ({ observedAt: 0, event })),
+    cutoff: 0, eligibleThrough: ledger === null ? null : 0, observedThrough: 0,
+  });
 }
 
 function attempt(index: number, modality: EligibleAttempt["modality"] = "text"): EligibleAttempt {
@@ -104,7 +69,8 @@ describe("#1311: synthetic eligible attempts are not the events received", () =>
   it("rejects duplicate attempts, duplicate events and unknown or changed segment IDs", () => {
     const text = attempt(1);
     const delivered = emit(text);
-    expect(() => reconcileFixture([text, text], [delivered])).toThrow(/duplicate-synthetic-attempt/);
+    expect(() => reconcileFixture([text, { ...text, traceId: text.traceId.toUpperCase() }], [delivered]))
+      .toThrow(/duplicate-eligible-attempt/);
     expect(() => reconcileFixture([text], [delivered, delivered])).toThrow(/duplicate-shadow-trace-id/);
     expect(() => reconcileFixture([text], [emit(attempt(2))])).toThrow(/outside-ledger/);
     expect(() => reconcileFixture([text], [emit({ ...text, modality: "image" })])).toThrow(/outside-ledger/);
@@ -161,21 +127,7 @@ describe("#1311: tempo de chegada no replay sintético", () => {
     eligibleThrough: number | null,
     observedThrough: number | null
   ) {
-    // Two independent fixture attestations, not a wait window or a rule for
-    // production. An event's timestamp is not proof of a complete source.
-    const complete = (through: number | null) =>
-      through !== null && through >= cutoff;
-    const visible = arrivals
-      .filter(row => row.observedAt <= cutoff)
-      .map(row => row.event);
-    const replay = reconcileFixture(complete(eligibleThrough) ? ledger : null, visible);
-    return {
-      ...replay,
-      unobservedAtCutoff:
-        complete(eligibleThrough) && complete(observedThrough) && replay.counts
-          ? replay.counts.total.eligible - replay.counts.total.observed
-          : null,
-    };
+    return diagnoseShadowCoverageAt({ eligible: ledger, arrivals, cutoff, eligibleThrough, observedThrough });
   }
 
   it.each([
