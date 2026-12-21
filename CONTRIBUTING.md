@@ -59,7 +59,7 @@ Push direto para `develop` deve continuar sendo exceção operacional. Quando ac
 
 Para áreas sensíveis, a PR deve registrar:
 
-- classificação CI local e status do check `Agent-first gate`;
+- classificação CI local (ou sua evidência oficial equivalente nos termos abaixo) e status do check `Agent-first gate`;
 - comandos relevantes executados pelo workflow ou localmente;
 - se `pnpm db:check-integrity` foi executado ou pulado;
 - validação alternativa ou risco residual quando `DATABASE_URL` não estiver disponível;
@@ -90,7 +90,7 @@ As credenciais devem ser referenciadas somente no `env` do passo que executa a c
 
 ## Validação local, manual e CI
 
-A validação local deve ser registrada na PR com os comandos executados e o resultado. Quando uma validação depender de serviço externo, credencial, banco ou webhook indisponível, registre a limitação e descreva o impacto. Falha por dependência externa não deve ser tratada como sucesso silencioso.
+A validação local, quando executada, deve ser registrada na PR com os comandos e seus resultados. Se for inviável executá-la com segurança, registre a limitação e use somente evidência oficial que cumpra a regra de equivalência abaixo. Quando uma validação depender de serviço externo, credencial, banco ou webhook indisponível, registre a limitação e descreva o impacto. Falha por dependência externa não deve ser tratada como sucesso silencioso.
 
 Além dos comandos automatizados, use smoke tests manuais quando a mudança tocar fluxos de usuário ou integrações externas. Exemplos: login/logout para autenticação, envio e recebimento de webhook para WhatsApp, OAuth/callback para Strava, inferência de refeição para OpenAI ou cálculo de metas/refeições para o fluxo nutricional.
 
@@ -100,13 +100,36 @@ Em push para `develop/main`, a regressão completa permanece obrigatória. Porta
 
 Se algum gate crítico deixar de existir no CI ou não cobrir um comando obrigatório, registre a lacuna na PR e abra uma issue separada para automatizar o check antes de tratar a automação como garantida.
 
-## Antes de abrir ou aprovar PR
+## Antes de abrir PR, propor Ready ou aprovar
 
 1. Confirme se a mudança toca alguma área sensível.
-2. Confira a classificação CI local e rode localmente o gate correspondente à tabela acima.
+2. Confira a classificação CI local e rode localmente o gate correspondente à tabela acima em ambiente seguro e autorizado. Quando isso não for possível, mantenha a PR em rascunho até cumprir a regra de equivalência de CI abaixo.
 3. Atualize documentação gerada/manualizada quando alterar schema, router, contratos ou comportamento operacional.
 4. Registre na PR os comandos executados, checks de CI observados, smoke tests manuais e limitações.
 5. Não faça merge com comando obrigatório falhando sem explicitar causa, impacto e plano de correção.
+
+### Equivalência do gate do executor no CI oficial
+
+Em caso de impedimento documentado à execução local segura, a prova equivalente
+é o `Agent-first gate` oficial. Exija a mesma classificação (sem rebaixar o
+risco), os mesmos comandos e controles obrigatórios do perfil, e o sucesso
+explícito dos jobs/etapas aplicáveis. Verifique o workflow efetivo, emissor
+esperado, evento, run, tentativa, jobs, HEAD exato e integração da prévia
+corrente conforme o escopo de cada job. Registre essa origem e o resultado na
+PR, sem descrever como local o que rodou no CI.
+
+Etapa obrigatória pulada, evidência ausente ou de outra tupla não comprova o
+gate. Etapas genuinamente inaplicáveis devem ser justificadas. No perfil
+CRITICAL, manter a suíte completa, os checks de arquitetura, documentação,
+build, `pnpm agent:check` e a validação de banco quando aplicável. Se o CI não
+cobrir algum comando obrigatório, mantenha o bloqueio correspondente. Não
+estenda acesso a dados reais ou credenciais para obter evidências.
+
+A equivalência substitui apenas a execução duplicada na máquina do executor.
+Não substitui auditoria técnica independente, proteção de branch, autorização
+de Ready ou decisão do proprietário sobre merge. Só produz efeito depois de
+publicada no ramo protegido; texto de PR ou candidato não tem efeito
+retroativo nem autoriza aprovação própria.
 
 ## Independência do CI (#1317)
 
@@ -114,7 +137,7 @@ A classificação FAST/STANDARD/CRITICAL reside em `.ci/policy.json`, `.ci/risk-
 
 O nome do required status `Agent-first gate` permanece inalterado para preservar o ruleset atual. A renomeação do status, se desejada, exige atualização coordenada de branch protection sem janela sem proteção. O merge preview verifica compatibilidade de tipos; o gate final verifica o head exato e conserva 24 shards Vitest (2 simultâneos, 1 worker por shard), docs, arquitetura, build, validação TiDB e artefatos. O bundle de repositório é retido temporariamente até confirmação de consumidores e decisão de descontinuação. Os arquivos históricos `.delivery-v2/` não participam mais do CI e só devem ser removidos após conferência dos consumidores.
 
-Execute localmente: `node --test scripts/ci-classifier.test.mjs` e `pnpm exec tsx scripts/check-ci-gate-docs.ts` antes de enviar mudanças operacionais.
+Para mudanças operacionais, preserve a execução de `node --test scripts/ci-classifier.test.mjs` e `pnpm exec tsx scripts/check-ci-gate-docs.ts`. Prefira executá-los localmente antes de enviar a mudança. Se inviável, a equivalência acima só vale quando o CI oficial comprovar explicitamente esses dois controles no SHA exato antes de Ready ou aprovação.
 
 ### Homologação do scheduler (#1322)
 
