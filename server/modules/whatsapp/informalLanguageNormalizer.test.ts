@@ -84,6 +84,21 @@ describe("normalizeWhatsappInformalLanguage", () => {
     ]);
     expect(normalized?.requiresClarification).toBe(true);
   });
+  it.each(["personal", "reviewed_global"] as const)(
+    "mantém a porção incerta após a normalização com alias %s",
+    (scope) => {
+      const result = normalizeWhatsappInformalLanguage("pratao de meu arroz", {
+        aliases: [{ raw: "meu arroz", normalized: "arroz integral", kind: "food", scope, confidence: 0.95 }],
+      });
+      expect(result).toMatchObject({
+        originalText: "pratao de meu arroz",
+        normalizedText: "prato grande de arroz integral",
+        uncertainTerms: ["pratao"],
+        requiresClarification: true,
+      });
+    },
+  );
+
 });
 
 describe("normalizeWhatsappInboundMessage informal language", () => {
@@ -100,4 +115,14 @@ describe("normalizeWhatsappInboundMessage informal language", () => {
       normalizedText: "2 fatias pão com queijo",
     }));
   });
+  it("pede esclarecimento igualmente em texto e transcrição", () => {
+    const text = normalizeWhatsappInboundMessage({ text: "pratao de arroz" });
+    const audio = normalizeWhatsappInboundMessage({ media: { kind: "audio", transcribedText: "pratao de arroz" } });
+    for (const input of [text, audio]) {
+      expect(input.auditSummary.response).toBe("clarification_needed");
+      expect(input.informalLanguage?.uncertainTerms).toEqual(["pratao"]);
+      expect(input.safetyCheck.safe).toBe(true);
+    }
+  });
+
 });
