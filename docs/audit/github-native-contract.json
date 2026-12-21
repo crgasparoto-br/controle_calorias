@@ -10,5 +10,6 @@
   "remote_ci_evidence": true,
   "required_check": "Agent-first gate",
   "trusted_anchor": "pull_request.base.sha",
-  "audit_contract_version": "2026-10-08.1"
+  "audit_contract_version": "2026-12-21.1",
+  "technical_audit_evidence": "github-evidence-readonly-v1"
 }
