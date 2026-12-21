@@ -4,6 +4,22 @@ import assert from "node:assert/strict";
 const contract = JSON.parse(readFileSync(new URL("../docs/audit/github-native-contract.json", import.meta.url), "utf8"));
 const workflow = readFileSync(new URL("../.github/workflows/agent-check.yml", import.meta.url), "utf8");
 
+const READONLY_PROFILE = "github-evidence-readonly-v1";
+const REQUIRED_FIELDS = [
+  "schema_version",
+  "repository",
+  "canonical",
+  "audit_mode",
+  "legacy_handoff_policy",
+  "github_native_identity",
+  "exact_sha_evidence",
+  "independent_review",
+  "remote_ci_evidence",
+  "required_check",
+  "trusted_anchor",
+  "audit_contract_version",
+];
+
 function validateContract(value) {
   assert.equal(value.schema_version, 1);
   assert.equal(value.repository, "crgasparoto-br/controle_calorias");
@@ -14,6 +30,9 @@ function validateContract(value) {
     assert.equal(value[key], true, key);
   }
   assert.equal(value.trusted_anchor, "pull_request.base.sha");
+  if (Object.hasOwn(value, "technical_audit_evidence")) {
+    assert.equal(value.technical_audit_evidence, READONLY_PROFILE);
+  }
   assert.equal(value.required_check, "Agent-first gate");
   assert.match(value.audit_contract_version, /^\d{4}-\d{2}-\d{2}\.\d+$/);
 }
@@ -45,7 +64,16 @@ function validateWorkflow(source) {
 validateContract(contract);
 validateWorkflow(workflow);
 
-for (const key of Object.keys(contract)) {
+// The mode is optional: unchanged consumers must still validate.
+const legacyContract = { ...contract };
+delete legacyContract.technical_audit_evidence;
+validateContract(legacyContract);
+validateContract({ ...legacyContract, technical_audit_evidence: READONLY_PROFILE });
+for (const profile of ["unknown", "", null, false, 1, {}]) {
+  assert.throws(() => validateContract({ ...legacyContract, technical_audit_evidence: profile }));
+}
+
+for (const key of REQUIRED_FIELDS) {
   const invalid = { ...contract };
   delete invalid[key];
   assert.throws(() => validateContract(invalid), undefined, `missing ${key} must fail`);
