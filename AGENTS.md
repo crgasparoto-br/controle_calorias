@@ -12,7 +12,7 @@ Este repositorio deve ser tratado como uma base de produto versionada para human
 6. Implemente a menor mudanca coerente com a arquitetura atual.
 7. Atualize docs gerados/manualizadas em `docs/generated/` quando alterar schema, router ou contratos.
 8. Siga o gate minimo por tipo de mudanca definido em `CONTRIBUTING.md`.
-9. Rode `pnpm agent:check` antes de propor merge quando a alteracao tocar area sensivel, documentacao operacional ou instrucoes usadas por agentes.
+9. Comprove `pnpm agent:check` antes de propor Ready ou merge em area sensivel, documentacao operacional ou instrucoes usadas por agentes. Prefira a execucao local segura; use evidencias do CI oficial somente quando satisfizerem a regra de equivalencia em `CONTRIBUTING.md`.
 10. Quando a mudanca depender de banco, migration ou dados, aplique o fluxo do projeto com `pnpm db:push` quando necessario e valide integridade com `pnpm db:check-integrity` quando houver `DATABASE_URL` disponivel.
 
 ## Mapas rapidos
@@ -78,4 +78,4 @@ Regras:
 pnpm agent:check
 ```
 
-Esse comando combina TypeScript, testes, checks de arquitetura e checks de documentacao. Ele e obrigatorio para areas sensiveis e para mudancas que alterem documentacao operacional usada por agentes. Para os demais tipos de mudanca, use o gate minimo por tipo descrito em `CONTRIBUTING.md` e registre na PR os comandos executados, validacoes manuais e limitacoes de ambiente.
+Esse comando combina TypeScript, testes, checks de arquitetura e checks de documentacao. Ele e obrigatorio para areas sensiveis e para mudancas que alterem documentacao operacional usada por agentes. Siga a mesma regra de equivalencia de `CONTRIBUTING.md` quando a execucao local segura nao for possivel. Para os demais tipos de mudanca, use o gate minimo definido no mesmo guia. Registre separadamente os comandos locais, os resultados de CI, as verificacoes manuais e as limitacoes.
