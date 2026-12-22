@@ -866,6 +866,7 @@ export function splitFoodSurface(
       indefiniteProtected = protectedDiagnosticOffsets(block);
     }
     const operators = operatorsIn(part);
+    const ingredientConnectors = operators.filter(match => /^com$/iu.test(match[0]));
     const previous = parts.at(-1);
     const gap = previous ? text.slice(previous.end, part.start) : "";
     const continuation = /^[ \t]+e[ \t]+$/iu.test(gap) ||
@@ -875,7 +876,7 @@ export function splitFoodSurface(
     let negation: ExplicitIngredientNegation | null = null;
     let affirmation: ExplicitIngredientAffirmation | undefined;
     const op = operators.length === 1 ? operators[0] : null;
-    const affirmative = proveUnmeasuredAffirmation && op !== null && foldFoodSurface(op[0]) === "com";
+    const affirmative = proveUnmeasuredAffirmation && op !== null && ingredientConnectors[0] === op;
     if (op && block?.start === part.start && block.end === part.end &&
         (negationOperator.test(op[0]) || affirmative) && !groupingDepthDelta[op.index] &&
         /[ \t]/u.test(text[op.index - 1] ?? "") &&
@@ -912,7 +913,7 @@ export function splitFoodSurface(
     }
     let found: { measure: ExplicitIngredientMeasure; remainder: Segment | null } | null = null;
     bindMeasure: {
-      const connectors = operators.filter(match => /^com$/iu.test(match[0]) &&
+      const connectors = ingredientConnectors.filter(match =>
         /\s/u.test(text[match.index - 1] ?? "") &&
         /\s/u.test(text[match.index + match[0].length] ?? ""));
       if (operators.length !== 1 || connectors.length !== 1) break bindMeasure;
@@ -976,7 +977,7 @@ export function splitFoodSurface(
     // measured constituent above actually proved the clause.
     if (ambiguousAffirmationBlocks && block && !found &&
         (block.start !== part.start || block.end !== part.end) &&
-        operators.some(op => foldFoodSurface(op[0]) === "com")) {
+        ingredientConnectors.length > 0) {
       ambiguousAffirmationBlocks.set(stopIndex, { start: block.start, end: block.end });
     }
     const withheldScope = overBudgetParts.has(part) ? undefined : withheldBlocks.get(stopIndex);

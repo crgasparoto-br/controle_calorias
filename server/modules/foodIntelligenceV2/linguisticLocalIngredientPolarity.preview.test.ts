@@ -165,6 +165,19 @@ describe("inactive local ingredient polarity without an inferred amount", () => 
     });
   }
 
+  it("uses the canonical whole-word ingredient connector, not lookalike or longer tokens", async () => {
+    const upper = await inspectLocalIngredientPolarity(source("Café COM açúcar; banana"), lexicon());
+    assert(upper.ok);
+    const [claim] = upper.observations.flatMap(row => row.materialClaims);
+    assert(claim?.kind === "ingredient" && claim.amount === null);
+    for (const operator of ["como", "c0m", "com\u0323"]) {
+      const result = await inspectLocalIngredientPolarity(source("Café " + operator + " açúcar; banana"), lexicon());
+      assert("observations" in result);
+      assert(result.observations.some(row => row.identityHints.foodName === "banana"));
+      assert(!result.observations.some(row => row.materialClaims.length));
+    }
+  });
+
   it("does not promote guarded spellings, intervals, units, conflicting operators or unproven lexical roles", async () => {
     const cases = [
       { raw: "Café com açúcar; banana", extra: [nominal("Café com açúcar", 91,
