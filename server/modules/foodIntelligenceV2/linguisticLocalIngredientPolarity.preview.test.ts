@@ -90,9 +90,9 @@ function assertScopedPolarity(
   return row.observationId;
 }
 
-function assertWholeAbstention(result: FoodMaterialLanguageResult) {
+function assertWholeAbstention(result: FoodMaterialLanguageResult, end: number) {
   assert(!result.ok && result.reason === "unproven-material");
-  assert.deepEqual(result.affected.map(r => offsets(r.surfaceSpan.span)), [[0, 23]]);
+  assert.deepEqual(result.affected.map(r => offsets(r.surfaceSpan.span)), [[0, end]]);
   assert.deepEqual(result.observations.map(r => r.identityHints.foodName), ["banana"]);
   assert.deepEqual(result.observations.flatMap(r => r.materialClaims), []);
 }
@@ -147,15 +147,21 @@ describe("inactive local ingredient polarity without an inferred amount", () => 
     });
   }
 
-  for (const raw of ["Café e crepe com açúcar; banana", "Café com açúcar e leite; banana"]) {
+  for (const [raw, end] of [
+    ["Café e crepe com açúcar; banana", 23],
+    ["Café com açúcar e leite; banana", 23],
+    ["Café e crepe com 2 g de açúcar com 3 g de leite; banana", 47],
+    ["Café e crepe com 2 g; banana", 20],
+  ] as const) {
     it("withholds the full ambiguous clause and retains the independent sibling: " + raw, async () => {
       const request = source(raw);
       const result = await inspectLocalIngredientPolarity(request, lexicon());
-      assertWholeAbstention(result);
+      assert.equal(raw[end], ";");
+      assertWholeAbstention(result, end);
       const partial = await comprehendFoodMaterialLanguage(request, lexicon());
       assert(!partial.ok && partial.reason === "unproven-material");
       assert(parseFoodMaterialObservationBatch(partial.observations).ok);
-      assert.throws(() => assertWholeAbstention(partial));
+      assert.throws(() => assertWholeAbstention(partial, end));
     });
   }
 
@@ -180,11 +186,19 @@ describe("inactive local ingredient polarity without an inferred amount", () => 
       assert(result.observations.some(r => r.identityHints.foodName === "banana"));
       assert(!result.observations.some(r => r.materialClaims.length));
     }
-    const measured = await inspectLocalIngredientPolarity(source("Café com 2 g de açúcar; banana"), lexicon());
-    assert(measured.ok);
-    const [ingredient] = measured.observations.flatMap(r => r.materialClaims);
-    assert(ingredient?.kind === "ingredient" && ingredient.amount);
-    assert.deepEqual([ingredient.amount.value, ingredient.amount.unit], [2, "g"]);
+    for (const [raw, expectedOwners] of [
+      ["Café com 2 g de açúcar; banana", ["cafe", "banana"]],
+      ["Café e crepe com 2 g de açúcar; banana", ["cafe", "crepe", "banana"]],
+    ] as const) {
+      const request = source(raw);
+      const measured = await inspectLocalIngredientPolarity(request, lexicon());
+      assert(measured.ok);
+      assert.deepEqual(measured.observations.map(row => row.identityHints.foodName), expectedOwners);
+      const [ingredient] = measured.observations.flatMap(r => r.materialClaims);
+      assert(ingredient?.kind === "ingredient" && ingredient.amount);
+      assert.deepEqual([ingredient.amount.value, ingredient.amount.unit], [2, "g"]);
+      assert.deepEqual(measured, await comprehendFoodMaterialLanguage(request, lexicon()));
+    }
     assert.deepEqual(await inspectLocalIngredientPolarity(source("Café com açúcar", "image"), lexicon()),
       { ok: false, reason: "unsupported-input" });
     assert.deepEqual(await inspectLocalIngredientPolarity({ ...source("Café com açúcar"), now: undefined }, lexicon()),

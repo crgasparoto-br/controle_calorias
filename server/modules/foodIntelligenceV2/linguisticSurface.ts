@@ -810,25 +810,6 @@ export function splitFoodSurface(
       if (part.end === block.end) terminalOrphans.add(blockIndex);
     }
   }
-  if (proveUnmeasuredAffirmation) {
-    // A soft split can put another possible owner in an earlier row.
-    // Keep the whole ambiguous block affected; a measured clause is still
-    // governed by the existing quantity grammar and keeps its own path.
-    let index = 0;
-    for (const part of joined) {
-      while (part.start > (hardStops[index] ?? text.length)) index++;
-      const scope = hardBlocks[index];
-      if (!scope || part.start === scope.start && part.end === scope.end) continue;
-      const hasUnmeasuredConnector = operatorsIn(part).some(op => {
-        if (foldFoodSurface(op[0]) !== "com") return false;
-        const rest = trimSpan(text, op.index + op[0].length, part.end);
-        if (!rest) return true;
-        const amount = readQuantity(rest.text, governedUnits, true);
-        return amount.value === null || amount.unit === null || amount.uncertain;
-      });
-      if (hasUnmeasuredConnector) withheldBlocks.set(index, { start: scope.start, end: scope.end });
-    }
-  }
   const deContinuationAfter = (i: number) => {
     const from = hardBlocks[i];
     let next = i + 1;
@@ -862,6 +843,7 @@ export function splitFoodSurface(
     }
   }
   const parts: Segment[] = [];
+  const ambiguousAffirmationBlocks = proveUnmeasuredAffirmation ? new Map<number, Span>() : null;
   // A label is not a catch-all for whatever follows a measured ingredient.
   // Accept only words joined by ordinary spacing or intra-word punctuation.
   const lexicalName = new RegExp("^" + nominalWordPattern + "(?:[ \\t]+" + nominalWordPattern + ")*$", "u");
@@ -989,6 +971,14 @@ export function splitFoodSurface(
         remainder,
       };
     }
+    // In the opt-in only, a split can expose a possible owner before an
+    // unproved "com" clause. Retain the whole block unless the canonical
+    // measured constituent above actually proved the clause.
+    if (ambiguousAffirmationBlocks && block && !found &&
+        (block.start !== part.start || block.end !== part.end) &&
+        operators.some(op => foldFoodSurface(op[0]) === "com")) {
+      ambiguousAffirmationBlocks.set(stopIndex, { start: block.start, end: block.end });
+    }
     const withheldScope = overBudgetParts.has(part) ? undefined : withheldBlocks.get(stopIndex);
     let pendingIncrement: PendingIncrementCue | undefined;
     const incrementToken = op?.groups?.increment;
@@ -1086,6 +1076,15 @@ export function splitFoodSurface(
     if (remainder) {
       parts.push(remainder);
       material.push({ measure: null, negation: null, materialOperator: true, continuation: true, withheldScope });
+    }
+  }
+  if (ambiguousAffirmationBlocks?.size) {
+    let index = 0;
+    for (const [i, part] of parts.entries()) {
+      while (part.start > (hardStops[index] ?? text.length)) index++;
+      const scope = ambiguousAffirmationBlocks.get(index);
+      // Do not mask an explicit contract limit with a withheld observation.
+      if (scope && !overBudgetParts.has(part)) material[i].withheldScope = scope;
     }
   }
   return parts;
