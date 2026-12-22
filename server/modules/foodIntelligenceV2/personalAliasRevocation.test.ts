@@ -772,6 +772,74 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     expect(await f.rows()).toEqual(revoked);
   });
 
+  it("confere variante e revisão na reentrega da aquisição sem novos efeitos", async () => {
+    const target = await seedTarget("first-alias-replay-reconciliation", null, 100);
+    const wrongTarget = await seedTarget("first-alias-other-replay-variant", null, 200);
+    const f = await firstAliasFixture("replay-reconciliation", target.variantId);
+    const created = await f.service()(f.command);
+    if (created.kind !== "created") throw new Error("fixture: missing committed acquisition");
+    const { receipt } = created;
+    const meal = await insert("INSERT INTO meals (userId, mealLabel) VALUES (?, 'Fixture histórica')", [owner]);
+    const snapshot = JSON.stringify({ foodId: target.foodId, calories: 33, source: "synthetic_history" });
+    const item = await insert(`INSERT INTO mealItems
+      (mealId, foodId, itemType, foodName, canonicalName, portionText, calories, protein, carbs, fat, foodSnapshotJson)
+      VALUES (?, ?, 'food', 'Histórico', 'Histórico', '33 g', 33, 1, 2, 3, ?)`, [meal, target.foodId, snapshot]);
+    const readFixtureState = async () => {
+      const reader = createPool({ uri: databaseUrl!, connectionLimit: 1, timezone: "Z" });
+      try {
+        const [aliases] = await reader.execute<RowDataPacket[]>(`SELECT * FROM user_food_aliases
+          WHERE user_id=? AND normalized_alias=? ORDER BY id`, [owner, f.normalizedAlias]);
+        const [evidence] = await reader.execute<RowDataPacket[]>(`SELECT * FROM food_evidence
+          WHERE owner_user_id=? AND food_variant_id=? ORDER BY id`, [owner, target.variantId]);
+        const [operations] = await reader.execute<RowDataPacket[]>(`SELECT * FROM ${fixtureOperationTable}
+          WHERE holder=? AND request_key=?`, [owner, f.command.requestKey]);
+        const [history] = await reader.execute<RowDataPacket[]>(
+          "SELECT * FROM mealItems WHERE id=?", [item]);
+        return { aliases, evidence, operations, history };
+      } finally {
+        await reader.end();
+      }
+    };
+
+    const initial = await readFixtureState();
+    expect(initial.aliases).toHaveLength(1);
+    expect(initial.evidence).toContainEqual(expect.objectContaining({ id: receipt.confirmationId }));
+    expect(initial.operations).toHaveLength(1);
+    expect(initial.history[0].foodSnapshotJson).toBe(snapshot);
+    expect(await f.service()(f.command)).toStrictEqual({ kind: "replayed", receipt });
+    expect(await readFixtureState()).toStrictEqual(initial);
+
+    // Change only the synthetic receipt in the fixture ledger, independently
+    // for each comparison. Keep the original alias, holder, key and fingerprint.
+    for (const changed of [
+      { ...receipt, variantId: wrongTarget.variantId },
+      { ...receipt, aliasRevision: digest("fixture-other-alias-revision") },
+    ]) {
+      const [updated] = await pool.execute<ResultSetHeader>(`UPDATE ${fixtureOperationTable}
+        SET receipt_json=? WHERE holder=? AND request_key=?`,
+      [JSON.stringify(changed), owner, f.command.requestKey]);
+      expect(updated.affectedRows).toBe(1);
+      const before = await readFixtureState();
+      await expect(f.service()(f.command)).rejects.toThrow("personal-alias-create: inconsistent replay alias");
+      expect(await readFixtureState()).toStrictEqual(before);
+    }
+
+    await pool.execute(`UPDATE ${fixtureOperationTable}
+      SET receipt_json=? WHERE holder=? AND request_key=?`,
+    [JSON.stringify(receipt), owner, f.command.requestKey]);
+    expect(await f.revoker(receipt, db)({ ...receipt, requestKey: "ci_exact_replay_revoke" }))
+      .toMatchObject({ kind: "revoked" });
+    // Expire only the synthetic evidence to prove re-delivery is not based on
+    // re-authorizing the acquisition; no production retention policy changes.
+    await db.update(foodEvidence).set({ retentionUntil: new Date(Date.now() - 1_000) })
+      .where(and(eq(foodEvidence.id, receipt.confirmationId), eq(foodEvidence.ownerUserId, owner)));
+    const retired = await readFixtureState();
+    expect(retired.aliases).toMatchObject([{ status: "revoked", current_slot: null }]);
+    expect(retired.history).toStrictEqual(initial.history);
+    expect(await f.service()(f.command)).toStrictEqual({ kind: "previously_revoked" });
+    expect(await readFixtureState()).toStrictEqual(retired);
+  });
+
   it("primeira aquisição preserva o alias global homônimo e não publica outra linha global", async () => {
     const f = await firstAliasFixture("global-write-boundary");
     const catalog = await seedTarget("acquisition-global-control", null, 200);
