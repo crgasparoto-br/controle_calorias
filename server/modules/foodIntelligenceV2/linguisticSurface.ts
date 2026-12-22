@@ -429,6 +429,11 @@ export type ExplicitIngredientNegation = {
   conflictingGovernedOwner?: Span;
 };
 
+export type ExplicitIngredientAffirmation = Omit<ExplicitIngredientNegation, "conflictingGovernedOwner"> & {
+  assertedPresent: true;
+  conflictingGovernedOwner?: never;
+};
+
 const materialQualifier = /^(?:(?:sem|com|zero)\s+(?:a[cç][uú]car|lactose|gl[uú]ten|sal|gordura|cafe[ií]na)\b|(?:frit[ao]s?|cozid[ao]s?|desnatad[ao]s?|integral|diet|light|uht)\b)/iu;
 const nominalWordPattern = "[\\p{L}][\\p{L}\\p{M}]*(?:['’\\p{Pd}][\\p{L}][\\p{L}\\p{M}]*)*";
 const simpleName = new RegExp("^" + nominalWordPattern + "$", "u");
@@ -568,6 +573,7 @@ export type PendingIncrementCue = {
 export type MaterialSegmentSyntax = {
   measure: ExplicitIngredientMeasure | null;
   negation: ExplicitIngredientNegation | null;
+  affirmation?: ExplicitIngredientAffirmation;
   materialOperator: boolean;
   continuation: boolean;
   withheldScope?: Span;
@@ -583,6 +589,7 @@ export function splitFoodSurface(
   protectedTerms: readonly string[] = [],
   material?: MaterialSegmentSyntax[],
   pendingIncrementMode?: PendingIncrementMode,
+  proveUnmeasuredAffirmation = false,
 ): Segment[] {
   // A comma before a recognized material attribute belongs to the prior food.
   // Restrict the grammar to qualifiers understood by this LCL; new unknown
@@ -803,6 +810,25 @@ export function splitFoodSurface(
       if (part.end === block.end) terminalOrphans.add(blockIndex);
     }
   }
+  if (proveUnmeasuredAffirmation) {
+    // A soft split can put another possible owner in an earlier row.
+    // Keep the whole ambiguous block affected; a measured clause is still
+    // governed by the existing quantity grammar and keeps its own path.
+    let index = 0;
+    for (const part of joined) {
+      while (part.start > (hardStops[index] ?? text.length)) index++;
+      const scope = hardBlocks[index];
+      if (!scope || part.start === scope.start && part.end === scope.end) continue;
+      const hasUnmeasuredConnector = operatorsIn(part).some(op => {
+        if (foldFoodSurface(op[0]) !== "com") return false;
+        const rest = trimSpan(text, op.index + op[0].length, part.end);
+        if (!rest) return true;
+        const amount = readQuantity(rest.text, governedUnits, true);
+        return amount.value === null || amount.unit === null || amount.uncertain;
+      });
+      if (hasUnmeasuredConnector) withheldBlocks.set(index, { start: scope.start, end: scope.end });
+    }
+  }
   const deContinuationAfter = (i: number) => {
     const from = hardBlocks[i];
     let next = i + 1;
@@ -825,7 +851,8 @@ export function splitFoodSurface(
   // A hard cut inside speech or unbalanced grouping is not an authority boundary.
   // Keep this provenance scan local to the indefinite diagnostic. It does
   // not reinterpret segmentation, materialize speech, or alter v1.
-  const enclosedRanges = pendingIncrementMode?.allowUnquantified ? enclosingIndefiniteRanges(text) : [];
+  const enclosedRanges = pendingIncrementMode?.allowUnquantified || proveUnmeasuredAffirmation
+    ? enclosingIndefiniteRanges(text) : [];
   const indefiniteBlockedBlocks = new Set<number>();
   if (pendingIncrementMode?.allowUnquantified) {
     for (const [i, scope] of hardBlocks.entries()) {
@@ -861,12 +888,14 @@ export function splitFoodSurface(
     const gap = previous ? text.slice(previous.end, part.start) : "";
     const continuation = /^[ \t]+e[ \t]+$/iu.test(gap) ||
       /^[ \t,\/+]*(?:e[ \t]+)?$/iu.test(gap) && /[,\/+]/u.test(gap);
-    // A soft split is not independent proof of the scope of a negation.
-    // Require a single complete hard-bounded clause on both sides of "sem".
+    // A soft split is not proof of the scope of a local operator.
+    // Require one complete hard-bounded clause around "sem" or opt-in "com".
     let negation: ExplicitIngredientNegation | null = null;
+    let affirmation: ExplicitIngredientAffirmation | undefined;
     const op = operators.length === 1 ? operators[0] : null;
+    const affirmative = proveUnmeasuredAffirmation && op !== null && foldFoodSurface(op[0]) === "com";
     if (op && block?.start === part.start && block.end === part.end &&
-        negationOperator.test(op[0]) && !groupingDepthDelta[op.index] &&
+        (negationOperator.test(op[0]) || affirmative) && !groupingDepthDelta[op.index] &&
         /[ \t]/u.test(text[op.index - 1] ?? "") &&
         /[ \t]/u.test(text[op.index + op[0].length] ?? "")) {
       const operator = { text: op[0], start: op.index, end: op.index + op[0].length };
@@ -886,9 +915,17 @@ export function splitFoodSurface(
           recognizedUnit(ingredient.text) === null &&
           !readQuantity(ingredient.text, governedUnits).uncertain &&
           !governedUnits.some(entry => foldFoodSurface(entry.term) === foldFoodSurface(ingredient.text))) {
-        negation = { owner, ingredient, operator, ...(pendingName && { conflictingGovernedOwner: {
-          start: owner.start + pendingName.start, end: owner.start + pendingName.end,
-        } }) };
+        if (affirmative) {
+          if (!pendingName && deContinuationAfter(stopIndex) === null &&
+              !indefiniteScopeBlocked(part, enclosedRanges) &&
+              !hasProtectedPhrase(part.text, protectedTerms)) {
+            affirmation = { owner, ingredient, operator, assertedPresent: true };
+          }
+        } else {
+          negation = { owner, ingredient, operator, ...(pendingName && { conflictingGovernedOwner: {
+            start: owner.start + pendingName.start, end: owner.start + pendingName.end,
+          } }) };
+        }
       }
     }
     let found: { measure: ExplicitIngredientMeasure; remainder: Segment | null } | null = null;
@@ -1043,6 +1080,7 @@ export function splitFoodSurface(
     // Until the soft-scope case has typed candidates, don't present another
     // unproved fragment in the same negation block as an independent food.
     material.push({ measure: found?.measure ?? null, negation,
+      ...(affirmation && !found ? { affirmation } : {}),
       materialOperator: operators.length > 0 || blockHasNegation, continuation, withheldScope, pendingIncrement,
       ...(ambiguousCommaWritten?.writtenNominal ? { ambiguousCommaWritten } : {}) });
     if (remainder) {

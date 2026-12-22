@@ -7,7 +7,7 @@ import { z } from "zod";
 import { DEFAULT_FOOD_LOCALE, FOOD_CONTRACT_LIMITS, FOOD_INPUT_TYPES, FOOD_MATERIAL_CLARIFICATION_OBSERVATION_SCHEMA_VERSION, FOOD_MATERIAL_OBSERVATION_SCHEMA_VERSION } from "./contracts";
 import { foodQualifierSchema } from "./schemaShared";
 import { foldFoodSurface, readQuantity, recognizedUnit, splitFoodSurface, trimSpan } from "./linguisticSurface";
-import type { ExplicitIngredientMeasure, ExplicitIngredientNegation, PendingIncrementCue, PendingIncrementMode, FoodQuantitySourceSpans, GovernedUnitAlias, MaterialSegmentSyntax, Segment, Span } from "./linguisticSurface";
+import type { ExplicitIngredientAffirmation, ExplicitIngredientMeasure, ExplicitIngredientNegation, PendingIncrementCue, PendingIncrementMode, FoodQuantitySourceSpans, GovernedUnitAlias, MaterialSegmentSyntax, Segment, Span } from "./linguisticSurface";
 export { foldFoodSurface, splitFoodSurface } from "./linguisticSurface";
 import {
   parseFoodMaterialClarificationObservationBatch, parseFoodMaterialObservationBatch, parseFoodObservation,
@@ -239,7 +239,8 @@ function detectQualifiers(name: string): FoodObservation["identityHints"]["quali
 const observationIdForPart = (sourceRef: string, index: number) => sourceRef.slice(0, 145) + ":obs:" + index;
 type AffectedMaterial = Pick<FoodObservation, "observationId" | "surfaceSpan">;
 type MaterialProjection = {
-  facts: Map<string, ExplicitIngredientMeasure | ExplicitIngredientNegation | null>;
+  facts: Map<string, ExplicitIngredientMeasure | ExplicitIngredientNegation | ExplicitIngredientAffirmation | null>;
+  proveUnmeasuredAffirmation?: true;
   withheld: Map<number, AffectedMaterial>;
   pendingIncrements?: Map<string, PendingIncrementCue>;
   pendingIncrementMode?: PendingIncrementMode;
@@ -619,7 +620,8 @@ export async function comprehendFoodLanguage(
     locale: DEFAULT_FOOD_LOCALE, ownerUserId: request.ownerUserId, revision: request.lexiconRevision,
     // The opt-in diagnostic uses one pinned clock for loading and arbitration,
     // without allowing a callback to mutate its local Date through the argument.
-    now: material?.pendingIncrementMode?.retainWrittenMeasure ? new Date(now.getTime()) : now,
+    now: material?.pendingIncrementMode?.retainWrittenMeasure || material?.proveUnmeasuredAffirmation
+      ? new Date(now.getTime()) : now,
   });
   if (entries.length > 5000) throw new Error("linguistic-lexicon-limit");
   const units = governedUnitAliases(entries, request.ownerUserId, now);
@@ -637,7 +639,8 @@ export async function comprehendFoodLanguage(
     proveTerminalNominal: (observedLiteral: string) =>
       hasGovernedNominalRole(entries, observedLiteral, request.ownerUserId, now),
   } : mode;
-  const parsedParts = splitFoodSurface(request.rawText, units, protectedTerms, syntax, terminalMode);
+  const parsedParts = splitFoodSurface(request.rawText, units, protectedTerms, syntax, terminalMode,
+    material?.proveUnmeasuredAffirmation === true);
   if (parsedParts.length > FOOD_CONTRACT_LIMITS.observations) throw new Error("linguistic-observation-limit");
   const results: FoodObservation[] = [];
   for (let i = 0; i < parsedParts.length; i++) {
@@ -666,7 +669,7 @@ export async function comprehendFoodLanguage(
       const previous = results.at(-1);
       const previousIsMaterial = previous !== undefined && material.facts.has(previous.observationId);
       const constituent = exactChoice.selected || exactChoice.competing.length
-        ? null : segmentSyntax.measure ?? segmentSyntax.negation;
+        ? null : segmentSyntax.measure ?? segmentSyntax.negation ?? segmentSyntax.affirmation;
       // Meal/command framing is excluded by the existing observation scope.
       // A constituent crossing that scope is not an ingredient occurrence.
       const span = observation.surfaceSpan.span;
@@ -810,6 +813,17 @@ export async function comprehendFoodMaterialLanguage(
   return collectFoodMaterialLanguage(request, lexicon);
 }
 
+/** Inactive public/synthetic comparison only; no authority to resolve, persist or consume. */
+export function inspectLocalIngredientPolarity(
+  request: LinguisticRequest, lexicon: LinguisticLexiconStore,
+): Promise<FoodMaterialLanguageResult> {
+  if (!(request.now instanceof Date) || !Number.isFinite(request.now.getTime())) {
+    return Promise.resolve({ ok: false, reason: "unsupported-input" });
+  }
+  const snapshot = { ...request, now: new Date(request.now.getTime()) };
+  return collectFoodMaterialLanguage(snapshot, lexicon, { proveUnmeasuredAffirmation: true });
+}
+
 /** The explicitly selected diagnostic profile does not redefine legacy R3
  * observations. Full canonical pending observations are confined to affected.
  */
@@ -848,9 +862,10 @@ export async function diagnoseFoodMaterialClarificationEvidence(
   const pending = new Map<string, FoodMaterialObservation>();
   const written = new Map<string, FoodClarificationEvidence>();
   const affectedWritten = new Map<string, WrittenAffectedMeasure>();
-  const result = await collectFoodMaterialLanguage(snapshot, lexicon, pending, {
-    allowUnquantified: true, retainWrittenMeasure: true,
-  }, written, affectedWritten);
+  const result = await collectFoodMaterialLanguage(snapshot, lexicon, {
+    pending, written, affectedWritten,
+    pendingIncrementMode: { allowUnquantified: true, retainWrittenMeasure: true },
+  });
   if (!("observations" in result)) return result;
   const revision4 = (row: FoodMaterialObservation): FoodMaterialClarificationObservation => ({
     ...row, schemaVersion: FOOD_MATERIAL_CLARIFICATION_OBSERVATION_SCHEMA_VERSION,
@@ -879,8 +894,8 @@ async function diagnosePendingIncrements<P extends IncrementProfile>(
   request: LinguisticRequest, lexicon: LinguisticLexiconStore, diagnosticProfile: P,
 ): Promise<PendingIncrementDiagnostic<P>> {
   const pending = new Map<string, FoodMaterialObservation>();
-  const result = await collectFoodMaterialLanguage(request, lexicon, pending, {
-    allowUnquantified: diagnosticProfile === unquantifiedIncrementProfile,
+  const result = await collectFoodMaterialLanguage(request, lexicon, {
+    pending, pendingIncrementMode: { allowUnquantified: diagnosticProfile === unquantifiedIncrementProfile },
   });
   if (!("affected" in result)) return { ...result, diagnosticProfile };
   return { ...result, diagnosticProfile,
@@ -893,10 +908,15 @@ async function diagnosePendingIncrements<P extends IncrementProfile>(
 
 async function collectFoodMaterialLanguage(
   request: LinguisticRequest, lexicon: LinguisticLexiconStore,
-  pending?: Map<string, FoodMaterialObservation>,
-  pendingIncrementMode?: PendingIncrementMode,
-  written?: Map<string, FoodClarificationEvidence>,
-  affectedWritten?: Map<string, WrittenAffectedMeasure>,
+  {
+    pending, pendingIncrementMode, written, affectedWritten, proveUnmeasuredAffirmation,
+  }: {
+    pending?: Map<string, FoodMaterialObservation>;
+    pendingIncrementMode?: PendingIncrementMode;
+    written?: Map<string, FoodClarificationEvidence>;
+    affectedWritten?: Map<string, WrittenAffectedMeasure>;
+    proveUnmeasuredAffirmation?: true;
+  } = {},
 ): Promise<FoodMaterialLanguageResult> {
   const [textModality, transcriptModality] = FOOD_INPUT_TYPES;
   const modality = request.modality;
@@ -907,6 +927,7 @@ async function collectFoodMaterialLanguage(
   const material: MaterialProjection = {
     facts: new Map(), withheld: new Map(),
     pendingIncrements: pending ? new Map() : undefined, pendingIncrementMode, affectedWritten,
+    proveUnmeasuredAffirmation,
   };
   const base = await comprehendFoodLanguage({
     ...request, shouldInterpretResidual: undefined, interpreterVersion: undefined,
@@ -979,6 +1000,17 @@ async function collectFoodMaterialLanguage(
       ...evidence, evidenceId, field, value: source.text, unit: null,
       anchor: anchor(request.sourceRef, { start: source.start, end: source.end }),
     });
+    if ("assertedPresent" in fact) {
+      return [{
+        ...candidate,
+        materialClaims: [{
+          kind: "ingredient", claimId, binding,
+          ingredient: { name: fact.ingredient.text, evidenceId: ingredientId },
+          amount: null,
+        }],
+        evidence: [...observation.evidence, sourceEvidence("material.ingredient", ingredientId, fact.ingredient)],
+      }];
+    }
     if ("operator" in fact) {
       const operatorEvidenceId = claimId + ":operator";
       return [{
