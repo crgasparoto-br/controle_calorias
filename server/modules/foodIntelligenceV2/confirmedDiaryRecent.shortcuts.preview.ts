@@ -21,14 +21,22 @@ const maxSourcePages = 16;
 /**
  * Inactive first-panel preview; one reader already bound to one account.
  * A shortcut is the literal string sent to Search, not a nutrition identity.
- * Continuations are local to this instance and cumulative for this panel only.
+ * One scan per instance, including failed reads; create another reader for a new panel session.
+ * Continuations are local, single-use and share this panel's cumulative budget.
  */
 export function createConfirmedDiaryShortcutsPreview(source: Source) {
+  let started = false;
   const cursorStates = new WeakMap<ScanCursor, CursorState>();
   return {
     async read(cursor: ScanCursor | null = null): Promise<Result> {
       const saved = cursor === null ? undefined : cursorStates.get(cursor);
-      if (cursor !== null && !saved) return { kind: "unavailable" };
+      // Consume the start or continuation before source I/O can yield.
+      if (cursor === null) {
+        if (started) return { kind: "unavailable" };
+        started = true;
+      } else if (!saved || !cursorStates.delete(cursor)) {
+        return { kind: "unavailable" };
+      }
       const found = new Map(saved?.shortcuts.map(item => [item.query, item] as const));
       let next: SourceCursor | null = saved?.next ?? null;
       let scanned = saved?.scanned ?? 0;
