@@ -249,11 +249,11 @@ describe("#1311: tempo de chegada no replay sintético", () => {
       if (ids.has(traceId) && admission.admittedAt < stoppedAt && stoppedAt <= cutoff &&
           activeAtCut?.observedAt === stoppedAt && sameTask(activeAtCut) &&
           confirmationsThrough !== null && confirmationsThrough >= cutoff) {
-        const matched = confirmations.filter(row =>
-          row.terminalAt > stoppedAt && row.terminalAt <= row.observedAt &&
-          row.observedAt <= cutoff && sameTask(row));
+        // Determine uniqueness over all visible receipts for the task before
+        // any terminal-time validation can hide a contradiction.
+        const matched = confirmations.filter(row => row.observedAt <= cutoff && sameTask(row));
         const [receipt] = matched;
-        if (matched.length === 1) {
+        if (matched.length === 1 && receipt.terminalAt > stoppedAt && receipt.terminalAt <= receipt.observedAt) {
           const linked = eventBindings.filter(row => arrivals.includes(row.arrival) &&
             row.arrival.event.traceId.toLowerCase() === traceId && row.arrival.observedAt <= cutoff);
           const [binding] = linked;
@@ -396,6 +396,22 @@ describe("#1311: tempo de chegada no replay sintético", () => {
       expect(run(completed, [drained], fixture).inFlightDisposition).toBe("indeterminate");
       expect(run(existing, [cancelled], fixture).inFlightDisposition).toBe("indeterminate");
     }
+    // A visible contradictory receipt must not disappear because its terminal time is invalid.
+    const contradictory = { ...drained, terminalAt: 99 };
+    for (const confirmations of [
+      [cancelled, contradictory],
+      [contradictory, cancelled],
+      [cancelled, { ...drained, terminalAt: 103 }], // terminal time after its observation
+    ]) {
+      const report = run(existing, confirmations);
+      expect(report.inFlightDisposition).toBe("indeterminate");
+      expect(report.replay).toEqual(viewAt(ledger, existing, 103, 103, 103));
+    }
+    expect(run(existing, [cancelled, { ...contradictory, observedAt: 104 }]).inFlightDisposition)
+      .toBe("cancelled-confirmed");
+    expect(run(existing, [cancelled, { ...contradictory, generation: "after-cutover" }]).inFlightDisposition)
+      .toBe("cancelled-confirmed");
+
     // Incomplete legacy dispositions do not occlude an independently complete receipt feed.
     const independent = run(completed, [drained], {}, 102);
     expect(independent.inFlightDisposition).toBe("drained-confirmed");
