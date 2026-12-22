@@ -133,7 +133,11 @@ export function normalizeWhatsappInformalLanguage(
   const builtIn = applyBuiltInReplacements(originalText);
   const aliasResult = applyAliases(builtIn.normalizedText, options.aliases ?? []);
   const normalizedText = compactText(aliasResult.normalizedText);
-  const uncertainTerms = findUncertainTerms(normalizedText);
+  // A display rewrite of a regionalism cannot establish a measured portion.
+  const rewrittenUncertainTerms = builtIn.replacements
+    .filter(replacement => replacement.kind === "regionalism")
+    .flatMap(replacement => findUncertainTerms(replacement.raw));
+  const uncertainTerms = [...new Set([...findUncertainTerms(normalizedText), ...rewrittenUncertainTerms])];
   const requiresClarification = uncertainTerms.length > 0 || aliasResult.candidateGlobalAliases.length > 0;
 
   return {
