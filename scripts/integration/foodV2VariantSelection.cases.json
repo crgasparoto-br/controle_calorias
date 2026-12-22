@@ -1,0 +1,13 @@
+{
+  "reference": "3fedc8aef638ef5cc105efb2de3bd8eaafd5a977",
+  "provenance": "synthetic-only frozen before execution; not the reserved cohort",
+  "identitySlots": ["sku-zero", "sku-trad", "generic-a", "generic-b"],
+  "cases": [
+    {"id":"zero-exact","fixture":"explicit-only","input":"bebida teste cola zero","expected":{"kind":"match","matchingEvidence":"exact_variant","identity":"sku-zero"}},
+    {"id":"traditional-exact","fixture":"explicit-only","input":"bebida teste cola tradicional","expected":{"kind":"match","matchingEvidence":"exact_variant","identity":"sku-trad"}},
+    {"id":"unspecified-no-generic","fixture":"explicit-only","input":"bebida teste cola","expected":{"kind":"miss","reason":"not_found"}},
+    {"id":"unspecified-single-generic","fixture":"one-authorized-generic","input":"bebida teste cola","expected":{"kind":"match","matchingEvidence":"generic_family","identity":"generic-a"}},
+    {"id":"unspecified-competing-generics","fixture":"two-authorized-generics","input":"bebida teste cola","expected":{"kind":"conflict","reason":"multiple_identities"}},
+    {"id":"same-generic-explicit-preserved","fixture":"two-authorized-generics","input":"bebida teste cola zero","expected":{"kind":"match","matchingEvidence":"exact_variant","identity":"sku-zero"}}
+  ]
+}
