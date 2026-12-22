@@ -9,7 +9,12 @@ const row = (id: number, name: string) => ({
 });
 const repeats = (n: number) => Array.from({ length: n }, (_, i) => row(400 - i, "Iogurte"));
 
-function preview(rows: ReturnType<typeof row>[], options: { zone?: string; errorOn?: number; releaseFails?: boolean } = {}) {
+function preview(rows: ReturnType<typeof row>[], options: {
+  zone?: string;
+  errorOn?: number;
+  releaseFails?: boolean;
+  onSelect?: (read: number) => Promise<void>;
+} = {}) {
   let reads = 0;
   let releases = 0;
   const source = createLeasedConfirmedDiaryRecentPreview({
@@ -20,6 +25,7 @@ function preview(rows: ReturnType<typeof row>[], options: { zone?: string; error
           expect(values[0]).toBe(73);
           reads++;
           if (reads === options.errorOn) throw new Error("fixture failed read");
+          if (options.onSelect) await options.onSelect(reads);
           return [rows.filter(item => values.length === 1 || item.diaryItemId < Number(values[3])).slice(0, 21), fields];
         },
         release() {
@@ -33,7 +39,7 @@ function preview(rows: ReturnType<typeof row>[], options: { zone?: string; error
 }
 
 describe("Inactive confirmed diary search shortcuts", () => {
-  it("continues after repeated destinations, retaining unlinked and distinct literal queries", async () => {
+  it("retains distinct literal queries and continues only within the open panel", async () => {
     const stack = preview([...repeats(40), row(360, "Maçã"), row(359, "Refrigerante zero"), row(358, "Refrigerante tradicional")]);
     const initial = stack.reader.read();
     expect(await stack.reader.read()).toEqual({ kind: "unavailable" });
@@ -54,6 +60,20 @@ describe("Inactive confirmed diary search shortcuts", () => {
     });
     expect(await stack.reader.read(first.next)).toEqual({ kind: "unavailable" });
     expect(stack.counts()).toEqual([3, 3]);
+
+    const fresh = preview([]);
+    fresh.reader.close();
+    expect(await fresh.reader.read()).toEqual({ kind: "unavailable" });
+    expect(fresh.counts()).toEqual([0, 0]);
+
+    const cancelled = preview(repeats(61));
+    const unfinished = await cancelled.reader.read();
+    if (unfinished.kind !== "partial") throw new Error("expected bounded continuation");
+    cancelled.reader.close();
+    cancelled.reader.close();
+    expect(await cancelled.reader.read(unfinished.next)).toEqual({ kind: "unavailable" });
+    expect(await cancelled.reader.read()).toEqual({ kind: "unavailable" });
+    expect(cancelled.counts()).toEqual([2, 2]);
   });
 
   it("fails closed for a non-UTC checkout without issuing a diary read", async () => {
@@ -62,7 +82,7 @@ describe("Inactive confirmed diary search shortcuts", () => {
     expect(stack.counts()).toEqual([0, 1]);
   });
 
-  it("discards a partial result when the next query fails and releases both leases", async () => {
+  it("discards results on query failure or close and releases dispatched leases", async () => {
     const stack = preview(repeats(61), { errorOn: 4 });
     const first = await stack.reader.read();
     if (first.kind !== "partial") throw new Error("expected bounded continuation");
@@ -70,6 +90,38 @@ describe("Inactive confirmed diary search shortcuts", () => {
     expect(await stack.reader.read(first.next)).toEqual({ kind: "unavailable" });
     expect(await stack.reader.read()).toEqual({ kind: "unavailable" });
     expect(stack.counts()).toEqual([4, 4]);
+
+    for (const pausedRead of [1, 3]) {
+      let enter!: () => void;
+      const entered = new Promise<void>(resolve => { enter = resolve; });
+      let finish!: () => void;
+      const inFlight = new Promise<void>(resolve => { finish = resolve; });
+      const cancelled = preview(repeats(81), {
+        async onSelect(read) {
+          if (read !== pausedRead) return;
+          enter();
+          await inFlight;
+        },
+      });
+      const run = async () => {
+        if (pausedRead === 1) return cancelled.reader.read();
+        const first = await cancelled.reader.read();
+        if (first.kind !== "partial") throw new Error("expected bounded continuation");
+        return cancelled.reader.read(first.next);
+      };
+      const pending = run();
+      await entered;
+      try {
+        expect(cancelled.counts()).toEqual([pausedRead, pausedRead - 1]);
+        cancelled.reader.close();
+        expect(await cancelled.reader.read()).toEqual({ kind: "unavailable" });
+        expect(cancelled.counts()).toEqual([pausedRead, pausedRead - 1]);
+      } finally {
+        finish();
+      }
+      expect(await pending).toEqual({ kind: "unavailable" });
+      expect(cancelled.counts()).toEqual([pausedRead, pausedRead]);
+    }
   });
 
   it("does not publish even a readable result if the lease failed to release", async () => {
