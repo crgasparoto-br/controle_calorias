@@ -1,0 +1,100 @@
+// @vitest-environment jsdom
+import React, { StrictMode, useState } from "react";
+import { flushSync } from "react-dom";
+import { cleanup, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { RecentDiarySearchHandoffPreview } from "./RecentDiarySearchHandoffPreview";
+
+afterEach(cleanup);
+const exact = { query: "Iogurte natural zero  açúcares" };
+const old = { query: "Iogurte da sessão anterior" };
+const next = { query: "Maçã da sessão atual" };
+const recentSection = () => screen.queryByRole("region", { name: "Recentes" });
+const searchSection = () => screen.queryByRole("region", { name: "Busca" });
+const searchInput = () => screen.getByRole("textbox", { name: "Buscar alimento" }) as HTMLInputElement;
+
+describe("Inactive diary shortcut interaction", () => {
+  it.each(["pointer", "{Enter}", " "] as const)("reveals Search, prefills the literal and focuses by %j", async activation => {
+    const user = userEvent.setup();
+    const select = vi.fn((entry: typeof exact) => entry === exact ? entry.query : null);
+    render(<StrictMode><RecentDiarySearchHandoffPreview port={{ scope: {}, shortcuts: [exact], select }} /></StrictMode>);
+    expect(recentSection()).not.toBeNull();
+    expect(searchSection()).toBeNull();
+    const shortcut = screen.getByRole("button", { name: /Iogurte natural zero açúcares/ });
+    expect(shortcut.tagName).toBe("BUTTON");
+    if (activation === "pointer") {
+      await user.click(shortcut);
+    } else {
+      shortcut.focus();
+      expect(document.activeElement).toBe(shortcut);
+      // user-event models native activation in jsdom; this is not a Chrome run.
+      await user.keyboard(activation);
+    }
+    expect(select).toHaveBeenCalledTimes(1);
+    expect(select).toHaveBeenCalledWith(exact);
+    expect(recentSection()).toBeNull();
+    expect(searchSection()).not.toBeNull();
+    expect(searchInput().value).toBe(exact.query);
+    expect(document.activeElement).toBe(searchInput());
+    expect(screen.queryByRole("button", { name: /salvar|confirmar|selecionar alimento/i })).toBeNull();
+  });
+
+  it("leaves Search and focus unchanged when the underlying session rejects the displayed item", async () => {
+    const user = userEvent.setup();
+    let isCurrent = true;
+    const select = vi.fn(() => isCurrent ? exact.query : null);
+    render(<RecentDiarySearchHandoffPreview port={{ scope: {}, shortcuts: [exact, old], select }} />);
+    await user.click(screen.getByRole("button", { name: /Iogurte natural zero açúcares/ }));
+    expect(searchInput().value).toBe(exact.query);
+    await user.click(screen.getByRole("button", { name: "Recentes" }));
+    isCurrent = false;
+    const former = screen.getByRole("button", { name: old.query });
+    await user.click(former);
+    expect(select).toHaveBeenCalledTimes(2);
+    expect(searchSection()).toBeNull();
+    expect(document.activeElement).toBe(former);
+    await user.click(screen.getByRole("button", { name: "Busca" }));
+    expect(searchInput().value).toBe(exact.query);
+  });
+
+  it("resets the previous literal when the same host receives a new session", async () => {
+    const user = userEvent.setup();
+    const a = { scope: {}, shortcuts: [old], select: vi.fn(() => old.query) };
+    const b = { scope: {}, shortcuts: [next], select: vi.fn(() => next.query) };
+    const { rerender } = render(<RecentDiarySearchHandoffPreview port={a} />);
+    await user.click(screen.getByRole("button", { name: old.query }));
+    expect(searchInput().value).toBe(old.query);
+    rerender(<RecentDiarySearchHandoffPreview port={b} />);
+    expect(searchSection()).toBeNull();
+    expect(screen.queryByRole("button", { name: old.query })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Busca" }));
+    expect(searchInput().value).toBe("");
+    expect(b.select).not.toHaveBeenCalled();
+  });
+
+  it("discards a selection when the port changes before the result commits", async () => {
+    const user = userEvent.setup();
+    const b = { scope: {}, shortcuts: [next], select: vi.fn(() => next.query) };
+    const aScope = {};
+    function Fixture() {
+      const [changed, setChanged] = useState(false);
+      const a = {
+        scope: aScope,
+        shortcuts: [old],
+        select: () => {
+          flushSync(() => setChanged(true));
+          return old.query;
+        },
+      };
+      return <RecentDiarySearchHandoffPreview port={changed ? b : a} />;
+    }
+    render(<Fixture />);
+    await user.click(screen.getByRole("button", { name: old.query }));
+    expect(searchSection()).toBeNull();
+    expect(screen.getByRole("button", { name: next.query })).toBeDefined();
+    expect(b.select).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Busca" }));
+    expect(searchInput().value).toBe("");
+  });
+});

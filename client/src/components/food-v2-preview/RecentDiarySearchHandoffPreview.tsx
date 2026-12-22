@@ -1,0 +1,77 @@
+import React, { useId, useLayoutEffect, useRef, useState } from "react";
+
+type Shortcut = Readonly<{ query: string }>;
+type Panel = "recent" | "search";
+
+/** In-memory preview port. A trusted caller supplies the bound snapshot and
+ * a distinct opaque scope for each session, not an account ID or a credential. */
+type Port = Readonly<{
+  scope: object;
+  shortcuts: readonly Shortcut[];
+  select(entry: Shortcut): string | null;
+}>;
+type View = Readonly<{ scope: object; panel: Panel; query: string; focusSearch: boolean }>;
+
+/** Isolated preview, not mounted by FoodsPage. No transport, selection of a
+ * food entity, or write effect: this only moves the literal into Search. */
+export function RecentDiarySearchHandoffPreview({ port }: Readonly<{ port: Port }>) {
+  const [view, setView] = useState<View>({ scope: port.scope, panel: "recent", query: "", focusSearch: false });
+  // Reset before committing, so an old literal never appears in a new scope.
+  const current: View = view.scope === port.scope
+    ? view
+    : { scope: port.scope, panel: "recent", query: "", focusSearch: false };
+  if (current !== view) setView(current);
+
+  const id = useId();
+  const recentId = `${id}-recent`;
+  const searchId = `${id}-search`;
+  const inputId = `${id}-input`;
+  const input = useRef<HTMLInputElement>(null);
+  const committed = useRef<Port | null>(null);
+  useLayoutEffect(() => {
+    committed.current = port;
+    return () => { committed.current = null; };
+  }, [port]);
+  useLayoutEffect(() => {
+    if (current.panel === "search" && current.focusSearch) input.current?.focus();
+  }, [current]);
+
+  function navigate(panel: Panel) {
+    setView({ ...current, panel, focusSearch: false });
+  }
+
+  function handoff(entry: Shortcut) {
+    if (current.panel !== "recent" || committed.current !== port || !port.shortcuts.includes(entry)) return;
+    const literal = port.select(entry);
+    if (literal === null || literal !== entry.query || committed.current !== port) return;
+    setView({ scope: port.scope, panel: "search", query: literal, focusSearch: true });
+  }
+
+  return (
+    <>
+      <div role="group" aria-label="Painéis da prévia de alimentos">
+        <button type="button" aria-controls={recentId} aria-pressed={current.panel === "recent"}
+          onClick={() => navigate("recent")}>Recentes</button>
+        <button type="button" aria-controls={searchId} aria-pressed={current.panel === "search"}
+          onClick={() => navigate("search")}>Busca</button>
+      </div>
+      <section id={recentId} aria-labelledby={`${recentId}-title`} hidden={current.panel !== "recent"}>
+        <h2 id={`${recentId}-title`}>Recentes</h2>
+        <ul aria-label="Atalhos do diário">
+          {port.shortcuts.map(entry => (
+            <li key={entry.query}>
+              <button type="button" onClick={() => handoff(entry)}
+                style={{ maxWidth: "100%", overflowWrap: "anywhere" }}>{entry.query}</button>
+            </li>
+          ))}
+        </ul>
+      </section>
+      <section id={searchId} aria-labelledby={`${searchId}-title`} hidden={current.panel !== "search"}>
+        <h2 id={`${searchId}-title`}>Busca</h2>
+        <label htmlFor={inputId}>Buscar alimento</label>
+        <input id={inputId} ref={input} type="text" value={current.query}
+          onChange={event => setView({ ...current, query: event.currentTarget.value, focusSearch: false })} />
+      </section>
+    </>
+  );
+}
