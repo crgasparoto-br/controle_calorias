@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { FOOD_CONTRACT_LIMITS } from "../contracts";
-import { diagnoseFoodMaterialPendingIncrements, diagnoseFoodMaterialUnquantifiedIncrements, type GovernedLexiconEntry } from "../linguisticComprehension";
+import { diagnoseFoodMaterialClarificationEvidence, diagnoseFoodMaterialPendingIncrements, diagnoseFoodMaterialUnquantifiedIncrements, type GovernedLexiconEntry } from "../linguisticComprehension";
 import { parseFoodMaterialObservationBatch, type FoodMaterialObservation } from "../schemas";
-import { comparePublicTextTranscriptPreservation, compareSealedMaterialProof, compareSealedUnquantifiedMaterialProof, compareSealedUnquantifiedMaterialProofWithPlan, compareSealedUnquantifiedMaterialPairs, prepareMaterialProofInputs, prepareUnquantifiedMaterialProofInputs, preflightUnquantifiedMaterialProofReference } from "./semanticConservation1341.material-proof.test.support";
+import { comparePublicClarificationProof, comparePublicTextTranscriptPreservation, compareSealedMaterialProof, compareSealedUnquantifiedMaterialProof, compareSealedUnquantifiedMaterialProofWithPlan, compareSealedUnquantifiedMaterialPairs, prepareMaterialProofInputs, prepareUnquantifiedMaterialProofInputs, preflightUnquantifiedMaterialProofReference } from "./semanticConservation1341.material-proof.test.support";
 
 const ref = {
   studyId: "b".repeat(32), parserSha: "c".repeat(40), comparatorSha: "d".repeat(40),
@@ -1440,5 +1440,71 @@ describe("sealed equivalence of public text and synthetic transcript", () => {
     const wrong = comparePublicTextTranscriptPreservation(seal(rows, equallyWrong, labels, profile, []), bind());
     expect(wrong.totals).toMatchObject({ verified: 2, mismatch: 2 });
     expect(wrong.crossModalPreservation?.result).toBe("member-unproved");
+  });
+});
+
+describe.each(["text", "audio_transcript"] as const)("public R4 whole-food contrast: %s", modality => {
+  it("proves only the independent sibling's new volume, with anchors on both sides", async () => {
+    const quantities = [500, 750] as const;
+    const measured = "crepe com 2 g de mel";
+    const lexicalAtUtc = "2026-12-01T00:00:00.000Z";
+    const rows = quantities.map((value, i) => ({
+      ...input(i + 1, measured + "; " + value + " ml de leite", modality),
+      split: "calibration",
+    }));
+    const labels = rows.map(({ id, text }, i) => {
+      const value = quantities[i];
+      const measure = value + " ml";
+      return { id, clarification: [], facts: [
+        { kind: "ingredient-measured", scope: at(text, measured),
+          owner: { name: at(text, "crepe"), nameHint: "crepe", whole: { status: "absent" } },
+          ingredient: at(text, "mel"), amount: { value: 2, unit: "g", measure: at(text, "2 g") } },
+        { kind: "independent-sibling", scope: at(text, measure + " de leite"),
+          owner: { name: at(text, "leite"), nameHint: "leite", whole: {
+            status: "exact", value, unit: "ml", measure: at(text, measure), serving: at(text, measure + " de"),
+          } } },
+      ] };
+    });
+    // The projection pairs reference occurrences, not positions in parser output.
+    const policy = { aligned: [[0, 0], [1, 1]] as [number, number][], wholeQuantityAt: 1 };
+    const outputs = await Promise.all(rows.map(async ({ id, text }) => {
+      const result = await diagnoseFoodMaterialClarificationEvidence({
+        rawText: text, modality, sourceRef: "c1b:" + id, locale: "pt-BR", ownerUserId: null,
+        lexiconRevision: ref.lexiconRevision, now: new Date(lexicalAtUtc),
+      }, { load: async () => [] });
+      if (!result.ok) throw new Error("public R4 capture did not resolve both ordinary observations");
+      return { id, result };
+    }));
+    const packetFor = (capture = outputs) => {
+      const packet = seal(rows, capture, labels, { profile: "r4-clarification-public-proof-v1", lexicalAtUtc }, []);
+      const receipt = json({ ...JSON.parse(packet.receipt.toString()), lexicalAtUtc });
+      return { ...packet, receipt, pinnedReceiptSha256: digest(receipt), expectedLexicalAtUtc: lexicalAtUtc };
+    };
+    const packet = packetFor();
+    const report = comparePublicClarificationProof(packet, policy);
+    expect(report.material).toEqual({ verified: 4, missing: 0, mismatch: 0, duplicate: 0, extra: 0, abstained: 0 });
+    expect(report.wholeQuantityContrast).toEqual({ scope: "public-whole-quantity-diagnostic", modality, result: "pass" });
+    expect(report).not.toHaveProperty("pairFamilyStrata");
+    expect(comparePublicClarificationProof(packet)).not.toHaveProperty("wholeQuantityContrast");
+
+    packet.readLabels.mockClear();
+    expect(() => comparePublicClarificationProof(packet, { ...policy, aligned: [[0, 0], [1, 0]] }))
+      .toThrow("public-whole-contrast-identity");
+    expect(packet.readLabels).not.toHaveBeenCalled();
+    expect(comparePublicClarificationProof(packet, { ...policy, wholeQuantityAt: 0 }).wholeQuantityContrast?.result)
+      .toBe("reference-invalid");
+
+    for (const fault of ["stale-quantity", "wrong-unit", "wrong-anchor", "lost-sibling"] as const) {
+      const mutant = structuredClone(outputs);
+      const ordinary = mutant[1].result.observations;
+      const milk = ordinary.find(row => row.identityHints.foodName === "leite")!;
+      const amount = milk.evidence.find(evidence => evidence.field === "quantity.value")!;
+      if (fault === "lost-sibling") ordinary.splice(ordinary.indexOf(milk), 1);
+      else if (fault === "stale-quantity") milk.quantityHints.value = amount.value = quantities[0];
+      else if (fault === "wrong-unit") milk.quantityHints.unit = amount.unit = "g";
+      else amount.anchor.span = at(rows[1].text, "leite");
+      expect(comparePublicClarificationProof(packetFor(mutant), policy).wholeQuantityContrast?.result)
+        .toBe("member-unproved");
+    }
   });
 });

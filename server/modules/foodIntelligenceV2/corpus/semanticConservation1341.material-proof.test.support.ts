@@ -1390,13 +1390,39 @@ export function verifyPublicClarificationCapture(
   return { manifest, receipt, capture, inputs, lexicon };
 }
 
+const publicWholeContrastShape = alignedPair.pick({ aligned: true }).extend({
+  wholeQuantityAt: factIndex,
+});
+type PublicWholeContrast = z.infer<typeof publicWholeContrastShape>;
+
+function publicWholeContrastFor(
+  supplied: PublicWholeContrast, inputs: ReadonlyMap<string, Input>,
+) {
+  const parsed = publicWholeContrastShape.safeParse(supplied);
+  if (!parsed.success) return fail("public-whole-contrast-shape");
+  const { aligned, wholeQuantityAt } = parsed.data;
+  const [left, right] = inputs.values();
+  if (inputs.size !== 2 || !left || !right || left.modality !== right.modality ||
+      left.semanticGroup !== right.semanticGroup || aligned.length < 2 ||
+      wholeQuantityAt >= aligned.length ||
+      ([0, 1] as const).some(side => new Set(aligned.map(pair => pair[side])).size !== aligned.length ||
+        aligned.some(pair => pair[side] >= aligned.length))) return fail("public-whole-contrast-identity");
+  return { aligned, wholeQuantityAt, left, right };
+}
+
 /** Public-only diagnostics reusing the material proof tally. A legitimate
  * packet with missing semantic content is scored after the labels are read,
  * not misclassified as transport tampering or adequate coverage. */
 export function comparePublicClarificationProof(
   config: SealedMaterialProof & { expectedLexicalAtUtc: string },
+  wholeContrast?: PublicWholeContrast,
 ) {
   const { manifest, inputs, capture, lexicon } = verifyPublicClarificationCapture(config);
+  // Public fixtures declare correspondence in pinned input order before capture.
+  // No changes to reserved alignment/plan formats or family gates.
+  const contrast = wholeContrast === undefined ? undefined : publicWholeContrastFor(wholeContrast, inputs);
+  const proved = new Map<string, Map<Fact, ProofObservation>>();
+  const incomplete = new Set<string>();
   const bytes = config.readLabels();
   pin(bytes, manifest.labelsSha256, "labels");
   const gold = index(decode(bytes, clarificationLabelsSchema, "labels").rows, "labels", inputs);
@@ -1409,9 +1435,19 @@ export function comparePublicClarificationProof(
     const label = gold.get(id)!;
     reference(input, label.facts, lexicon.roles, successor);
     const { ordinary, pending } = capture.get(id)!;
+    const matches = new Map<Fact, ProofObservation>();
+    if (contrast) {
+      proved.set(id, matches);
+      // This contrast concerns only ordinary observations; a pending or
+      // separately declared clarification cannot count as a proved member.
+      if (pending.length || label.clarification.length) incomplete.add(id);
+    }
     tally(input, label.facts, {
       rows: ordinary, omissions: pending.map(child => ({ scope: child.surfaceSpan.span!, child })),
-    }, (_role, event) => { material[event]++; });
+    }, (_role, event) => {
+      material[event]++;
+      if (contrast && event !== "verified") incomplete.add(id);
+    }, contrast ? (fact, observation) => matches.set(fact, observation) : undefined);
     const affected = new Map(pending.map(row => [key(row.surfaceSpan.span!), row]));
     const eligibleScopes = new Set<string>();
     for (const want of label.clarification) {
@@ -1471,5 +1507,26 @@ export function comparePublicClarificationProof(
       if (!eligibleScopes.has(scope) && row.clarificationEvidence !== null) clarification.unexpected++;
     }
   }
-  return { authority: "public-diagnostic-only", material, clarification } as const;
+  const wholeQuantityContrast = contrast ? (() => {
+    const { aligned, wholeQuantityAt, left, right } = contrast;
+    const leftFacts = gold.get(left.id)!.facts, rightFacts = gold.get(right.id)!.facts;
+    const [i, j] = aligned[wholeQuantityAt];
+    const a = leftFacts[i], b = rightFacts[j];
+    const comparable = aligned.length === leftFacts.length && aligned.length === rightFacts.length &&
+      aligned.every(([l, r]) => leftFacts[l]?.kind === rightFacts[r]?.kind) &&
+      a?.kind === "independent-sibling" && b?.kind === "independent-sibling" &&
+      a.owner.whole.status === "exact" && b.owner.whole.status === "exact" &&
+      a.owner.whole.unit === b.owner.whole.unit && a.owner.whole.value !== b.owner.whole.value;
+    return {
+      scope: "public-whole-quantity-diagnostic",
+      modality: left.modality,
+      result: comparable ? evaluateMaterialPair(
+        provedPairMember(0, left.id, left, leftFacts, aligned, proved, incomplete),
+        provedPairMember(1, right.id, right, rightFacts, aligned, proved, incomplete),
+        { relation: "change", occurrence: String(wholeQuantityAt), field: "whole" },
+      ) : "reference-invalid",
+    } as const;
+  })() : undefined;
+  return { authority: "public-diagnostic-only", material, clarification,
+    ...(wholeQuantityContrast ? { wholeQuantityContrast } : {}) } as const;
 }
