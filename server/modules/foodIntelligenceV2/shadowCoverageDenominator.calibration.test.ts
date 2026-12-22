@@ -225,16 +225,17 @@ describe("#1311: tempo de chegada no replay sintético", () => {
         dispositionsThrough === null || dispositionsThrough < cutoff) {
       return { replay, stoppedBeforeComparison: null, unexplained: null };
     }
-    const ids = new Set(ledger.map(row => row.traceId));
-    const visible = new Set(arrivals.filter(row => row.observedAt <= cutoff).map(row => row.event.traceId));
+    const ids = new Set(ledger.map(row => row.traceId.toLowerCase()));
+    const visible = new Set(arrivals.filter(row => row.observedAt <= cutoff).map(row => row.event.traceId.toLowerCase()));
     const seen = new Set<string>();
     let stoppedBeforeComparison = 0;
     for (const row of dispositions.filter(row => row.observedAt <= cutoff)) {
-      if (!ids.has(row.traceId) || seen.has(row.traceId) ||
-          (row.outcome === "completed-with-event") !== visible.has(row.traceId)) {
+      const traceId = row.traceId.toLowerCase();
+      if (!ids.has(traceId) || seen.has(traceId) ||
+          (row.outcome === "completed-with-event") !== visible.has(traceId)) {
         throw new TypeError("inconsistent-synthetic-rollback-disposition");
       }
-      seen.add(row.traceId);
+      seen.add(traceId);
       if (row.outcome === "stopped-before-comparison") stoppedBeforeComparison++;
     }
     return { replay, stoppedBeforeComparison, unexplained: replay.unobservedAtCutoff - stoppedBeforeComparison };
@@ -262,6 +263,21 @@ describe("#1311: tempo de chegada no replay sintético", () => {
     expect(result.replay.counts?.total).toEqual({ eligible: 1, observed: 1, compared: 1 });
     expect(result.replay.baseline).toEqual(viewAt([row], arrivals, 100, 100, 100).baseline);
     expect(result).toMatchObject({ stoppedBeforeComparison: 0, unexplained: 0 });
+  });
+
+  it("reconciles mixed-case UUIDs and rejects inconsistent rollback dispositions", () => {
+    const row = attempt(306);
+    const event = emit(row);
+    const arrivals = [{ observedAt: 100, event: { ...event, traceId: event.traceId.toUpperCase() } }];
+    const completed = { observedAt: 100, traceId: row.traceId, outcome: "completed-with-event" as const };
+    expect(explainRollbackAt([row], arrivals, [completed], 100, 100, 100, 100))
+      .toMatchObject({ stoppedBeforeComparison: 0, unexplained: 0 });
+    const stopped = { ...completed, outcome: "stopped-before-comparison" as const };
+    expect(() => explainRollbackAt([row], arrivals, [stopped], 100, 100, 100, 100))
+      .toThrow(/inconsistent-synthetic/);
+    const duplicate = { ...completed, traceId: completed.traceId.toUpperCase() };
+    expect(() => explainRollbackAt([row], arrivals, [completed, duplicate], 100, 100, 100, 100))
+      .toThrow(/inconsistent-synthetic/);
   });
 
   it("keeps incomplete sources unknown and rejects a disposition outside the known cut", () => {
