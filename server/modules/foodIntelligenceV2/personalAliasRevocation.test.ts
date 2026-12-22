@@ -504,14 +504,17 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     const normalizedAlias = normalizeFoodName(command.alias);
     const failure = new Error("fixture: fail between alias and evidence write");
 
-    async function freezeSyntheticProof(now: number) {
+    async function freezeSyntheticProof(now: number, evidenceRemainderMs = 0) {
       await pool.query(`CREATE TABLE IF NOT EXISTS ${fixtureProofTable} (
         holder INT NOT NULL, request_key VARBINARY(128) NOT NULL, full_alias VARBINARY(512) NOT NULL,
         normalized_alias VARBINARY(512) NOT NULL, variant_id INT NOT NULL, variant_revision BINARY(64) NOT NULL,
         confirmed_ms BIGINT NOT NULL, valid_until_ms BIGINT NOT NULL, evidence_until_ms BIGINT NOT NULL,
         PRIMARY KEY(holder, request_key)
       )`);
-      const timestamps = {confirmedAtMs: now - 1000, validUntilMs: now + 60_000, evidenceUntilMs: now + 120_000};
+      const timestamps = {
+        confirmedAtMs: now - 1000, validUntilMs: now + 60_000,
+        evidenceUntilMs: Math.floor(now / 1000) * 1000 + 120_000 + evidenceRemainderMs,
+      };
       await pool.execute(`INSERT INTO ${fixtureProofTable} VALUES (?,?,?,?,?,?,?,?,?)`,
         [owner, command.requestKey, command.alias, normalizedAlias, variantId, variantRevision,
           timestamps.confirmedAtMs, timestamps.validUntilMs, timestamps.evidenceUntilMs]);
@@ -566,7 +569,7 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
                     target.variantId !== approved.variantId || target.variantRevision !== approved.variantRevision) return null;
                 const now = Date.now();
                 return { ...target, purpose: "first_private_alias", confirmedAtMs: now - 1000,
-                  validUntilMs: now + 60_000, evidenceUntilMs: now + 120_000 };
+                  validUntilMs: now + 60_000, evidenceUntilMs: Math.floor(now / 1000) * 1000 + 120_000 };
               },
               async isEligibleVariant(id, revision) {
                 if (id !== variantId || revision !== variantRevision) return false;
@@ -707,6 +710,20 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     } finally {
       await Promise.all([writer.end(), reader.end()]);
     }
+  });
+
+  it("reverte alias e não emite evidência ou recibo se o prazo de retenção não cabe em segundos", async () => {
+    const f = await firstAliasFixture("fractional-retention-refusal");
+    const fixedClock = Math.floor(Date.now() / 1000) * 1000;
+    const proof = await f.freezeSyntheticProof(fixedClock, 750);
+    expect(proof.evidenceUntilMs % 1000).toBe(750);
+    const before = await f.rows();
+    expect(before.aliases).toEqual([]);
+    expect(before.operations).toBe(0);
+    await expect(f.service({ fixedClock })(f.command)).rejects.toThrow("unrepresentable evidence retention");
+    // The rejecting transaction destroys its checkout. Observe through a
+    // different pool checkout and preserve any pre-existing seed evidence.
+    expect(await f.rows()).toStrictEqual(before);
   });
 
   it("recusa vínculo existente sem alias do titular sem criar evento ou recibo", async () => {
