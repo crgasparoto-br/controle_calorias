@@ -148,14 +148,36 @@ async function resolveRestartFixture(alias: string, userId: number) {
   };
 }
 
+async function resolveRestartText(alias: string, userId: number, now: Date) {
+  const snapshot = await readGovernedLinguisticLexicon({ locale: "pt-BR", ownerUserId: userId, now });
+  const items = await comprehendFoodLanguage({
+    rawText: "65 gramas de " + alias, modality: "text", sourceRef: "fixture:alias-restart-text",
+    ownerUserId: userId, lexiconRevision: snapshot.revision, locale: "pt-BR", now,
+  }, governedLinguisticLexiconStore);
+  expect(items).toHaveLength(1);
+  expect(items[0]).toMatchObject({
+    identityHints: { foodName: alias }, quantityHints: { value: 65, unit: "g" },
+  });
+  const result = await resolveFoodObservation(items[0]!, {
+    userId, traceId: "fixture:alias-restart-text", knowledgeRevision: "fixture:fixed-catalog",
+    policyVersion: "fixture:policy", resolverVersion: "fixture:resolver", now,
+  }, createFoodV2KnowledgeRepository());
+  return {
+    revision: snapshot.revision, action: result.nextAction, variantId: result.identity.variantId,
+    grams: result.quantity.grams, calories: result.nutrition.consumed?.calories ?? null,
+  };
+}
+
 describe.runIf(restartReader)(restartReaderTitle, () => {
   it("uses a real resolver with no previous decision", async () => {
     if (!databaseUrl || process.env.DATABASE_URL) throw new Error("Invalid isolated reader environment");
     const holder = Number(process.env.FOOD_V2_ALIAS_FIXTURE_HOLDER);
     const other = Number(process.env.FOOD_V2_ALIAS_FIXTURE_OTHER);
     const outputDir = process.env.FOOD_V2_ALIAS_FIXTURE_DIRECTORY;
+    const nowMs = Number(process.env.FOOD_V2_ALIAS_FIXTURE_LANGUAGE_CLOCK);
     if (!Number.isSafeInteger(holder) || holder <= 0 || !Number.isSafeInteger(other) ||
-        other <= 0 || holder === other || !outputDir) throw new Error("Invalid isolated reader input");
+        other <= 0 || holder === other || !outputDir || !Number.isSafeInteger(nowMs) ||
+        nowMs <= 0 || !Number.isFinite(new Date(nowMs).getTime())) throw new Error("Invalid isolated reader input");
     const pool = createPool({ uri: databaseUrl, connectionLimit: 1, timezone: "Z" });
     try {
       const [[session]] = await pool.query<RowDataPacket[]>("SELECT CONNECTION_ID() AS id");
@@ -163,8 +185,10 @@ describe.runIf(restartReader)(restartReaderTitle, () => {
       const alias = normalizeFoodName("Apelido inaugural process-restart");
       const own = await resolveRestartFixture(alias, holder);
       const foreign = await resolveRestartFixture(alias, other);
+      const ownText = await resolveRestartText(alias, holder, new Date(nowMs));
+      const foreignText = await resolveRestartText(alias, other, new Date(nowMs));
       writeFileSync(join(outputDir, "result.json"), JSON.stringify({
-        pid: process.pid, session: String(session.id), own, foreign,
+        pid: process.pid, session: String(session.id), own, foreign, ownText, foreignText,
       }), { flag: "wx", mode: 0o600 });
     } finally { await pool.end(); }
   });
@@ -999,16 +1023,22 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
 
   it("reconcilia aquisição e revogação do alias em novos processos sem vazar para outro titular", async () => {
     const f = await firstAliasFixture("process-restart");
+    const fixedClock = Math.floor(Date.now() / 1_000) * 1_000;
+    const now = new Date(fixedClock + 1_000);
+    await f.freezeSyntheticProof(fixedClock);
     const before = await onFreshDatabaseSession(async () => ({
       own: await resolveRestartFixture(f.normalizedAlias, owner),
       foreign: await resolveRestartFixture(f.normalizedAlias, other),
+      ownText: await resolveRestartText(f.normalizedAlias, owner, now),
+      foreignText: await resolveRestartText(f.normalizedAlias, other, now),
     }));
     for (const result of Object.values(before.result)) {
       expect(result.action).not.toBe("propose");
       expect(result).toMatchObject({variantId: null, calories: null});
     }
-    const created = await f.service()(f.command);
+    const created = await f.service({ fixedClock })(f.command);
     if (created.kind !== "created") throw new Error("fixture: missing committed acquisition");
+    expect(created.receipt.variantId).toBe(f.command.variantId);
     const stored = await f.rows();
     expect(stored).toMatchObject({aliases: [{id: created.receipt.aliasId, status: "active", current_slot: 1}], operations: 1});
 
@@ -1026,6 +1056,7 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
             FOOD_V2_REVOCATION_TEST_DB: databaseUrl!, FOOD_V2_ALIAS_FIXTURE_READER: "1",
             FOOD_V2_ALIAS_FIXTURE_HOLDER: String(owner), FOOD_V2_ALIAS_FIXTURE_OTHER: String(other),
             FOOD_V2_ALIAS_FIXTURE_DIRECTORY: exchange,
+            FOOD_V2_ALIAS_FIXTURE_LANGUAGE_CLOCK: String(now.getTime()),
           },
           encoding: "utf8", timeout: 30_000, maxBuffer: 256 * 1024,
         });
@@ -1046,6 +1077,11 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     });
     expect(after.foreign.action).not.toBe("propose");
     expect(after.foreign).toMatchObject({variantId: null, calories: null});
+    expect(after.ownText).toEqual({
+      revision: before.result.ownText.revision, action: "propose",
+      variantId: f.command.variantId, grams: 65, calories: 65,
+    });
+    expect(after.foreignText).toEqual(before.result.foreignText);
     expect(await f.rows()).toEqual(stored);
 
     expect(await f.revoker(created.receipt, db)({
@@ -1063,6 +1099,8 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
       expect(result.action).not.toBe("propose");
       expect(result).toMatchObject({variantId: null, calories: null});
     }
+    expect(retired.ownText).toEqual(before.result.ownText);
+    expect(retired.foreignText).toEqual(before.result.foreignText);
     expect(await f.rows()).toEqual(revoked);
   }, 75_000);
 
