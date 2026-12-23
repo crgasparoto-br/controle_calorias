@@ -1530,3 +1530,16 @@ export function comparePublicClarificationProof(
   return { authority: "public-diagnostic-only", material, clarification,
     ...(wholeQuantityContrast ? { wholeQuantityContrast } : {}) } as const;
 }
+
+/** Shared test-only primitives for a distinct, individually authored profile. No
+ * existing profile, validator, producer or caller changes behavior. */
+export const individualMaterialProofPrimitives = {
+  manifestSchema, receiptSchema, outputsSchema, labelsSchema, lexicalUtc, lexicalRow,
+  verifyInputBytes, verifyReceiptBytes, pin, decode, index, sourceRef, key, same,
+  inside, literal, realSpan, scopeOf, verifyCaptureProvenance, absentQuantity,
+  nominalAtoms, nominalAuthority, spelling, uniqueNominalRole, lexicalRolesFor,
+  exactWrittenAmount, exactQualifiedSpoon, ownerProof, owner, span, fact, recognizedUnit, provesFact, proof, counts, fail,
+};
+export type IndividualMaterialInput = Input;
+export type IndividualMaterialFact = Fact;
+export type IndividualMaterialSpan = Span;
