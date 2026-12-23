@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { getTableName, type Table } from "drizzle-orm";
+import { createDrizzleAccountRepository } from "./accountRepository";
 import { getTableConfig } from "drizzle-orm/mysql-core";
 import {
   users,
@@ -42,5 +44,79 @@ describe("cascade de exclusão de conta cobre as tabelas do WhatsApp (issue #767
 
     expect(messageFk).toBeDefined();
     expect(messageFk?.onDelete).toBe("cascade");
+  });
+});
+
+describe("purgeUserData: fronteira transacional da exclusão", () => {
+  const first = [
+    "delete:mealItems", "delete:mealMedia", "delete:mealInferences",
+    "delete:inferenceLogs", "delete:foodFavorites", "delete:mealFavorites",
+    "delete:habitMemories", "delete:dailySummaries", "delete:exercises",
+    "delete:waterLogs", "delete:waterGoals", "delete:weightEntries",
+    "delete:userPreferences", "delete:userRestrictions", "delete:userBadges",
+    "delete:userGamificationSettings", "delete:whatsappConnections",
+    "delete:billingEntitlements", "update:foodCatalog", "update:appSecrets",
+    "delete:userProfiles", "delete:meals", "delete:users",
+  ];
+  function stub(lastDeleteError?: Error | undefined) {
+    type Provider = Parameters<typeof createDrizzleAccountRepository>[0]["getDb"];
+    type Db = NonNullable<Awaited<ReturnType<Provider>>>;
+    type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+    const pending: string[] = [];
+    const committed: string[] = [];
+    const outside = vi.fn(() => { throw new Error("fora da transação"); });
+    let rollbacks = 0;
+    const read = vi.fn(() => ({
+      from: vi.fn(() => ({
+        where: vi.fn(() => ({ getSQL: () => { throw new Error("stub da subconsulta"); } })),
+      })),
+    }));
+    const observe = (operation: string, table: Table) => {
+      const key = operation + ":" + getTableName(table);
+      pending.push(key);
+      if (key === "delete:users" && lastDeleteError) throw lastDeleteError;
+      return [{ affectedRows: 1 }];
+    };
+    const tx = {
+      select: read,
+      delete: vi.fn((table: Table) => ({ where: async () => observe("delete", table) })),
+      update: vi.fn((table: Table) => ({
+        set: () => ({ where: async () => observe("update", table) }),
+      })),
+    };
+    const transaction: Db["transaction"] = async (run) => {
+      try {
+        const value = await run(tx as unknown as Tx);
+        committed.push(...pending.splice(0));
+        return value;
+      } catch (error) {
+        rollbacks += 1;
+        pending.length = 0;
+        throw error;
+      }
+    };
+    const wrapped = vi.fn(transaction);
+    const db = { transaction: wrapped as Db["transaction"], select: outside, delete: outside, update: outside };
+    return { repository: createDrizzleAccountRepository({ getDb: async () => db }), wrapped,
+      pending, committed, read, outside, rollbacks: () => rollbacks };
+  }
+  it("usa somente uma transação e preserva os comandos de billing e WhatsApp", async () => {
+    const m = stub();
+    await m.repository.purgeUserData(41);
+    expect(m.wrapped).toHaveBeenCalledTimes(1);
+    expect(m.read).toHaveBeenCalledTimes(1);
+    expect(m.outside).not.toHaveBeenCalled();
+    expect(m.committed).toEqual(first);
+    expect(m.rollbacks()).toBe(0);
+  });
+  it("propaga a falha no último delete e não confirma alterações anteriores", async () => {
+    const error = new Error("FK impede exclusão de users");
+    const m = stub(error);
+    await expect(m.repository.purgeUserData(41)).rejects.toBe(error);
+    expect(m.outside).not.toHaveBeenCalled();
+    expect(m.wrapped).toHaveBeenCalledTimes(1);
+    expect(m.rollbacks()).toBe(1);
+    expect(m.committed).toEqual([]);
+    expect(m.pending).toEqual([]);
   });
 });

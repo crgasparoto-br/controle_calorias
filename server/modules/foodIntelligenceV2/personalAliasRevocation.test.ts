@@ -15,6 +15,7 @@ import { normalizeFoodName } from "../../../scripts/import-foods/normalize_food_
 import { createFirstPrivateAlias, type CreationReceipt } from "./personalAliasAcquisition";
 import { withPersonalAliasTiDB } from "./personalAliasAcquisitionTiDB";
 import { getDb } from "../../db";
+import { createDrizzleAccountRepository } from "../../repositories/accountRepository";
 import { buildFoodObservationFixture } from "./fixtures";
 import { comprehendFoodLanguage } from "./linguisticComprehension";
 import { governedLinguisticLexiconStore, readGovernedLinguisticLexicon } from "./linguisticLexiconRepository";
@@ -1335,4 +1336,89 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     expect(written.evidence).toBe(baseline.evidence+1);
   });
 
+  it("reverte toda a exclusão quando uma evidência V2 impede a remoção da conta", async () => {
+    const seed = "ci-purge-" + process.pid + "-" + Date.now();
+    const a = await insert("INSERT INTO users (openId) VALUES (?)", [seed + "-a"]);
+    const b = await insert("INSERT INTO users (openId) VALUES (?)", [seed + "-b"]);
+    const mealA = await insert("INSERT INTO meals (userId, mealLabel) VALUES (?, ?)", [a, seed]);
+    const mealB = await insert("INSERT INTO meals (userId, mealLabel) VALUES (?, ?)", [b, seed]);
+    const addItem = (mealId: number) => insert(
+      "INSERT INTO mealItems (mealId,foodName,canonicalName,portionText,calories,protein,carbs,fat) VALUES (?, ?, ?, '1g', 1, 0, 0, 0)",
+      [mealId, seed, seed],
+    );
+    const itemA = await addItem(mealA);
+    const itemB = await addItem(mealB);
+    const secretA = await insert(
+      "INSERT INTO appSecrets (secretKey,valueEncrypted,updatedByUserId) VALUES (?, 'synthetic-fixture-not-a-secret', ?)",
+      [seed + "-attribution", a],
+    );
+    const sponsored = seed + "-sponsored";
+    const unaffected = seed + "-unaffected";
+    await pool.execute(
+      "INSERT INTO billingEntitlements (id,beneficiaryUserId,sponsorUserId,sourceType,sourceId,entitlementsJson) VALUES (?, ?, ?, 'admin_override', ?, '{}'), (?, ?, NULL, 'admin_override', ?, '{}')",
+      [sponsored, b, a, sponsored, unaffected, b, unaffected],
+    );
+    const userCatalog = await insert(
+      "INSERT INTO foodCatalog (slug,name,servingLabel,gramsPerServing,calories,protein,carbs,fat,createdByUserId) VALUES (?, ?, '1g', 1, 1, 0, 0, 0, ?)",
+      [seed + "-attributed", seed, a],
+    );
+    const globalCatalog = await insert(
+      "INSERT INTO foodCatalog (slug,name,servingLabel,gramsPerServing,calories,protein,carbs,fat) VALUES (?, ?, '1g', 1, 1, 0, 0, 0)",
+      [seed + "-global", seed],
+    );
+    const q = async (holder: number, suffix: string) => insert(
+      "INSERT INTO whatsappPendingOperations (userId,type,target,dedupeKey,origin,expiresAt) VALUES (?, 'ci-purge', '{}', ?, 'fixture', DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 1 DAY))",
+      [holder, seed + suffix],
+    );
+    const waA = await q(a, "wa-a");
+    const waB = await q(b, "wa-b");
+    async function evidence(holder: number | null, suffix: string) {
+      return insert(
+        "INSERT INTO food_evidence (subject_key,evidence_type,owner_user_id,content_hash,payload_json,retention_until) VALUES (?, 'user_correction', ?, ?, '{}', DATE_ADD(CURRENT_TIMESTAMP, INTERVAL 1 DAY))",
+        [seed + suffix, holder, digest(seed + suffix)],
+      );
+    }
+    const evA = await evidence(a, "-ev-a");
+    const evB = await evidence(b, "-ev-b");
+    const evG = await evidence(null, "-ev-g");
+    async function state() {
+      // Separate connection, and no mocks, so a read your own writes in the
+      // deletion transaction cannot masquerade as commit / rollback.
+      const cold = createPool({ uri: databaseUrl!, connectionLimit: 1, timezone: "Z" });
+      try {
+        return await Promise.all([
+          cold.execute<RowDataPacket[]>("SELECT id FROM users WHERE id IN (?,?) ORDER BY id", [a,b]),
+          cold.execute<RowDataPacket[]>("SELECT id,userId FROM meals WHERE id IN (?,?) ORDER BY id", [mealA,mealB]),
+          cold.execute<RowDataPacket[]>("SELECT id,createdByUserId,slug FROM foodCatalog WHERE id IN (?,?) ORDER BY id", [userCatalog,globalCatalog]),
+          cold.execute<RowDataPacket[]>("SELECT id,userId FROM whatsappPendingOperations WHERE id IN (?,?) ORDER BY id", [waA,waB]),
+          cold.execute<RowDataPacket[]>("SELECT id,owner_user_id,content_hash FROM food_evidence WHERE id IN (?,?,?) ORDER BY id", [evA,evB,evG]),
+          cold.execute<RowDataPacket[]>("SELECT id,mealId FROM mealItems WHERE id IN (?,?) ORDER BY id", [itemA,itemB]),
+          cold.execute<RowDataPacket[]>("SELECT id,updatedByUserId FROM appSecrets WHERE id=?", [secretA]),
+          cold.execute<RowDataPacket[]>("SELECT id,beneficiaryUserId,sponsorUserId FROM billingEntitlements WHERE id IN (?,?) ORDER BY id", [sponsored,unaffected]),
+        ]).then(results => results.map(([rows]) => rows));
+      } finally { await cold.end(); }
+    }
+    const repo = createDrizzleAccountRepository({ getDb: async () => db });
+    const before = await state();
+    expect(before.map(rows => rows.length)).toEqual([2,2,2,2,3,2,1,2]);
+    await expect(repo.purgeUserData(a)).rejects.toMatchObject({
+      query: expect.stringMatching(/delete from `users`/i), cause: { errno: 1451 },
+    });
+    expect(await state()).toEqual(before);
+
+    // Test fixture only: remove the blocker through SQL, not by changing
+    // production purge, then exercise the original success behavior.
+    await pool.execute("DELETE FROM food_evidence WHERE id=? AND owner_user_id=?", [evA,a]);
+    await repo.purgeUserData(a);
+    expect(await state()).toEqual([
+      before[0].filter(row => row.id !== a),
+      before[1].filter(row => row.id !== mealA),
+      before[2].map(row => row.id === userCatalog ? { ...row, createdByUserId: null } : row),
+      before[3].filter(row => row.id !== waA),
+      before[4].filter(row => row.id !== evA),
+      before[5].filter(row => row.id !== itemA),
+      before[6].map(row => row.id === secretA ? { ...row, updatedByUserId: null } : row),
+      before[7].filter(row => row.id !== sponsored),
+    ]);
+  });
 });

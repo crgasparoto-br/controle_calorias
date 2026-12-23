@@ -119,6 +119,21 @@ describe("privacy service", () => {
   });
 
   describe("requestUserAccountDeletion", () => {
+    it("não limpa memória nem confirma exclusão se o purge transacional rejeitar", async () => {
+      const failure = new Error("fixture: foreign-key restriction");
+      const purgeDatabaseUserData = vi.fn(async () => { throw failure; });
+      const purgeMemoryDomains = [vi.fn(), vi.fn()];
+      const service = createPrivacyService({
+        ...createDeps(),
+        getDb: async () => ({}),
+        purgeDatabaseUserData, purgeMemoryDomains,
+      });
+      await expect(service.requestUserAccountDeletion(41)).rejects.toBe(failure);
+      expect(purgeDatabaseUserData).toHaveBeenCalledOnce();
+      expect(purgeMemoryDomains[0]).not.toHaveBeenCalled();
+      expect(purgeMemoryDomains[1]).not.toHaveBeenCalled();
+    });
+
     it("purges database data and every registered memory domain when a database is configured", async () => {
       const purgeA = vi.fn();
       const purgeB = vi.fn();
