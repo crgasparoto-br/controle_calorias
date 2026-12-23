@@ -1,5 +1,5 @@
 import { eq, inArray } from "drizzle-orm";
-import type { MySql2Database } from "drizzle-orm/mysql2";
+import type { drizzle } from "drizzle-orm/mysql2";
 import { billingEntitlements } from "../../drizzle/billing-schema";
 import {
   appSecrets,
@@ -26,7 +26,7 @@ import {
   whatsappConnections,
 } from "../../drizzle/schema";
 
-type DbProvider = () => Promise<Pick<MySql2Database, "transaction"> | null>;
+type DbProvider = () => Promise<Pick<ReturnType<typeof drizzle>, "transaction"> | null>;
 
 export type AccountRepository = {
   purgeUserData(userId: number): Promise<void>;
