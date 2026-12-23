@@ -1016,3 +1016,39 @@ uma equivalência por duas saídas igualmente erradas.
 O resultado é separado dos pares da mesma modalidade e não entra em
 seus pisos ou contagens de famílias. Não avalia áudio, reconhecimento
 de fala, equivalência populacional, custódia ou estudo oficial A3.
+
+### Perfil individual adicional de avaliação A3 (test-only)
+
+A avaliação individual `a3-individual-material-proof-v1` é uma extensão
+isolada de suporte aos testes da #1341. A referência continua independente
+do produtor: declara fatos, donos, medidas, operadores, ingredientes e
+âncoras UTF-16 no texto original. O pré-voo valida a estrutura e as
+ocorrências, incluindo coberturas por âncoras atômicas, sem aceitar o
+escopo amplo como prova de materialidade, reutilizar uma quantidade para
+dois papéis ou cruzar donos. Formas escritas e decimais são expectativas
+autorais; a validação estrutural não comprova a correção semântica da
+referência nem sua autoria. O avaliador exige evidência da observação,
+valor, unidade, dono e vínculo; não infere quantidade nem proprietário
+para uma pendência. Âncoras nominais são conservadoras e nomes compostos
+exigem autoridade léxica exata e inequívoca; operandos nomeados sem prova
+tipada não são representáveis. Omissões, duplicidades, incompatibilidades, escopo
+ou afirmações adicionais não constituem sucesso de caso.
+
+Manifesto, relógio léxico, projeção, recibo e resultado têm vínculo exato;
+a projeção cega não inclui rótulos. O perfil rejeita referências não
+representáveis, inclusive formas sem prova tipada de material, e não as
+converte em casos aprovados. O formato do recibo deste perfil inclui o
+relógio fixado, portanto não é intercambiável com a rota de captura
+anterior. Os perfis R3/R4, parser, contratos produtivos, flags e
+persistência permanecem inalterados.
+
+Os testes públicos discriminam cobertura de âncoras, donos, quantidades
+e pendências, além da comparação de múltiplas afirmações em um wire
+sintético construído, que não demonstra capacidade do produtor de gerar
+tais afirmações. Não há acesso à coorte reservada nem evidência de
+representabilidade integral da coorte. O estudo prospectivo A3 individual
+continua condicionado ao pré-registro de suas quatro classes, custódia,
+validação oficial integral, aprovação da rota de captura e autorizações
+específicas antes da captura e antes da abertura da referência. AC5 e F34
+histórico permanecem separados; não se contabiliza pré-voo ou teste
+sintético como homologação A3 ou liberação da migração de canais.
