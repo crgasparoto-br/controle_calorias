@@ -577,6 +577,7 @@ export type MaterialSegmentSyntax = {
   materialOperator: boolean;
   continuation: boolean;
   withheldScope?: Span;
+  possibleLateVetoScope?: Span;
   pendingIncrement?: PendingIncrementCue;
   ambiguousCommaWritten?: WrittenClarificationPrefix;
 };
@@ -1073,6 +1074,10 @@ export function splitFoodSurface(
     material.push({ measure: found?.measure ?? null, negation,
       ...(affirmation && !found ? { affirmation } : {}),
       materialOperator: operators.length > 0 || blockHasNegation, continuation, withheldScope, pendingIncrement,
+      // Syntactic binding may still be vetoed by the governed lexicon. Keep
+      // the hard-bounded source scope for the opt-in polarity diagnostic.
+      ...(proveUnmeasuredAffirmation && found && block && !overBudgetParts.has(part)
+        ? { possibleLateVetoScope: { start: block.start, end: block.end } } : {}),
       ...(ambiguousCommaWritten?.writtenNominal ? { ambiguousCommaWritten } : {}) });
     if (remainder) {
       parts.push(remainder);

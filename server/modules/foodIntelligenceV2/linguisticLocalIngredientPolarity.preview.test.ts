@@ -147,6 +147,32 @@ describe("inactive local ingredient polarity without an inferred amount", () => 
     });
   }
 
+  for (const modality of ["text", "audio_transcript"] as const) {
+    it("retains the hard clause when a later exact lexical choice vetoes a measured constituent: " + modality, async () => {
+      const raw = "Café e crepe com 2 g de açúcar; banana";
+      const request = source(raw, modality);
+      const ambiguous = nominal("crepe com 2 g de açúcar", 50, { requiresClarification: true });
+      const entries = [...roles, ambiguous];
+      assert.equal(raw[30], ";");
+      // Independent semicolon is the only hard boundary; the lexical veto
+      // invalidates the proposed soft partition even with a real measure.
+      assertWholeAbstention(await inspectLocalIngredientPolarity(request, lexicon(entries)), 30);
+      const conflicting = [...roles, nominal(ambiguous.term, 51), nominal(ambiguous.term, 52)];
+      assertWholeAbstention(await inspectLocalIngredientPolarity(request, lexicon(conflicting)), 30);
+      const positive = await inspectLocalIngredientPolarity(request, lexicon());
+      assert(positive.ok);
+      assert.deepEqual(positive.observations.map(r => r.identityHints.foodName), ["cafe", "crepe", "banana"]);
+      const measured = positive.observations[1].materialClaims[0];
+      assert(measured?.kind === "ingredient");
+      assert.deepEqual([measured.amount?.value, measured.amount?.unit], [2, "g"]);
+      // Prior material profile intentionally keeps its historical partition.
+      const prior = await comprehendFoodMaterialLanguage(request, lexicon(entries));
+      assert(!prior.ok && prior.reason === "unproven-material");
+      assert.deepEqual(prior.affected.map(r => offsets(r.surfaceSpan.span)), [[7, 30]]);
+      assert.deepEqual(prior.observations.map(r => r.identityHints.foodName), ["cafe", "banana"]);
+    });
+  }
+
   for (const [raw, end] of [
     ["Café e crepe com açúcar; banana", 23],
     ["Café com açúcar e leite; banana", 23],

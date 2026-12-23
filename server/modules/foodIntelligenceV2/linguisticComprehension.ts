@@ -242,6 +242,7 @@ type MaterialProjection = {
   facts: Map<string, ExplicitIngredientMeasure | ExplicitIngredientNegation | ExplicitIngredientAffirmation | null>;
   proveUnmeasuredAffirmation?: true;
   withheld: Map<number, AffectedMaterial>;
+  lateVetoes?: Map<number, AffectedMaterial>;
   pendingIncrements?: Map<string, PendingIncrementCue>;
   pendingIncrementMode?: PendingIncrementMode;
   affectedWritten?: Map<string, WrittenAffectedMeasure>;
@@ -703,6 +704,16 @@ export async function comprehendFoodLanguage(
           }
         }
       }
+      const lateScope = segmentSyntax.possibleLateVetoScope;
+      if (material.lateVetoes && lateScope && (exactChoice.selected || exactChoice.competing.length) &&
+          !material.facts.has(observation.observationId) && !material.lateVetoes.has(lateScope.start)) {
+        // An exact governed lexical hypothesis vetoes the syntactic
+        // constituent, so no soft-split sibling in this hard clause is proven.
+        material.lateVetoes.set(lateScope.start, {
+          observationId: observation.observationId,
+          surfaceSpan: anchor(request.sourceRef, lateScope),
+        });
+      }
       // An unresolved clause does not end scope: otherwise a second conjoined
       // unknown would leak as an independent food merely because the first abstained.
       const ambiguousSibling = previousIsMaterial && segmentSyntax.continuation;
@@ -926,6 +937,7 @@ async function collectFoodMaterialLanguage(
   }
   const material: MaterialProjection = {
     facts: new Map(), withheld: new Map(),
+    lateVetoes: proveUnmeasuredAffirmation ? new Map() : undefined,
     pendingIncrements: pending ? new Map() : undefined, pendingIncrementMode, affectedWritten,
     proveUnmeasuredAffirmation,
   };
@@ -935,8 +947,16 @@ async function collectFoodMaterialLanguage(
   if (base.some(item => item.modality !== modality)) {
     return { ok: false, reason: "invalid-material-observations" };
   }
-  const affected = [...material.withheld.values()];
+  const lateVetoes = [...(material.lateVetoes?.values() ?? [])];
+  const affected = [...material.withheld.values(), ...lateVetoes];
   const candidates = base.flatMap<FoodMaterialObservation>(observation => {
+    const span = observation.surfaceSpan.span;
+    // Only the opt-in diagnostic produces late vetoes; keep independent
+    // hard clauses intact and never expose a partial interpretation here.
+    if (span && lateVetoes.some(item => {
+      const scope = item.surfaceSpan.span;
+      return !!scope && span.start < scope.end && scope.start < span.end;
+    })) return [];
     const fact = material.facts.get(observation.observationId);
     if (fact === null) {
       const { observationId, surfaceSpan } = observation;
