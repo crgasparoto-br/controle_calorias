@@ -15,10 +15,44 @@ const searchSection = () => screen.queryByRole("region", { name: "Busca" });
 const searchInput = () => screen.getByRole("textbox", { name: "Buscar alimento" }) as HTMLInputElement;
 
 describe("Inactive diary shortcut interaction", () => {
+  it("shows a true empty result only after exhausting the source", () => {
+    const scope = {};
+    const select = vi.fn(() => null);
+    const { rerender } = render(
+      <RecentDiarySearchHandoffPreview port={{ scope, kind: "exhausted", shortcuts: [], select }} />,
+    );
+    expect(screen.getByRole("status").textContent).toContain("Nenhum atalho encontrado");
+    rerender(<RecentDiarySearchHandoffPreview port={{ scope, kind: "partial", shortcuts: [], select }} />);
+    expect(screen.getByRole("status").textContent).toContain("ainda incompleta");
+    rerender(<RecentDiarySearchHandoffPreview port={{ scope, kind: "scan-limit", shortcuts: [], select }} />);
+    expect(screen.getByRole("status").textContent).toContain("limite de busca");
+    expect(screen.queryByText(/Nenhum atalho encontrado/)).toBeNull();
+    expect(select).not.toHaveBeenCalled();
+  });
+
+  it("hides stale shortcuts when unavailable or loading without reporting an empty diary", () => {
+    const scope = {};
+    const select = vi.fn(() => old.query);
+    const { rerender } = render(
+      <RecentDiarySearchHandoffPreview port={{ scope, kind: "partial", shortcuts: [old], select }} />,
+    );
+    expect(screen.getByRole("button", { name: old.query })).toBeDefined();
+    expect(screen.getByRole("status").textContent).toContain("ainda incompleta");
+    rerender(<RecentDiarySearchHandoffPreview port={{ scope, kind: "unavailable" }} />);
+    expect(screen.getByRole("alert").textContent).toContain("Não foi possível consultar");
+    expect(screen.queryByRole("button", { name: old.query })).toBeNull();
+    rerender(<RecentDiarySearchHandoffPreview port={{ scope, kind: "loading" }} />);
+    expect(screen.getByRole("status").textContent).toContain("Buscando atalhos");
+    rerender(<RecentDiarySearchHandoffPreview port={{ scope, kind: "inactive" }} />);
+    expect(screen.getByText("Prévia de atalhos inativa.")).toBeDefined();
+    expect(screen.queryByText(/Nenhum atalho encontrado/)).toBeNull();
+    expect(select).not.toHaveBeenCalled();
+  });
+
   it.each(["pointer", "{Enter}", " "] as const)("reveals Search, prefills the literal and focuses by %j", async activation => {
     const user = userEvent.setup();
     const select = vi.fn((entry: typeof exact) => entry === exact ? entry.query : null);
-    render(<StrictMode><RecentDiarySearchHandoffPreview port={{ scope: {}, shortcuts: [exact], select }} /></StrictMode>);
+    render(<StrictMode><RecentDiarySearchHandoffPreview port={{ scope: {}, kind: "filled" as const, shortcuts: [exact], select }} /></StrictMode>);
     expect(recentSection()).not.toBeNull();
     expect(searchSection()).toBeNull();
     const shortcut = screen.getByRole("button", { name: /Iogurte natural zero açúcares/ });
@@ -44,7 +78,7 @@ describe("Inactive diary shortcut interaction", () => {
     const user = userEvent.setup();
     let isCurrent = true;
     const select = vi.fn(() => isCurrent ? exact.query : null);
-    render(<RecentDiarySearchHandoffPreview port={{ scope: {}, shortcuts: [exact, old], select }} />);
+    render(<RecentDiarySearchHandoffPreview port={{ scope: {}, kind: "filled" as const, shortcuts: [exact, old], select }} />);
     await user.click(screen.getByRole("button", { name: /Iogurte natural zero açúcares/ }));
     expect(searchInput().value).toBe(exact.query);
     await user.click(screen.getByRole("button", { name: "Recentes" }));
@@ -60,8 +94,8 @@ describe("Inactive diary shortcut interaction", () => {
 
   it("resets the previous literal when the same host receives a new session", async () => {
     const user = userEvent.setup();
-    const a = { scope: {}, shortcuts: [old], select: vi.fn(() => old.query) };
-    const b = { scope: {}, shortcuts: [next], select: vi.fn(() => next.query) };
+    const a = { scope: {}, kind: "filled" as const, shortcuts: [old], select: vi.fn(() => old.query) };
+    const b = { scope: {}, kind: "filled" as const, shortcuts: [next], select: vi.fn(() => next.query) };
     const { rerender } = render(<RecentDiarySearchHandoffPreview port={a} />);
     await user.click(screen.getByRole("button", { name: old.query }));
     expect(searchInput().value).toBe(old.query);
@@ -75,12 +109,13 @@ describe("Inactive diary shortcut interaction", () => {
 
   it("discards a selection when the port changes before the result commits", async () => {
     const user = userEvent.setup();
-    const b = { scope: {}, shortcuts: [next], select: vi.fn(() => next.query) };
+    const b = { scope: {}, kind: "filled" as const, shortcuts: [next], select: vi.fn(() => next.query) };
     const aScope = {};
     function Fixture() {
       const [changed, setChanged] = useState(false);
       const a = {
         scope: aScope,
+        kind: "filled" as const,
         shortcuts: [old],
         select: () => {
           flushSync(() => setChanged(true));
