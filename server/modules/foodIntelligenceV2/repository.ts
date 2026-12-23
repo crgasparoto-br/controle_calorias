@@ -16,6 +16,7 @@ import { isGovernedFamilyVisible, eligibleCommercialProfileProofScope, hasCurren
 import { isExternalFoodAssertionConsistent, isNutritionFacts } from "./knowledgeRead";
 import { foodPortionSnapshotSchema, type GovernedFoodPortion } from "./portionProvenance";
 import { getDb } from "../../db";
+import { readExactMySqlScalar } from "../../_core/mysql2ScalarResult";
 import { createKnowledgeValidityTracker } from "./knowledgeValidity";
 import type {
   ExternalProvisionalCandidate, FoodKnowledgeLocalResult, FoodKnowledgeRequest,
@@ -531,57 +532,126 @@ export function createFoodV2KnowledgeRepository(): FoodKnowledgeStore {
     },
 
     async stagePendingEvidence(request, candidate) {
-      if (request.userId === null || !isNutritionFacts(candidate.nutrition) ||
+      const ownerUserId = request.userId;
+      if (ownerUserId === null || !isNutritionFacts(candidate.nutrition) ||
           !isExternalFoodAssertionConsistent(request, candidate)) return false;
       const db = await getDb();
       if (!db) return false;
-      const now = new Date();
-      const source = await readApprovedSource(db, candidate.sourceId, now);
-      const days = source?.grant.retentionDays;
-      if (!source || !canPersistProvisionalEvidence(source.grant, source.source.version, now) || !days) return false;
-      // Exact provenance, not just a same-brand/website heuristic.
-      if (!isAuthorizedSourceReference(candidate.sourceReference, source.source.sourceUrl)) return false;
 
-      const payload = {
-        status: "provisional" as const, sourceVersion: source.source.version,
-        sourceReference: candidate.sourceReference,
-        resolverVersion: request.resolverVersion, policyVersion: request.policyVersion,
-        nutrition: candidate.nutrition,
-        ...(candidate.identity === undefined ? {} : { identity: candidate.identity }),
-      };
-      const subjectKey = evidenceCacheKey(request);
-      const contentHash = hash(payload);
-      const payloadJson = JSON.stringify(payload);
-      const retentionUntil = new Date(now.getTime() + days * 24 * 60 * 60 * 1000);
-      await db.insert(foodEvidence).values({
-        subjectKey,
-        evidenceType: "external_source",
-        sourceId: candidate.sourceId,
-        ownerUserId: request.userId,
-        contentHash,
-        sourceReference: candidate.sourceReference,
-        payloadJson,
-        retentionUntil,
-      }).onDuplicateKeyUpdate({ set: {
-        // Replays cannot restart a retention clock measured from first capture.
-        // A shortened grant can only reduce the original deadline.
-        retentionUntil: sql`LEAST(${foodEvidence.retentionUntil}, DATE_ADD(${foodEvidence.capturedAt}, INTERVAL ${days} DAY))`,
-      } });
-      const [stored] = await db.select({
-        retentionUntil: foodEvidence.retentionUntil,
-        sourceReference: foodEvidence.sourceReference,
-        payloadJson: foodEvidence.payloadJson,
-      }).from(foodEvidence)
-        .where(and(
-          eq(foodEvidence.ownerUserId, request.userId),
-          eq(foodEvidence.subjectKey, subjectKey),
-          eq(foodEvidence.contentHash, contentHash),
-        )).limit(1);
-      // An expired duplicate must not be presented as newly persisted.
-      // No variants, profiles, global aliases or publication are created here.
-      return !!stored?.retentionUntil && stored.retentionUntil > now &&
-        stored.sourceReference === candidate.sourceReference &&
-        stored.payloadJson === payloadJson;
+      // The source version and grant are one authorization decision. A current
+      // locking read is required even under REPEATABLE READ; use the same lock
+      // order (source, grant, evidence) for writers that touch these rows.
+      const rollbackUnprovenWrite = new Error("pending-food-evidence-write-unproven");
+      try {
+        return await db.transaction(async tx => {
+          const [source] = await tx.select().from(foodSources)
+            .where(eq(foodSources.id, candidate.sourceId)).limit(1).for("update");
+          if (!source) return false;
+          // SQL epoch projections avoid interpreting TIMESTAMP values in a
+          // possibly different client timezone when comparing them with DB time.
+          const epoch = (raw: unknown): number => {
+            const ms = typeof raw === "number" ? raw :
+              typeof raw === "string" && /^\d+$/.test(raw) ? Number(raw) : NaN;
+            return Number.isSafeInteger(ms) && ms >= 0 && ms <= 8.64e15 ? ms : NaN;
+          };
+          const asDate = (raw: unknown) => raw === null ? null : new Date(epoch(raw));
+          const [lockedGrant] = await tx.select({
+            grant: foodSourceReadGrants,
+            approvedAtMs: sql<unknown>`CAST(UNIX_TIMESTAMP(${foodSourceReadGrants.approvedAt}) * 1000 AS UNSIGNED)`,
+            validUntilMs: sql<unknown>`CAST(UNIX_TIMESTAMP(${foodSourceReadGrants.validUntil}) * 1000 AS UNSIGNED)`,
+            revokedAtMs: sql<unknown>`CAST(UNIX_TIMESTAMP(${foodSourceReadGrants.revokedAt}) * 1000 AS UNSIGNED)`,
+          }).from(foodSourceReadGrants)
+            .where(eq(foodSourceReadGrants.sourceId, source.id)).limit(1).for("update");
+          const grant = lockedGrant && {
+            ...lockedGrant.grant, approvedAt: asDate(lockedGrant.approvedAtMs),
+            validUntil: asDate(lockedGrant.validUntilMs), revokedAt: asDate(lockedGrant.revokedAtMs),
+          };
+          const readClock = async () => new Date(epoch(readExactMySqlScalar(await tx.execute(sql`
+              SELECT CAST(UNIX_TIMESTAMP(CURRENT_TIMESTAMP(3)) * 1000 AS UNSIGNED) AS evidence_now_ms
+            `), "evidence_now_ms")));
+          const now = await readClock();
+          const days = grant?.retentionDays;
+          if (!grant || !canPersistProvisionalEvidence(grant, source.version, now) || !days ||
+              !isAuthorizedSourceReference(candidate.sourceReference, source.sourceUrl)) return false;
+
+          const payload = {
+            status: "provisional" as const, sourceVersion: source.version,
+            sourceReference: candidate.sourceReference,
+            resolverVersion: request.resolverVersion, policyVersion: request.policyVersion,
+            nutrition: candidate.nutrition,
+            ...(candidate.identity === undefined ? {} : { identity: candidate.identity }),
+          };
+          const subjectKey = evidenceCacheKey(request);
+          const contentHash = hash(payload);
+          const payloadJson = JSON.stringify(payload);
+          // Read the actual unique key before choosing INSERT vs retention-only
+          // UPDATE. Never let a conflicting row be mutated by an upsert.
+          const readLockedEvidence = async () => {
+            const [row] = await tx.select({
+              id: foodEvidence.id, ownerUserId: foodEvidence.ownerUserId,
+              subjectKey: foodEvidence.subjectKey, contentHash: foodEvidence.contentHash,
+              sourceId: foodEvidence.sourceId, evidenceType: foodEvidence.evidenceType,
+              sourceReference: foodEvidence.sourceReference, payloadJson: foodEvidence.payloadJson,
+              capturedAtMs: sql<unknown>`CAST(UNIX_TIMESTAMP(${foodEvidence.capturedAt}) * 1000 AS UNSIGNED)`,
+              retentionUntilMs: sql<unknown>`CAST(UNIX_TIMESTAMP(${foodEvidence.retentionUntil}) * 1000 AS UNSIGNED)`,
+            }).from(foodEvidence).where(and(
+              eq(foodEvidence.ownerUserId, ownerUserId),
+              eq(foodEvidence.subjectKey, subjectKey),
+              eq(foodEvidence.contentHash, contentHash),
+            )).limit(1).for("update");
+            return row;
+          };
+          const exactRow = (row: Awaited<ReturnType<typeof readLockedEvidence>>) =>
+            !!row && Number.isSafeInteger(row.id) && row.id > 0 &&
+            row.ownerUserId === ownerUserId && row.subjectKey === subjectKey &&
+            row.contentHash === contentHash && row.sourceId === candidate.sourceId &&
+            row.evidenceType === "external_source" && row.sourceReference === candidate.sourceReference &&
+            row.payloadJson === payloadJson;
+          const original = await readLockedEvidence();
+          let firstCapture: number;
+          let deadline: number;
+          if (original) {
+            firstCapture = epoch(original.capturedAtMs);
+            const oldDeadline = epoch(original.retentionUntilMs);
+            if (!exactRow(original) || !Number.isFinite(firstCapture) ||
+                firstCapture > now.getTime() || !Number.isFinite(oldDeadline) ||
+                oldDeadline <= firstCapture) return false;
+            deadline = Math.min(oldDeadline, firstCapture + days * 86400000);
+            if (deadline < oldDeadline) {
+              await tx.update(foodEvidence).set({ retentionUntil: sql`FROM_UNIXTIME(${deadline / 1000})` })
+                .where(eq(foodEvidence.id, original.id));
+            }
+          } else {
+            // TIMESTAMP columns have whole-second precision. Bind epoch values
+            // through SQL to round-trip against the same clock projection.
+            firstCapture = Math.floor(now.getTime() / 1000) * 1000;
+            deadline = firstCapture + days * 86400000;
+            await tx.insert(foodEvidence).values({
+              subjectKey, evidenceType: "external_source", sourceId: candidate.sourceId,
+              ownerUserId, contentHash, sourceReference: candidate.sourceReference,
+              payloadJson, capturedAt: sql`FROM_UNIXTIME(${firstCapture / 1000})`,
+              retentionUntil: sql`FROM_UNIXTIME(${deadline / 1000})`,
+            });
+          }
+          const stored = await readLockedEvidence();
+          const beforeCommit = await readClock();
+          if (!canPersistProvisionalEvidence(grant, source.version, beforeCommit) ||
+              beforeCommit.getTime() < now.getTime() || !exactRow(stored) ||
+              (original && stored?.id !== original.id) ||
+              epoch(stored?.capturedAtMs) !== firstCapture ||
+              epoch(stored?.retentionUntilMs) !== deadline) {
+            throw rollbackUnprovenWrite;
+          }
+          // An expired NEW write must roll back. An exact existing duplicate
+          // can commit its cap-only reduction even if it is no longer usable.
+          // The last clock read is not an atomic commit-time guarantee.
+          if (deadline <= beforeCommit.getTime() && !original) throw rollbackUnprovenWrite;
+          return deadline > beforeCommit.getTime();
+        });
+      } catch (error) {
+        if (error === rollbackUnprovenWrite) return false;
+        throw error;
+      }
     },
   };
 }
