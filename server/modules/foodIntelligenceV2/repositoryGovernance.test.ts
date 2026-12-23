@@ -5,11 +5,12 @@ import { aliasLookupResult, personalAliasValidityCases } from "./personalAliasVa
 import { getDb } from "../../db";
 import { createFoodV2KnowledgeRepository } from "./repository";
 import { readThroughGovernedKnowledge } from "./knowledgeRead";
+import type { FoodSourceGrant } from "./sourceGrants";
 
 vi.mock("../../db", () => ({ getDb: vi.fn() }));
 
 const now = new Date("2026-10-21T12:00:00Z");
-const grant = {
+const grant: FoodSourceGrant = {
   sourceVersion: "v1", status: "approved", allowRead: 1, allowPersistEvidence: 1,
   allowGlobalPublication: 1, licenseReference: "https://manufacturer.example/license",
   approvalReference: "approved:1", approvedAt: new Date("2026-10-20T12:00:00Z"),
@@ -20,6 +21,14 @@ const request = {
   normalizedName: "meu pao", userId: 41, brand: null, barcode: null,
   policyVersion: "p1", resolverVersion: "v2", now,
 };
+
+const evidenceCandidate = {
+  sourceId: 7, sourceReference: "https://manufacturer.example/products/sku-1",
+  identity: { name: request.normalizedName },
+  nutrition: { caloriesKcal: 200, proteinG: 8, carbG: 37, fatG: 2,
+    basisQuantity: 100, basisUnit: "g" as const },
+};
+
 
 /** Use the actual repository adapter with a deterministic Drizzle result
  * queue; an incorrect read order or extra ungoverned query breaks the fixture. */
@@ -42,6 +51,96 @@ function installResults(...pages: TestPage[]) {
   });
   vi.mocked(getDb).mockResolvedValue({ select: selects } as never);
   return selects;
+}
+
+function grantRow(current: FoodSourceGrant) {
+  return { grant: current, approvedAtMs: current.approvedAt?.getTime() ?? null,
+    validUntilMs: current.validUntil?.getTime() ?? null, revokedAtMs: current.revokedAt?.getTime() ?? null };
+}
+
+function installEvidenceTransaction(options: {
+  sourceUrl: string;
+  currentGrant?: FoodSourceGrant;
+  clocks?: number[];
+  existing?: { capturedAtMs: number; retentionUntilMs: number; overrides?: Record<string, unknown> };
+  readBack?: (written: Record<string, unknown>) => Record<string, unknown>;
+}) {
+  const initialClock = now.getTime();
+  const clocks = [...(options.clocks ?? [initialClock, initialClock])];
+  const trace: string[] = [];
+  const reads = ["source", "grant", "existing", "evidence"];
+  const payloadJson = JSON.stringify({ status: "provisional", sourceVersion: "v1",
+    sourceReference: evidenceCandidate.sourceReference, resolverVersion: request.resolverVersion,
+    policyVersion: request.policyVersion, nutrition: evidenceCandidate.nutrition, identity: evidenceCandidate.identity });
+  const contentHash = createHash("sha256").update(payloadJson).digest("hex");
+  const subjectKey = "v2cache:" + createHash("sha256").update(JSON.stringify({
+    u: request.userId, n: request.normalizedName, b: request.brand, e: request.barcode,
+    resolver: request.resolverVersion, policy: request.policyVersion,
+  })).digest("hex");
+  let stored: Record<string, unknown> | undefined = options.existing ? {
+    id: 10, ownerUserId: request.userId, subjectKey, contentHash, sourceId: evidenceCandidate.sourceId,
+    evidenceType: "external_source", sourceReference: evidenceCandidate.sourceReference, payloadJson,
+    capturedAtMs: options.existing.capturedAtMs, retentionUntilMs: options.existing.retentionUntilMs,
+    ...options.existing.overrides,
+  } : undefined;
+  const before = stored && { ...stored };
+  const getEpoch = (value: unknown) => {
+    const query = new MySqlDialect().sqlToQuery(value as Parameters<MySqlDialect["sqlToQuery"]>[0]);
+    expect(query.sql).toBe("FROM_UNIXTIME(?)");
+    expect(query.params).toHaveLength(1);
+    return Number(query.params[0]) * 1000;
+  };
+  const insert = vi.fn(() => ({ async values(values: Record<string, unknown>) {
+    trace.push("stage");
+    expect(stored).toBeUndefined();
+    stored = { ...values, id: 10, capturedAtMs: getEpoch(values.capturedAt), retentionUntilMs: getEpoch(values.retentionUntil) };
+  } }));
+  const update = vi.fn(() => ({ set(values: Record<string, unknown>) {
+    expect(Object.keys(values)).toEqual(["retentionUntil"]);
+    return { async where() {
+      trace.push("cap");
+      if (!stored) throw new Error("cannot cap an absent row");
+      const next = getEpoch(values.retentionUntil);
+      expect(next).toBeLessThan(Number(stored.retentionUntilMs));
+      stored = { ...stored, retentionUntilMs: next };
+    } };
+  } }));
+  const transaction = vi.fn(async (work: (tx: unknown) => Promise<unknown>) => {
+    trace.push("begin");
+    try {
+      const result = await work({
+        select: vi.fn(() => ({
+          from() { return this; }, where() { return this; }, limit() { return this; },
+          async for(lock: string) {
+            expect(lock).toBe("update");
+            const get = reads.shift();
+            trace.push(`lock:${get}`);
+            if (get === "source") return [{ ...source, sourceUrl: options.sourceUrl }];
+            if (get === "grant") return [grantRow(options.currentGrant ?? grant)];
+            if (get === "existing") return stored ? [{ ...stored }] : [];
+            if (get === "evidence") return stored ? [options.readBack?.({ ...stored }) ?? { ...stored }] : [];
+            throw new Error("unexpected locked read");
+          },
+        })),
+        execute: vi.fn(async () => {
+          trace.push("clock");
+          const value = clocks.shift();
+          if (value === undefined) throw new Error("unexpected clock read");
+          return [[{ evidence_now_ms: String(value) }], [{ name: "evidence_now_ms" }]];
+        }),
+        insert, update,
+      });
+      trace.push("commit");
+      return result;
+    } catch (error) {
+      trace.push("rollback");
+      stored = before;
+      throw error;
+    }
+  });
+  const outsideRead = vi.fn(() => { throw new Error("unexpected unlocked grant read"); });
+  vi.mocked(getDb).mockResolvedValue({ transaction, select: outsideRead } as never);
+  return { trace, insert, update, transaction, outsideRead, stored: () => stored };
 }
 
 /** Commercial evidence fixtures must prove their nutrient assertions, not just
@@ -331,43 +430,146 @@ describe("B2 actual repository governed read", () => {
     expect(selects).toHaveBeenCalledTimes(6); // reaches the global source grant denial
   });
 
-  it("does not renew the first-capture retention on duplicate external evidence", async () => {
-    const expired = new Date(Date.now() - 60_000);
+  it("does not persist against a stale grant when the current locked grant is revoked", async () => {
     const candidate = {
       sourceId: 7, sourceReference: "https://manufacturer.example/products/sku-1",
       identity: { name: request.normalizedName },
       nutrition: { caloriesKcal: 200, proteinG: 8, carbG: 37, fatG: 2,
         basisQuantity: 100, basisUnit: "g" as const },
     };
-    let updatedRetention: unknown;
-    const pages: unknown[][] = [
-      [{ source: { ...source, sourceUrl: candidate.sourceReference }, grant }],
-      [{ retentionUntil: expired, sourceReference: candidate.sourceReference,
-        payloadJson: "original-captured-evidence" }],
-    ];
-    vi.mocked(getDb).mockResolvedValue({
-      select: vi.fn(() => ({
-        from() { return this; }, innerJoin() { return this; }, where() { return this; },
-        limit: vi.fn(async () => pages.shift() ?? []),
-      })),
-      insert: vi.fn(() => ({
-        values: vi.fn(() => ({
-          onDuplicateKeyUpdate: vi.fn(async ({ set }: { set: { retentionUntil: unknown } }) => {
-            updatedRetention = set.retentionUntil;
-          }),
-        })),
-      })),
+    const currentSource = { ...source, sourceUrl: candidate.sourceReference };
+    const currentGrant: FoodSourceGrant = { ...grant, status: "revoked", revokedAt: now };
+    let written: Record<string, unknown> = {};
+    let unlockedReads = 0;
+    const insert = vi.fn(() => ({ values(values: Record<string, unknown>) {
+      written = values;
+      return { async onDuplicateKeyUpdate() {} };
+    } }));
+    const lockedRows = [[currentSource], [grantRow(currentGrant)]];
+    const transaction = vi.fn(async (work: (tx: unknown) => Promise<unknown>) => work({
+      select: () => ({ from() { return this; }, where() { return this; }, limit() { return this; },
+        async for(mode: string) { expect(mode).toBe("update"); return lockedRows.shift() ?? []; } }),
+      execute: async () => [[{ evidence_now_ms: String(now.getTime()) }], [{ name: "evidence_now_ms" }]],
+      insert,
+    }));
+    // Nonlocking reads expose the earlier approved snapshot. The current
+    // locking read observes the revocation before the writer is admitted.
+    vi.mocked(getDb).mockResolvedValue({ transaction, insert,
+      select: () => ({ from() { return this; }, innerJoin() { return this; }, where() { return this; },
+        async limit() { return ++unlockedReads === 1 ? [{ source: currentSource, grant }] : [written]; } }),
     } as never);
-    expect(await createFoodV2KnowledgeRepository().stagePendingEvidence(request, candidate))
-      .toBe(false);
-    // The UPSERT must compare against the old persisted deadline, not
-    // overwrite it with Date.now() + retentionDays, and must additionally
-    // cap duplicates against the original capture under the current grant.
-    const queryChunks = (updatedRetention as { queryChunks?: Array<{ value?: string[] }> })?.queryChunks;
-    expect(queryChunks?.some(chunk => chunk.value?.some(part => part.includes("LEAST("))))
-      .toBe(true);
-    expect(queryChunks?.some(chunk => chunk.value?.some(part => part.includes("DATE_ADD("))))
-      .toBe(true);
+    expect(await createFoodV2KnowledgeRepository().stagePendingEvidence(request, candidate)).toBe(false);
+    expect(transaction).toHaveBeenCalledOnce();
+    expect(insert).not.toHaveBeenCalled();
+    expect(unlockedReads).toBe(0);
+  });
+
+  it("does not renew the first-capture retention on duplicate external evidence", async () => {
+    const candidate = {
+      sourceId: 7, sourceReference: "https://manufacturer.example/products/sku-1",
+      identity: { name: request.normalizedName },
+      nutrition: { caloriesKcal: 200, proteinG: 8, carbG: 37, fatG: 2,
+        basisQuantity: 100, basisUnit: "g" as const },
+    };
+    const oldDeadline = now.getTime() - 1000;
+    const mock = installEvidenceTransaction({ sourceUrl: candidate.sourceReference,
+      existing: { capturedAtMs: now.getTime() - 86_400_000, retentionUntilMs: oldDeadline } });
+    expect(await createFoodV2KnowledgeRepository().stagePendingEvidence(request, candidate)).toBe(false);
+    expect(mock.insert).not.toHaveBeenCalled();
+    expect(mock.update).not.toHaveBeenCalled();
+    expect(mock.stored()?.retentionUntilMs).toBe(oldDeadline);
+    expect(mock.trace.at(-1)).toBe("commit");
+  });
+
+
+  it("does not insert evidence when the current source version is not authorized", async () => {
+    const mock = installEvidenceTransaction({ sourceUrl: evidenceCandidate.sourceReference,
+      currentGrant: { ...grant, sourceVersion: "other" } });
+    expect(await createFoodV2KnowledgeRepository().stagePendingEvidence(request, evidenceCandidate)).toBe(false);
+    expect(mock.insert).not.toHaveBeenCalled();
+  });
+
+  it("rolls back when the grant expires while persisting the evidence", async () => {
+    const mock = installEvidenceTransaction({ sourceUrl: evidenceCandidate.sourceReference,
+      currentGrant: { ...grant, validUntil: new Date(now.getTime() + 1) },
+      clocks: [now.getTime(), now.getTime() + 1] });
+    expect(await createFoodV2KnowledgeRepository().stagePendingEvidence(request, evidenceCandidate)).toBe(false);
+    expect(mock.insert).toHaveBeenCalledOnce();
+    expect(mock.trace).toEqual(["begin", "lock:source", "lock:grant", "clock", "lock:existing", "stage", "lock:evidence", "clock", "rollback"]);
+  });
+
+  it("does not commit a new evidence row that expires before the final check", async () => {
+    const mock = installEvidenceTransaction({ sourceUrl: evidenceCandidate.sourceReference,
+      currentGrant: { ...grant, retentionDays: 1 }, clocks: [now.getTime(), now.getTime() + 86_400_000] });
+    expect(await createFoodV2KnowledgeRepository().stagePendingEvidence(request, evidenceCandidate)).toBe(false);
+    expect(mock.insert).toHaveBeenCalledOnce();
+    expect(mock.trace.at(-1)).toBe("rollback");
+    expect(mock.stored()).toBeUndefined();
+  });
+
+  it("rolls back an unproven write rather than returning false after commit", async () => {
+    const mock = installEvidenceTransaction({ sourceUrl: evidenceCandidate.sourceReference,
+      readBack: row => ({ ...row, payloadJson: "invalid" }) });
+    expect(await createFoodV2KnowledgeRepository().stagePendingEvidence(request, evidenceCandidate)).toBe(false);
+    expect(mock.insert).toHaveBeenCalledOnce();
+    expect(mock.trace.at(-1)).toBe("rollback");
+    expect(mock.trace).not.toContain("commit");
+  });
+
+  it("persists authorized evidence and confirms it within the same transaction", async () => {
+    const mock = installEvidenceTransaction({ sourceUrl: evidenceCandidate.sourceReference });
+    expect(await createFoodV2KnowledgeRepository().stagePendingEvidence(request, evidenceCandidate)).toBe(true);
+    expect(mock.trace).toEqual(["begin", "lock:source", "lock:grant", "clock", "lock:existing", "stage", "lock:evidence", "clock", "commit"]);
+    expect(mock.outsideRead).not.toHaveBeenCalled();
+  });
+
+  it("commits a legitimate cap-only reduction even when the shortened duplicate is already expired", async () => {
+    const originalCapture = now.getTime() - 2 * 86_400_000;
+    const mock = installEvidenceTransaction({ sourceUrl: evidenceCandidate.sourceReference,
+      currentGrant: { ...grant, retentionDays: 1 },
+      existing: { capturedAtMs: originalCapture, retentionUntilMs: originalCapture + 30 * 86_400_000 } });
+    expect(await createFoodV2KnowledgeRepository().stagePendingEvidence(request, evidenceCandidate)).toBe(false);
+    expect(mock.update).toHaveBeenCalledOnce();
+    expect(mock.insert).not.toHaveBeenCalled();
+    expect(mock.stored()?.retentionUntilMs).toBe(originalCapture + 86_400_000);
+    expect(mock.trace.at(-1)).toBe("commit");
+  });
+
+  it("accepts an existing still-valid duplicate without renewal of the first deadline", async () => {
+    const originalCapture = now.getTime() - 86_400_000;
+    const oldDeadline = originalCapture + 30 * 86_400_000;
+    const mock = installEvidenceTransaction({ sourceUrl: evidenceCandidate.sourceReference,
+      existing: { capturedAtMs: originalCapture, retentionUntilMs: oldDeadline } });
+    expect(await createFoodV2KnowledgeRepository().stagePendingEvidence(request, evidenceCandidate)).toBe(true);
+    expect(mock.trace.at(-1)).toBe("commit");
+    expect(mock.insert).not.toHaveBeenCalled();
+    expect(mock.update).not.toHaveBeenCalled();
+    expect(mock.stored()?.retentionUntilMs).toBe(oldDeadline);
+  });
+
+  it("rejects a unique triple belonging to another source without changing that row", async () => {
+    const originalCapture = now.getTime() - 2 * 86_400_000;
+    const oldDeadline = originalCapture + 30 * 86_400_000;
+    const mock = installEvidenceTransaction({ sourceUrl: evidenceCandidate.sourceReference,
+      currentGrant: { ...grant, retentionDays: 1 },
+      existing: { capturedAtMs: originalCapture, retentionUntilMs: oldDeadline, overrides: { sourceId: 99 } } });
+    expect(await createFoodV2KnowledgeRepository().stagePendingEvidence(request, evidenceCandidate)).toBe(false);
+    expect(mock.insert).not.toHaveBeenCalled();
+    expect(mock.update).not.toHaveBeenCalled();
+    expect(mock.stored()?.retentionUntilMs).toBe(oldDeadline);
+  });
+
+  it("rejects a cap readback with a changed payload and restores the previous deadline", async () => {
+    const originalCapture = now.getTime() - 2 * 86_400_000;
+    const oldDeadline = originalCapture + 30 * 86_400_000;
+    const mock = installEvidenceTransaction({ sourceUrl: evidenceCandidate.sourceReference,
+      currentGrant: { ...grant, retentionDays: 1 },
+      existing: { capturedAtMs: originalCapture, retentionUntilMs: oldDeadline },
+      readBack: row => ({ ...row, payloadJson: "invalid" }) });
+    expect(await createFoodV2KnowledgeRepository().stagePendingEvidence(request, evidenceCandidate)).toBe(false);
+    expect(mock.update).toHaveBeenCalledOnce();
+    expect(mock.trace.at(-1)).toBe("rollback");
+    expect(mock.stored()?.retentionUntilMs).toBe(oldDeadline);
   });
 
   it("rejects cached payload references from a different source origin", async () => {
@@ -468,11 +670,10 @@ describe("B2 actual repository governed read", () => {
       nutrition: { caloriesKcal: 360, proteinG: 12, carbG: 45,
         fatG: 13, basisQuantity: 100, basisUnit: "g" as const },
     };
-    const selects = installResults(
-      [{ source: { ...source, sourceUrl: "https://manufacturer.example/products/sku-a" }, grant }],
-    );
+    const mock = installEvidenceTransaction({ sourceUrl: "https://manufacturer.example/products/sku-a" });
     expect(await createFoodV2KnowledgeRepository().stagePendingEvidence(request, candidate)).toBe(false);
-    expect(selects).toHaveBeenCalledTimes(1);
+    expect(mock.insert).not.toHaveBeenCalled();
+    expect(mock.trace).toEqual(["begin", "lock:source", "lock:grant", "clock", "commit"]);
   });
 
   it("rejects tampered nutritional macros even when source, version and URL are valid", async () => {
