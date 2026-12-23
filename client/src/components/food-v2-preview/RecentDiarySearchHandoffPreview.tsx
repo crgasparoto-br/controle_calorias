@@ -5,14 +5,19 @@ type Panel = "recent" | "search";
 
 /** In-memory preview port. A trusted caller supplies the bound snapshot and
  * a distinct opaque scope for each session, not an account ID or a credential. */
+type AvailableShortcuts = Readonly<{
+  kind: "filled" | "exhausted" | "partial" | "scan-limit";
+  shortcuts: readonly Shortcut[];
+  select(entry: Shortcut): string | null;
+}>;
 type Port = Readonly<{ scope: object }> & (
   | Readonly<{ kind: "inactive" | "loading" | "unavailable" }>
-  | Readonly<{
-    kind: "filled" | "exhausted" | "partial" | "scan-limit";
-    shortcuts: readonly Shortcut[];
-    select(entry: Shortcut): string | null;
-  }>
+  | AvailableShortcuts
 );
+function hasAvailableShortcuts(port: Port): port is Port & AvailableShortcuts {
+  return port.kind === "filled" || port.kind === "exhausted" ||
+    port.kind === "partial" || port.kind === "scan-limit";
+}
 type View = Readonly<{ scope: object; panel: Panel; query: string; focusSearch: boolean }>;
 
 /** Isolated preview, not mounted by FoodsPage. No transport, selection of a
@@ -45,7 +50,7 @@ export function RecentDiarySearchHandoffPreview({ port }: Readonly<{ port: Port 
 
   function handoff(entry: Shortcut) {
     if (current.panel !== "recent" || committed.current !== port ||
-        !("shortcuts" in port) || !port.shortcuts.includes(entry)) return;
+        !hasAvailableShortcuts(port) || !port.shortcuts.includes(entry)) return;
     const literal = port.select(entry);
     if (literal === null || literal !== entry.query || committed.current !== port) return;
     setView({ scope: port.scope, panel: "search", query: literal, focusSearch: true });
@@ -66,7 +71,7 @@ export function RecentDiarySearchHandoffPreview({ port }: Readonly<{ port: Port 
         {port.kind === "unavailable" && <p role="alert">Não foi possível consultar os atalhos do diário.</p>}
         {port.kind === "partial" && <p role="status">Consulta ao diário ainda incompleta.</p>}
         {port.kind === "scan-limit" && <p role="status">A consulta atingiu o limite de busca no diário.</p>}
-        {"shortcuts" in port && (
+        {hasAvailableShortcuts(port) && (
           port.shortcuts.length > 0 ? (
             <ul aria-label="Atalhos do diário">
               {port.shortcuts.map(entry => (

@@ -30,6 +30,21 @@ describe("Inactive diary shortcut interaction", () => {
     expect(select).not.toHaveBeenCalled();
   });
 
+  it.each(["unavailable", "loading", "inactive"] as const)(
+    "ignores retained shortcut fields when a snapshot becomes %s", kind => {
+      const select = vi.fn(() => old.query);
+      const previous = { scope: {}, kind: "filled" as const, shortcuts: [old], select };
+      const { rerender } = render(<RecentDiarySearchHandoffPreview port={previous} />);
+      expect(screen.getByRole("button", { name: old.query })).toBeDefined();
+      // A snapshot update can retain structurally valid extra fields.
+      const updated = { ...previous, kind };
+      rerender(<RecentDiarySearchHandoffPreview port={updated} />);
+      expect(screen.queryByRole("button", { name: old.query })).toBeNull();
+      expect(searchSection()).toBeNull();
+      expect(select).not.toHaveBeenCalled();
+    },
+  );
+
   it("hides stale shortcuts when unavailable or loading without reporting an empty diary", () => {
     const scope = {};
     const select = vi.fn(() => old.query);
