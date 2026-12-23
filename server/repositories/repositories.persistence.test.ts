@@ -317,7 +317,11 @@ describe("extracted repositories persistence contracts", () => {
 
   it("purges account data in a child-first sequence and anonymizes user-owned references", async () => {
     const db = createFakeDb();
-    const repository = createDrizzleAccountRepository({ getDb: async () => db });
+    type Provider = Parameters<typeof createDrizzleAccountRepository>[0]["getDb"];
+    type Db = NonNullable<Awaited<ReturnType<Provider>>>;
+    type Tx = Parameters<Parameters<Db["transaction"]>[0]>[0];
+    const transaction: Db["transaction"] = async callback => callback(db as unknown as Tx);
+    const repository = createDrizzleAccountRepository({ getDb: async () => ({ transaction }) });
 
     await repository.purgeUserData(7);
 
