@@ -50,7 +50,11 @@ function decisionTime(value: Date | null) {
 /** Stable for this mapping only. Lifecycle timestamps/status are deliberately
  * excluded so an exact replay survives revocation; the original row ID,
  * explicit text, owner, target, confirmation and creation are all bound. */
-export function personalAliasRevision(row: Omit<Alias, "revocationRequestHash">): string | null {
+type AliasRevisionFields = Pick<Alias,
+  "id" | "userId" | "foodVariantId" | "alias" | "normalizedAlias" | "source" |
+  "confidence" | "confirmedAt" | "createdAt">;
+
+export function personalAliasRevision(row: AliasRevisionFields): string | null {
   const confirmedAt = decisionTime(row.confirmedAt);
   const createdAt = decisionTime(row.createdAt);
   if (row.source !== "user_confirmed" || !confirmedAt || !createdAt) return null;

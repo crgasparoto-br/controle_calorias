@@ -2,6 +2,7 @@ import type { Pool, PoolConnection } from "mysql2/promise";
 import type { ResultSetHeader, RowDataPacket } from "mysql2";
 import { readExactMySqlScalar } from "../../_core/mysql2ScalarResult";
 import type { PersonalAliasCreationTx } from "./personalAliasAcquisition";
+import { personalAliasRevision } from "./personalAliasRevocation";
 
 type Binding = Pick<NonNullable<Awaited<ReturnType<PersonalAliasCreationTx["readRequest"]>>>,
   "fingerprint" | "receipt"> & Readonly<{ aliasId: number }>;
@@ -58,10 +59,27 @@ export async function withPersonalAliasTiDB<T>(
         const binding = await ports.readBinding(user, key);
         if (binding === null) return null;
         if (binding.aliasId !== binding.receipt.aliasId) throw new Error("personal-alias-create: inconsistent request binding");
-        const [[row]] = await c.execute<RowDataPacket[]>(
-          "SELECT status FROM user_food_aliases WHERE id=? AND user_id=? FOR UPDATE", [binding.aliasId, user]);
+        const [[row]] = await c.execute<RowDataPacket[]>(`SELECT id,user_id,food_variant_id,alias,
+          normalized_alias,source,confidence,status,UNIX_TIMESTAMP(created_at) AS created_seconds,
+          UNIX_TIMESTAMP(confirmed_at) AS confirmed_seconds FROM user_food_aliases
+          WHERE id=? AND user_id=? FOR UPDATE`, [binding.aliasId, user]);
         if (row?.status !== "active" && row?.status !== "revoked") {
           throw new Error("personal-alias-create: unresolved request binding");
+        }
+        // Validate only the immutable confirmation identity, not mutable
+        // lifecycle timestamps or evidence that may no longer be retained.
+        const revision = row.source === "user_confirmed" && row.confirmed_seconds != null
+          ? personalAliasRevision({
+              id: row.id, userId: row.user_id, foodVariantId: row.food_variant_id,
+              alias: row.alias, normalizedAlias: row.normalized_alias, source: row.source,
+              confidence: row.confidence, confirmedAt: new Date(readEpochMs(row.confirmed_seconds)),
+              createdAt: new Date(readEpochMs(row.created_seconds)),
+            })
+          : null;
+        if (row.id !== binding.aliasId || row.user_id !== user ||
+            row.food_variant_id !== binding.receipt.variantId ||
+            revision === null || revision !== binding.receipt.aliasRevision) {
+          throw new Error("personal-alias-create: inconsistent replay alias");
         }
         return { fingerprint: binding.fingerprint, state: row.status, receipt: binding.receipt };
       },
