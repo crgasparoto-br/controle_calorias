@@ -979,10 +979,11 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     Object.values(before.result).forEach(notResolved);
     const created = await f.service({ fixedClock })(f.command);
     if (created.kind !== "created") throw new Error("fixture: missing committed acquisition");
+    expect(created.receipt.variantId).toBe(f.command.variantId);
     const after = await read();
     for (const result of [after.result.literal, after.result.own]) {
       expect(result).toMatchObject({
-        nextAction: "propose", identity: { variantId: created.receipt.variantId },
+        nextAction: "propose", identity: { variantId: f.command.variantId },
         quantity: { grams: 65 }, nutrition: { consumed: { calories: 65 } },
       });
     }
