@@ -16,6 +16,8 @@ import { createFirstPrivateAlias, type CreationReceipt } from "./personalAliasAc
 import { withPersonalAliasTiDB } from "./personalAliasAcquisitionTiDB";
 import { getDb } from "../../db";
 import { buildFoodObservationFixture } from "./fixtures";
+import { comprehendFoodLanguage } from "./linguisticComprehension";
+import { governedLinguisticLexiconStore, readGovernedLinguisticLexicon } from "./linguisticLexiconRepository";
 import {
   createPersonalAliasRevocation, personalAliasConfirmationSubject, personalAliasRevision,
 } from "./personalAliasRevocation";
@@ -933,6 +935,66 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     const retired = await onFreshDatabaseSession(() => resolve(owner));
     assertNoResolution(retired.result);
     expect(new Set([before.id, after.id, retired.id]).size).toBe(3);
+  });
+
+  it("verifica aquisição e revogação em texto sintético pelo C1 e C2 reais", async () => {
+    const f = await firstAliasFixture("linguagem");
+    const fixedClock = Math.floor(Date.now() / 1_000) * 1_000;
+    const now = new Date(fixedClock + 1_000);
+    await f.freezeSyntheticProof(fixedClock);
+    // The alternate surface is never inserted as a second lexical entry.
+    const literal = "65 g de " + f.command.alias;
+    const alternate = "65 gramas de " + f.command.alias;
+    const unrelatedName = "alimento distinto zevalon";
+    const pins = await onFreshDatabaseSession(async () => {
+      const read = (ownerUserId: number) => readGovernedLinguisticLexicon({ locale: "pt-BR", ownerUserId, now });
+      return { own: (await read(owner)).revision, foreign: (await read(other)).revision };
+    });
+    const evaluate = async (text: string, userId: number, revision: string, name: string) => {
+      const items = await comprehendFoodLanguage({
+        rawText: text, modality: "text", sourceRef: "fixture:alias-language",
+        ownerUserId: userId, lexiconRevision: revision, locale: "pt-BR", now,
+      }, governedLinguisticLexiconStore);
+      expect(items).toHaveLength(1);
+      expect(items[0]).toMatchObject({
+        identityHints: { foodName: name }, quantityHints: { value: 65, unit: "g" },
+      });
+      return resolveFoodObservation(items[0]!, {
+        userId, traceId: "fixture:alias-language", knowledgeRevision: "fixture:fixed-catalog",
+        policyVersion: "fixture:policy", resolverVersion: "fixture:resolver", now,
+      }, createFoodV2KnowledgeRepository());
+    };
+    const read = () => onFreshDatabaseSession(async () => ({
+      own: await evaluate(alternate, owner, pins.result.own, f.normalizedAlias),
+      literal: await evaluate(literal, owner, pins.result.own, f.normalizedAlias),
+      foreign: await evaluate(alternate, other, pins.result.foreign, f.normalizedAlias),
+      unrelated: await evaluate("65 gramas de " + unrelatedName, owner, pins.result.own, unrelatedName),
+    }));
+    const notResolved = (decision: Awaited<ReturnType<typeof evaluate>>) => {
+      expect(decision.nextAction).not.toBe("propose");
+      expect(decision.identity.variantId).toBeNull();
+      expect(decision.nutrition.consumed).toBeNull();
+    };
+    const before = await read();
+    Object.values(before.result).forEach(notResolved);
+    const created = await f.service({ fixedClock })(f.command);
+    if (created.kind !== "created") throw new Error("fixture: missing committed acquisition");
+    expect(created.receipt.variantId).toBe(f.command.variantId);
+    const after = await read();
+    for (const result of [after.result.literal, after.result.own]) {
+      expect(result).toMatchObject({
+        nextAction: "propose", identity: { variantId: f.command.variantId },
+        quantity: { grams: 65 }, nutrition: { consumed: { calories: 65 } },
+      });
+    }
+    notResolved(after.result.foreign);
+    notResolved(after.result.unrelated);
+    expect(await f.revoker(created.receipt, db)({
+      ...created.receipt, requestKey: "ci_exact_alias_language_revoked",
+    })).toMatchObject({ kind: "revoked" });
+    const retired = await read();
+    Object.values(retired.result).forEach(notResolved);
+    expect(new Set([pins.id, before.id, after.id, retired.id]).size).toBe(4);
   });
 
   it("reconcilia aquisição e revogação do alias em novos processos sem vazar para outro titular", async () => {
