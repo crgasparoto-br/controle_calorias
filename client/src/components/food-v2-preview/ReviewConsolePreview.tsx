@@ -1,4 +1,4 @@
-import React, { useEffect, useId, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 
 type Filter = "active" | "history";
 
@@ -29,6 +29,7 @@ type Props = Readonly<{ state: ConsoleState; onRetry: () => void }>;
 export function ReviewConsolePreview({ state, onRetry }: Props) {
   const titleId = useId();
   const title = useRef<HTMLHeadingElement>(null);
+  const returnToTitle = useCallback(() => title.current?.focus(), []);
 
   return (
     <section aria-labelledby={titleId}>
@@ -44,12 +45,30 @@ export function ReviewConsolePreview({ state, onRetry }: Props) {
           </button>
         </div>
       )}
-      {state.kind === "ready" && <ReviewSnapshot key={JSON.stringify([state.scope, state.revision])} cases={state.cases} />}
+      {state.kind === "ready" && (
+        <ReviewSnapshot
+          key={JSON.stringify([state.scope, state.revision])}
+          cases={state.cases}
+          returnToTitle={returnToTitle}
+        />
+      )}
     </section>
   );
 }
 
-function ReviewSnapshot({ cases }: Readonly<{ cases: readonly CasePreview[] }>) {
+function ReviewSnapshot({ cases, returnToTitle }: Readonly<{
+  cases: readonly CasePreview[];
+  returnToTitle: () => void;
+}>) {
+  const snapshot = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const view = snapshot.current;
+    return () => {
+      // When access or snapshot identity changes, restore focus before removing
+      // the old nodes, but only if this snapshot owned the current focus.
+      if (view?.contains(view.ownerDocument.activeElement)) returnToTitle();
+    };
+  }, [returnToTitle]);
   const [filter, setFilter] = useState<Filter>("active");
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const detailTitle = useRef<HTMLHeadingElement>(null);
@@ -82,7 +101,7 @@ function ReviewSnapshot({ cases }: Readonly<{ cases: readonly CasePreview[] }>) 
   }
 
   return (
-    <div className="grid min-w-0 gap-4 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
+    <div ref={snapshot} className="grid min-w-0 gap-4 md:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
       <section aria-labelledby={listId} className={selected ? "hidden min-w-0 md:block" : "min-w-0"}>
         <h3 id={listId} ref={listTitle} tabIndex={-1}>Casos</h3>
         <div role="group" aria-label="Filtrar casos">
@@ -118,12 +137,12 @@ function ReviewSnapshot({ cases }: Readonly<{ cases: readonly CasePreview[] }>) 
       </section>
       {selected && (
         <section aria-labelledby={detailId} className="min-w-0 break-words">
+          <h3 id={detailId} ref={detailTitle} tabIndex={-1}>{selected.variant}</h3>
           <button type="button" onClick={() => {
             previousId.current = selected.id;
             focusTarget.current = "list";
             setSelectedId(null);
           }}>Voltar aos casos</button>
-          <h3 id={detailId} ref={detailTitle} tabIndex={-1}>{selected.variant}</h3>
           {selected.conflict && <p role="status">As versões divergem. Revise a evidência antes de decidir.</p>}
           <p>Evidência: {selected.evidence}</p>
           <dl className="grid min-w-0 gap-3 lg:grid-cols-2">

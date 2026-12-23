@@ -33,7 +33,9 @@ describe("prévia inativa da fila de revisão", () => {
     expect(screen.getByText(active.proposal)).toBeTruthy();
     expect(screen.getByText(/As versões divergem/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: /publicar|revogar|mesclar/i })).toBeNull();
-    await user.click(screen.getByRole("button", { name: "Voltar aos casos" }));
+    await user.tab();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Voltar aos casos" }));
+    await user.keyboard("{Enter}");
     expect(document.activeElement).toBe(launcher);
     await user.click(screen.getByRole("button", { name: "Histórico" }));
     expect(screen.queryByText(active.variant)).toBeNull();
@@ -59,6 +61,36 @@ describe("prévia inativa da fila de revisão", () => {
       }
     },
   );
+
+  it.each([
+    ["nova revisão", { ...ready, revision: "fixture-2" }],
+    ["novo escopo", { ...ready, scope: "outra-fixture" }],
+    ["perda de acesso", { kind: "forbidden" as const }],
+  ] as const)("devolve o foco ao título persistente quando muda para %s", async (_change, state) => {
+    const user = userEvent.setup();
+    const onRetry = vi.fn();
+    const { rerender } = render(<ReviewConsolePreview state={ready} onRetry={onRetry} />);
+    await user.click(screen.getByRole("button", { name: active.variant }));
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: active.variant }));
+    rerender(<ReviewConsolePreview state={state} onRetry={onRetry} />);
+    expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Fila de revisão alimentar" }));
+  });
+
+  it("não rouba foco externo quando o snapshot perde acesso", async () => {
+    const user = userEvent.setup();
+    const view = (state: React.ComponentProps<typeof ReviewConsolePreview>["state"]) => (
+      <>
+        <button type="button">Controle externo</button>
+        <ReviewConsolePreview state={state} onRetry={vi.fn()} />
+      </>
+    );
+    const { rerender } = render(view(ready));
+    await user.click(screen.getByRole("button", { name: active.variant }));
+    const outside = screen.getByRole("button", { name: "Controle externo" });
+    outside.focus();
+    rerender(view({ kind: "forbidden" }));
+    expect(document.activeElement).toBe(outside);
+  });
 
   it("não confunde IDs repetidos com lista vazia nem seleciona automaticamente uma nova revisão", async () => {
     const user = userEvent.setup();
