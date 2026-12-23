@@ -210,6 +210,19 @@ describe("#1311: tempo de chegada no replay sintético", () => {
     outcome: "stopped-before-comparison" | "completed-with-event";
   };
 
+  type TaskIdentity = { traceId: string; taskId: string; generation: string };
+  type ConfirmedDisposition = "drained-confirmed" | "cancelled-confirmed";
+  type InFlightFixture = {
+    stoppedAt: number;
+    admission: TaskIdentity & { admittedAt: number };
+    activeAtCut?: TaskIdentity & { observedAt: number };
+    confirmationsThrough: number | null;
+    confirmations: (TaskIdentity & { observedAt: number; terminalAt: number; outcome: ConfirmedDisposition })[];
+    // Fixture provenance is attached to the exact arrival passed to replay.
+    // The event's terminal time is not its replay arrival time.
+    eventBindings: (TaskIdentity & { arrival: Arrival; terminalAt: number })[];
+  };
+
   function explainRollbackAt(
     ledger: EligibleAttempt[],
     arrivals: Arrival[],
@@ -218,15 +231,46 @@ describe("#1311: tempo de chegada no replay sintético", () => {
     eligibleThrough: number | null,
     observedThrough: number | null,
     dispositionsThrough: number | null,
+    inFlight?: InFlightFixture,
   ) {
     const replay = viewAt(ledger, arrivals, cutoff, eligibleThrough, observedThrough);
-    // Fixture-only reconciliation. Each source asserts its own completeness.
-    if (replay.unobservedAtCutoff === null ||
-        dispositionsThrough === null || dispositionsThrough < cutoff) {
-      return { replay, stoppedBeforeComparison: null, unexplained: null };
-    }
+    let inFlightDisposition: ConfirmedDisposition | "indeterminate" | null =
+      inFlight ? "indeterminate" : null;
     const ids = new Set(ledger.map(row => row.traceId.toLowerCase()));
     const visible = new Set(arrivals.filter(row => row.observedAt <= cutoff).map(row => row.event.traceId.toLowerCase()));
+    if (inFlight && replay.unobservedAtCutoff !== null) {
+      // These are fixture inputs, not authenticated host or sink signals.
+      // The receipt feed's watermark cannot be inferred from the older
+      // stopped-before-comparison disposition feed.
+      const { admission, stoppedAt, activeAtCut, confirmationsThrough, confirmations, eventBindings } = inFlight;
+      const traceId = admission.traceId.toLowerCase();
+      const sameTask = (row: TaskIdentity) => row.traceId.toLowerCase() === traceId &&
+        row.taskId === admission.taskId && row.generation === admission.generation;
+      if (ids.has(traceId) && admission.admittedAt < stoppedAt && stoppedAt <= cutoff &&
+          activeAtCut?.observedAt === stoppedAt && sameTask(activeAtCut) &&
+          confirmationsThrough !== null && confirmationsThrough >= cutoff) {
+        // Determine uniqueness over all visible receipts for the task before
+        // any terminal-time validation can hide a contradiction.
+        const matched = confirmations.filter(row => row.observedAt <= cutoff && sameTask(row));
+        const [receipt] = matched;
+        if (matched.length === 1 && receipt.terminalAt > stoppedAt && receipt.terminalAt <= receipt.observedAt) {
+          const linked = eventBindings.filter(row => arrivals.includes(row.arrival) &&
+            row.arrival.event.traceId.toLowerCase() === traceId && row.arrival.observedAt <= cutoff);
+          const [binding] = linked;
+          const corroboratedDrain = linked.length === 1 && sameTask(binding) &&
+            binding.terminalAt === receipt.terminalAt && binding.terminalAt <= binding.arrival.observedAt &&
+            binding.arrival.observedAt <= receipt.observedAt;
+          if (receipt.outcome === "drained-confirmed" ? corroboratedDrain : !visible.has(traceId)) {
+            inFlightDisposition = receipt.outcome;
+          }
+        }
+      }
+    }
+
+    if (replay.unobservedAtCutoff === null ||
+        dispositionsThrough === null || dispositionsThrough < cutoff) {
+      return { replay, stoppedBeforeComparison: null, unexplained: null, inFlightDisposition };
+    }
     const seen = new Set<string>();
     let stoppedBeforeComparison = 0;
     for (const row of dispositions.filter(row => row.observedAt <= cutoff)) {
@@ -238,7 +282,8 @@ describe("#1311: tempo de chegada no replay sintético", () => {
       seen.add(traceId);
       if (row.outcome === "stopped-before-comparison") stoppedBeforeComparison++;
     }
-    return { replay, stoppedBeforeComparison, unexplained: replay.unobservedAtCutoff - stoppedBeforeComparison };
+    return { replay, stoppedBeforeComparison, unexplained: replay.unobservedAtCutoff - stoppedBeforeComparison,
+      inFlightDisposition };
   }
 
   it("explains a late rollback disposition without changing the coverage denominator", () => {
@@ -263,6 +308,114 @@ describe("#1311: tempo de chegada no replay sintético", () => {
     expect(result.replay.counts?.total).toEqual({ eligible: 1, observed: 1, compared: 1 });
     expect(result.replay.baseline).toEqual(viewAt([row], arrivals, 100, 100, 100).baseline);
     expect(result).toMatchObject({ stoppedBeforeComparison: 0, unexplained: 0 });
+  });
+
+  it("separates confirmed drain, confirmed cancellation and missing in-flight disposition from the replay", () => {
+    const row = attempt(307);
+    const unaffected = attempt(308);
+    const ledger = [row, unaffected];
+    const existing = [{ observedAt: 97, event: emit(unaffected) }];
+    const terminal = { observedAt: 101, event: emit(row) };
+    const completed = [...existing, terminal];
+    const admission = { traceId: row.traceId, taskId: "synthetic-task", generation: "before-cutover", admittedAt: 98 };
+    const activeAtCut = { ...admission, observedAt: 100 };
+    const eventBinding = { ...admission, arrival: terminal, terminalAt: 101 };
+    const matching = {
+      traceId: row.traceId.toUpperCase(), taskId: "synthetic-task", generation: "before-cutover",
+      observedAt: 102, terminalAt: 101,
+    };
+    const drained = { ...matching, outcome: "drained-confirmed" as const };
+    const cancelled = { ...matching, outcome: "cancelled-confirmed" as const };
+    const run = (
+      arrivals: Arrival[], confirmations: InFlightFixture["confirmations"],
+      fixture: Partial<InFlightFixture> = {}, dispositionsThrough: number | null = 103,
+    ) => explainRollbackAt(ledger, arrivals, [], 103, 103, 103, dispositionsThrough, {
+      stoppedAt: 100, admission, activeAtCut, confirmations, confirmationsThrough: 103,
+      eventBindings: [eventBinding], ...fixture,
+    });
+
+    const positiveCases: [Arrival[], InFlightFixture["confirmations"], ConfirmedDisposition][] = [
+      [completed, [drained], "drained-confirmed"],
+      [existing, [cancelled], "cancelled-confirmed"],
+    ];
+    for (const [arrivals, confirmations, expected] of positiveCases) {
+      const report = run(arrivals, confirmations);
+      expect(report.inFlightDisposition).toBe(expected);
+      expect(report.replay).toEqual(viewAt(ledger, arrivals, 103, 103, 103));
+      expect(report.stoppedBeforeComparison).toBe(0);
+      expect(JSON.stringify(report)).not.toContain(admission.taskId);
+      expect(JSON.stringify(report)).not.toContain(admission.generation);
+    }
+
+    for (const unproved of [
+      [],
+      [{ ...cancelled, taskId: "different-task" }],
+      [{ ...cancelled, generation: "after-cutover" }],
+      [{ ...cancelled, traceId: unaffected.traceId }],
+      [{ ...cancelled, terminalAt: 99 }],
+      [{ ...cancelled, observedAt: 99 }],
+      [{ ...cancelled, observedAt: 104 }],
+      [cancelled, cancelled],
+      [cancelled, drained],
+      [drained], // a drain receipt without the corresponding replay event
+    ]) {
+      const report = run(existing, unproved);
+      expect(report.inFlightDisposition).toBe("indeterminate");
+      expect(report.replay).toEqual(viewAt(ledger, existing, 103, 103, 103));
+    }
+    expect(run(completed, []).inFlightDisposition).toBe("indeterminate");
+    expect(run(completed, [cancelled]).inFlightDisposition).toBe("indeterminate");
+    for (const observedAt of [96, 99, 100, 103]) {
+      const arrival = { observedAt, event: emit(row) };
+      expect(run([...existing, arrival], [drained], { eventBindings: [{ ...eventBinding, arrival }] })
+        .inFlightDisposition).toBe("indeterminate");
+    }
+    for (const eventBindings of [
+      [],
+      [{ ...eventBinding, generation: "after-cutover" }],
+      [{ ...eventBinding, taskId: "different-task" }],
+      [{ ...eventBinding, traceId: unaffected.traceId }],
+      [{ ...eventBinding, terminalAt: 99 }], // late arrival does not move terminal time past the cut
+      [{ ...eventBinding, terminalAt: 102 }], // arrived before the claimed terminal event
+      [{ ...eventBinding, arrival: { ...terminal } }], // not a binding of this replay's arrival
+      [eventBinding, { ...eventBinding, generation: "after-cutover" }],
+    ]) {
+      const report = run(completed, [drained], { eventBindings });
+      expect(report.inFlightDisposition).toBe("indeterminate");
+      expect(report.replay).toEqual(viewAt(ledger, completed, 103, 103, 103));
+    }
+    for (const fixture of [
+      { activeAtCut: undefined },
+      { activeAtCut: { ...activeAtCut, observedAt: 99 } },
+      { activeAtCut: { ...activeAtCut, generation: "after-cutover" } },
+      { activeAtCut: { ...activeAtCut, taskId: "different-task" } },
+      { confirmationsThrough: 102 },
+      { confirmationsThrough: null },
+      { admission: { ...admission, admittedAt: 100 } },
+    ]) {
+      expect(run(completed, [drained], fixture).inFlightDisposition).toBe("indeterminate");
+      expect(run(existing, [cancelled], fixture).inFlightDisposition).toBe("indeterminate");
+    }
+    // A visible contradictory receipt must not disappear because its terminal time is invalid.
+    const contradictory = { ...drained, terminalAt: 99 };
+    for (const confirmations of [
+      [cancelled, contradictory],
+      [contradictory, cancelled],
+      [cancelled, { ...drained, terminalAt: 103 }], // terminal time after its observation
+    ]) {
+      const report = run(existing, confirmations);
+      expect(report.inFlightDisposition).toBe("indeterminate");
+      expect(report.replay).toEqual(viewAt(ledger, existing, 103, 103, 103));
+    }
+    expect(run(existing, [cancelled, { ...contradictory, observedAt: 104 }]).inFlightDisposition)
+      .toBe("cancelled-confirmed");
+    expect(run(existing, [cancelled, { ...contradictory, generation: "after-cutover" }]).inFlightDisposition)
+      .toBe("cancelled-confirmed");
+
+    // Incomplete legacy dispositions do not occlude an independently complete receipt feed.
+    const independent = run(completed, [drained], {}, 102);
+    expect(independent.inFlightDisposition).toBe("drained-confirmed");
+    expect(independent.stoppedBeforeComparison).toBeNull();
   });
 
   it("reconciles mixed-case UUIDs and rejects inconsistent rollback dispositions", () => {
