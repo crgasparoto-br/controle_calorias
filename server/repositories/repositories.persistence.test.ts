@@ -114,7 +114,8 @@ describe("extracted repositories persistence contracts", () => {
     await expect(whatsappRepository.findAllByUserId(1)).resolves.toEqual([]);
     await expect(whatsappRepository.findAllByPhoneNumber("5511999999999")).resolves.toEqual([]);
     await expect(weightRepository.findByUserId(1)).resolves.toBeNull();
-    await expect(accountRepository.purgeUserData(1)).resolves.toBeUndefined();
+    // Account deletion cannot report success without its required transaction.
+    await expect(accountRepository.purgeUserData(1)).rejects.toThrow("DATABASE_UNAVAILABLE");
   });
 
   it("builds confirmed meals with items, media and newest-first ordering", async () => {
