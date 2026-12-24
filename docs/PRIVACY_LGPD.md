@@ -87,6 +87,8 @@ O endpoint autenticado `nutrition.privacy.exportData` deve retornar os dados pri
 
 O endpoint autenticado `nutrition.privacy.requestAccountDeletion` deve remover ou desvincular dados principais vinculados ao usuário, incluindo conta, perfil, refeições, itens, mídias, favoritos, inferências, hábitos, metas, água, exercícios, preferências, restrições, gamificação, vínculos WhatsApp, contexto conversacional e logs de inferência. Alimentos criados pelo usuário podem ser desvinculados quando a remoção direta causar conflito de integridade.
 
+A exclusão com banco disponível depende da transação do repositório; indisponibilidade na leitura inicial (quando memória não é permitida) ou na aquisição do banco pelo repositório resulta em erro, sem confirmar sucesso nem limpar os domínios em memória. Somente em teste ou desenvolvimento não produtivo com fallback de memória permitido, a exclusão sem banco remove também a identidade de autenticação local e seu índice de e-mail, preserva outras contas e não reutiliza o ID removido. A exclusão persistida não apaga uma identidade local de fallback apenas por coincidir o ID numérico. A consulta do ID antigo após exclusão em memória não encontra a identidade; isso não comprova revogação global de tokens, efeitos externos ou exclusão física de objetos e backups.
+
 Backups, logs de infraestrutura fora do banco e arquivos externos em storage dependem de política operacional de retenção ou automação específica.
 
 ## Food Intelligence V2 — evidência e governança

@@ -30,6 +30,7 @@ import {
   MealProcessingResult,
 } from "./nutritionEngine";
 import { createDrizzleAccountRepository } from "./repositories/accountRepository";
+import { purgeMemoryLocalUser } from "./repositories/localAuthMemoryStore";
 import { createDrizzleAppSecretsRepository } from "./repositories/appSecretsRepository";
 import { createDrizzleExercisesRepository } from "./repositories/exercisesRepository";
 import { createDrizzleFoodCatalogRepository } from "./repositories/foodCatalogRepository";
@@ -2034,6 +2035,8 @@ const privacyService = createPrivacyService({
   getWeeklyProgress,
   getUserWhatsappConnection,
   purgeDatabaseUserData: userId => accountRepository.purgeUserData(userId),
+  canUseMemoryPersistenceFallback,
+  purgeMemoryIdentity: purgeMemoryLocalUser,
   purgeMemoryDomains: [
     userId => goalsService.clearMemory(userId),
     userId => usersService.clearMemory(userId),
