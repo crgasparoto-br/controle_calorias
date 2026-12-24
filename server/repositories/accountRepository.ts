@@ -38,7 +38,7 @@ export function createDrizzleAccountRepository(deps: {
   return {
     async purgeUserData(userId) {
       const db = await deps.getDb();
-      if (!db) return;
+      if (!db) throw new Error("DATABASE_UNAVAILABLE");
 
       // A late FK error (including from V2) must not leave the account partly purged.
       await db.transaction(async tx => {

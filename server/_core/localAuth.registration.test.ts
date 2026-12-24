@@ -2,6 +2,8 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const getDbMock = vi.hoisted(() => vi.fn());
 const hashPasswordMock = vi.hoisted(() => vi.fn(async () => "hashed-password"));
+const verifyPasswordMock = vi.hoisted(() => vi.fn(async () => false));
+const memoryFallbackMock = vi.hoisted(() => vi.fn(() => false));
 
 vi.mock("../db", () => ({
   getDb: getDbMock,
@@ -10,14 +12,15 @@ vi.mock("../db", () => ({
 vi.mock("./passwords", () => ({
   hashPassword: hashPasswordMock,
   passwordHashNeedsUpgrade: vi.fn(() => false),
-  verifyPassword: vi.fn(async () => false),
+  verifyPassword: verifyPasswordMock,
 }));
 
 vi.mock("../repositories/memoryFallback", () => ({
-  canUseMemoryPersistenceFallback: vi.fn(() => false),
+  canUseMemoryPersistenceFallback: memoryFallbackMock,
 }));
 
-const { registerLocalUser } = await import("./localAuth");
+const { registerLocalUser, authenticateLocalUser } = await import("./localAuth");
+const { purgeMemoryLocalUser } = await import("../repositories/localAuthMemoryStore");
 
 function databaseWithFindResults(findResults: unknown[][], insert?: () => Promise<unknown>) {
   const results = [...findResults];
@@ -51,6 +54,8 @@ const existingPasswordlessUser = {
 describe("registerLocalUser existing-account protection", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    memoryFallbackMock.mockReturnValue(false);
+    verifyPasswordMock.mockReset().mockResolvedValue(false);
   });
 
   it("does not adopt a passwordless existing identity through public registration", async () => {
@@ -86,5 +91,38 @@ describe("registerLocalUser existing-account protection", () => {
       })
     ).rejects.toThrow("EMAIL_ALREADY_REGISTERED");
     expect(insertValues).toHaveBeenCalledTimes(1);
+  });
+
+  it("refuses an in-flight memory login after deletion and replacement of the same email", async () => {
+    getDbMock.mockResolvedValue(null);
+    memoryFallbackMock.mockReturnValue(true);
+    const input = { name: "Fixture", email: "race@example.invalid", password: "SyntheticFixture123!" };
+    const original = await registerLocalUser(input);
+
+    let entered!: () => void;
+    let release!: (value: boolean) => void;
+    const checking = new Promise<void>(resolve => { entered = resolve; });
+    const verification = new Promise<boolean>(resolve => { release = resolve; });
+    verifyPasswordMock.mockImplementationOnce(async () => {
+      entered();
+      return verification;
+    });
+    const login = authenticateLocalUser(input);
+    const rejected = expect(login).rejects.toThrow("INVALID_CREDENTIALS");
+    let replacement: Awaited<ReturnType<typeof registerLocalUser>> | undefined;
+    try {
+      await checking;
+      purgeMemoryLocalUser(original.id);
+      replacement = await registerLocalUser(input);
+      expect(replacement.id).not.toBe(original.id);
+    } finally {
+      release(true);
+      try {
+        await rejected;
+      } finally {
+        purgeMemoryLocalUser(original.id);
+        if (replacement) purgeMemoryLocalUser(replacement.id);
+      }
+    }
   });
 });

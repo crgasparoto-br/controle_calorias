@@ -3,14 +3,14 @@ import { eq } from "drizzle-orm";
 import { users, type User, type UserWithPasswordHash } from "../../drizzle/schema";
 import * as db from "../db";
 import { canUseMemoryPersistenceFallback } from "../repositories/memoryFallback";
+import {
+  createMemoryLocalUser,
+  getMemoryLocalUserByEmail,
+  getMemoryLocalUserById,
+} from "../repositories/localAuthMemoryStore";
 import { hashPassword, passwordHashNeedsUpgrade, verifyPassword } from "./passwords";
 
 type LocalUserWithPassword = UserWithPasswordHash;
-type MemoryUser = UserWithPasswordHash;
-
-const memoryUsersById = new Map<number, MemoryUser>();
-const memoryUserIdsByEmail = new Map<string, number>();
-let memoryUserSequence = 1;
 
 function normalizeEmail(email: string) {
   return email.trim().toLowerCase();
@@ -36,29 +36,10 @@ function createMemoryUser(input: {
   email: string;
   passwordHash: string;
 }): User {
-  const normalizedEmail = normalizeEmail(input.email);
-  if (memoryUserIdsByEmail.has(normalizedEmail)) {
-    throw new Error("EMAIL_ALREADY_REGISTERED");
-  }
-
-  const now = new Date();
-  const id = memoryUserSequence++;
-  const user: MemoryUser = {
-    id,
-    openId: buildLocalOpenId(),
-    name: input.name,
-    email: normalizedEmail,
-    loginMethod: "password",
-    passwordHash: input.passwordHash,
-    role: "user",
-    createdAt: now,
-    updatedAt: now,
-    lastSignedIn: now,
-  };
-
-  memoryUsersById.set(id, user);
-  memoryUserIdsByEmail.set(normalizedEmail, id);
-  return stripPasswordHash(user);
+  return stripPasswordHash(createMemoryLocalUser({
+    ...input,
+    email: normalizeEmail(input.email),
+  }, buildLocalOpenId));
 }
 
 function selectUserPublicFields() {
@@ -153,11 +134,13 @@ export async function authenticateLocalUser(input: {
 
   if (!database) {
     assertMemoryPersistenceFallbackAllowed();
-    const memoryUserId = memoryUserIdsByEmail.get(normalizedEmail);
-    const memoryUser = memoryUserId ? memoryUsersById.get(memoryUserId) : null;
+    const memoryUser = getMemoryLocalUserByEmail(normalizedEmail);
     if (
       !memoryUser ||
-      !(await verifyPassword(input.password, memoryUser.passwordHash))
+      !(await verifyPassword(input.password, memoryUser.passwordHash)) ||
+      // The password check awaits. A removed or replaced identity must not
+      // become authenticated through an earlier reference to the deleted row.
+      getMemoryLocalUserByEmail(normalizedEmail) !== memoryUser
     ) {
       throw new Error("INVALID_CREDENTIALS");
     }
@@ -188,7 +171,7 @@ export async function getLocalUserById(userId: number) {
 
   if (!database) {
     assertMemoryPersistenceFallbackAllowed();
-    const memoryUser = memoryUsersById.get(userId);
+    const memoryUser = getMemoryLocalUserById(userId);
     return memoryUser ? stripPasswordHash(memoryUser) : undefined;
   }
 

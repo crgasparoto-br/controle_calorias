@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createPrivacyService } from "./service";
+import { createDrizzleAccountRepository } from "../../repositories/accountRepository";
 
 function createDeps(overrides: Partial<Parameters<typeof createPrivacyService>[0]> = {}) {
   return {
@@ -18,6 +19,8 @@ function createDeps(overrides: Partial<Parameters<typeof createPrivacyService>[0
     getWeeklyProgress: vi.fn(async () => ({ weight: { current: 70 } })),
     getUserWhatsappConnection: vi.fn(async () => null),
     purgeDatabaseUserData: vi.fn(async () => undefined),
+    canUseMemoryPersistenceFallback: vi.fn(() => true),
+    purgeMemoryIdentity: vi.fn(),
     purgeMemoryDomains: [] as Array<(userId: number) => void>,
     ...overrides,
   };
@@ -123,13 +126,15 @@ describe("privacy service", () => {
       const failure = new Error("fixture: foreign-key restriction");
       const purgeDatabaseUserData = vi.fn(async () => { throw failure; });
       const purgeMemoryDomains = [vi.fn(), vi.fn()];
+      const purgeMemoryIdentity = vi.fn();
       const service = createPrivacyService({
         ...createDeps(),
         getDb: async () => ({}),
-        purgeDatabaseUserData, purgeMemoryDomains,
+        purgeDatabaseUserData, purgeMemoryDomains, purgeMemoryIdentity,
       });
       await expect(service.requestUserAccountDeletion(41)).rejects.toBe(failure);
       expect(purgeDatabaseUserData).toHaveBeenCalledOnce();
+      expect(purgeMemoryIdentity).not.toHaveBeenCalled();
       expect(purgeMemoryDomains[0]).not.toHaveBeenCalled();
       expect(purgeMemoryDomains[1]).not.toHaveBeenCalled();
     });
@@ -146,6 +151,8 @@ describe("privacy service", () => {
       const result = await service.requestUserAccountDeletion(11);
 
       expect(deps.purgeDatabaseUserData).toHaveBeenCalledWith(11);
+      expect(deps.purgeMemoryIdentity).not.toHaveBeenCalled();
+      expect(deps.canUseMemoryPersistenceFallback).not.toHaveBeenCalled();
       expect(purgeA).toHaveBeenCalledWith(11);
       expect(purgeB).toHaveBeenCalledWith(11);
       expect(result.success).toBe(true);
@@ -162,7 +169,33 @@ describe("privacy service", () => {
       await service.requestUserAccountDeletion(3);
 
       expect(deps.purgeDatabaseUserData).not.toHaveBeenCalled();
+      expect(deps.purgeMemoryIdentity).toHaveBeenCalledWith(3);
       expect(purgeA).toHaveBeenCalledWith(3);
+    });
+
+    it("does not purge memory or confirm deletion when required persistence is unavailable", async () => {
+      const purgeDomain = vi.fn();
+      const deps = createDeps({
+        canUseMemoryPersistenceFallback: vi.fn(() => false),
+        purgeMemoryDomains: [purgeDomain],
+      });
+      await expect(createPrivacyService(deps).requestUserAccountDeletion(7)).rejects.toThrow("DATABASE_UNAVAILABLE");
+      expect(deps.purgeDatabaseUserData).not.toHaveBeenCalled();
+      expect(deps.purgeMemoryIdentity).not.toHaveBeenCalled();
+      expect(purgeDomain).not.toHaveBeenCalled();
+    });
+
+    it("does not purge memory or confirm deletion when the repository's second database read is unavailable", async () => {
+      const repository = createDrizzleAccountRepository({ getDb: async () => null });
+      const purgeDomain = vi.fn();
+      const deps = createDeps({
+        getDb: vi.fn(async () => ({})),
+        purgeDatabaseUserData: repository.purgeUserData,
+        purgeMemoryDomains: [purgeDomain],
+      });
+      await expect(createPrivacyService(deps).requestUserAccountDeletion(7)).rejects.toThrow("DATABASE_UNAVAILABLE");
+      expect(deps.purgeMemoryIdentity).not.toHaveBeenCalled();
+      expect(purgeDomain).not.toHaveBeenCalled();
     });
 
     it("continues purging remaining domains when one memory domain has no data for the user", async () => {

@@ -25,6 +25,8 @@ export type PrivacyExportDeps = {
 export type PrivacyAccountDeletionDeps = {
   getDb: () => Promise<unknown>;
   purgeDatabaseUserData: (userId: number) => Promise<void>;
+  canUseMemoryPersistenceFallback: () => boolean;
+  purgeMemoryIdentity: (userId: number) => void;
   purgeMemoryDomains: Array<(userId: number) => void>;
 };
 
@@ -117,6 +119,13 @@ export function createPrivacyService(deps: PrivacyExportDeps & PrivacyAccountDel
     const db = await deps.getDb();
     if (db) {
       await deps.purgeDatabaseUserData(userId);
+    } else {
+      if (!deps.canUseMemoryPersistenceFallback()) {
+        throw new Error("DATABASE_UNAVAILABLE");
+      }
+      // Memory identities have their own numeric ID namespace. A persisted
+      // account with the same ID must never delete one of these identities.
+      deps.purgeMemoryIdentity(userId);
     }
 
     for (const purgeDomain of deps.purgeMemoryDomains) {
