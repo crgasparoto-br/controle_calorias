@@ -1052,3 +1052,71 @@ validação oficial integral, aprovação da rota de captura e autorizações
 específicas antes da captura e antes da abertura da referência. AC5 e F34
 histórico permanecem separados; não se contabiliza pré-voo ou teste
 sintético como homologação A3 ou liberação da migração de canais.
+
+
+### Perfil individual adicional v2 (somente referência e avaliação test-only)
+
+`a3-individual-material-proof-v2` possui manifesto e recibo próprios,
+com os mesmos pinos de entrada, léxico, relógio, ADR, lockfile, parser e
+comparador. Os três pontos de entrada com sufixo `V2` não aceitam selos
+v1; os pontos de entrada anteriores continuam no perfil v1. Nenhuma
+alteração de formato ou produtor R3/R4, captura oficial ou regra de AC5.
+
+Cada linha de referência v2 declara `facts`, `outsideFood` e
+`nominalAuthorities` (arrays explícitos, ainda que vazios). A cobertura
+é dos spans atômicos UTF-16 do original, incluindo os trechos declarados
+fora do escopo alimentar, sem sobreposição e sem esconder material em
+escopos largos. Um trecho `politeness` exige literal exato e testemunho
+restrito de cortesia isolada na extremidade, sem conflito léxico, inclusive
+quando o termo governado literal atravessa a fronteira do span, com
+pontuação e variação de caixa; frase
+desconhecida, unidade, medida, negação, qualificador ou comando não é
+aceito por mera classificação autoral. `operation-clue-unmeasured` admite
+somente a categoria fechada de verbos de consumo na primeira pessoa,
+pretérito (comi, almocei, jantei, lanchei, tomei, bebi, consumi, com
+pronome eu opcional), em prefixo delimitado; a operação
+continua significativa segundo a ADR §7, registrada separadamente como
+não medida e impede declarar caso completo. Data, destino, comando ou
+ambiguidade fora do recorte continuam recusados; não criar parser de operação.
+
+Nominal composto/hifenizado exige span/literal, ID e variante da entrada
+governada exata no snapshot independente já fixado. Verificar átomos,
+papéis, conflitos e o termo literal da entrada, sem adicionar aliases
+por caso; qualificador material separado não é encoberto pelo nominal.
+A identidade composta do dono exige também seu vínculo léxico declarado.
+A referência não autentica autoria/custódia pela mera presença desses
+campos; a decisão independente e o pré-registro permanecem necessários.
+
+`pending-increment-extended` declara `operatorLiteral` e
+`operatorKind: additive` no span exato, limitados às expressões aditivas
+mais, a mais, acréscimo de (com ou sem acento). Admite uma medida canônica
+numericamente verificável no literal, uma indefinição de porção via
+`indefinite` (span, literal exato, `kind: uncertain-portion`, da categoria
+fechada definida no helper), OU `unresolvedUnitMeasure` com medida,
+numeral e unidade ancorados separadamente, valor numeral exato e ID/alvo
+de uma única entrada governada do tipo unit_term ou portion_term; o motivo
+é `governed-unit-without-canonical-proof`. Essa unidade não pode já ser
+canonicamente reconhecida. Não inferir conversão nem valor de palavras
+numerais não comprovadas. Os três modos de medida são mutuamente
+exclusivos. O marcador e a indefinição não podem encobrir termo governado
+que intersecte os spans. Literal desconhecido, marcadores não aditivos,
+unidade não governada, numeral não verificável ou quantidade qualificada
+fora da gramática continuam recusados; nenhuma aceitação irrestrita por
+classificação autoral. O recorte não é um parser de operações nem de
+medidas. Cada extensão ainda exige cobertura atômica local, operandos
+quando presentes, e vínculo `owner_unknown` ou
+`owner_ambiguous` com alternativas por spans distintos de donos já
+inventariados no caso. Não inventar observation IDs, escolher alternativa,
+converter porção em gramas ou aceitar um escopo retido como prova do fato.
+O R3 atualmente validado não comprova essas formas estendidas: permanecem
+no denominador (`unsupportedReferenceFacts`), ausência é missing e wire
+inadequado é mismatch/recusa, nunca abstention credit ou caso completo.
+`operationUnmeasured` é contabilizado separadamente das expectativas
+alimentares. A comparação continua apenas diagnóstico, sem autorização de
+persistência, decisão de produto, equivalência retroativa ou aceite A3.
+
+Os controles são públicos e fictícios. Os wires explicitamente construídos
+para provar um oráculo não demonstram capacidade de produção do parser.
+Não acessar coorte, gabarito, reserva, captura, R2/R3/R4 produtivos ou
+dados reais para ajustar estes critérios; se a representação independente
+não for comprovada pela saída, manter a lacuna e o denominador.
