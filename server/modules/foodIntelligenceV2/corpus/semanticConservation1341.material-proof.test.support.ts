@@ -47,6 +47,14 @@ const resultSchema = z.union([
   z.strictObject({ diagnosticProfile, ok: z.literal(false), reason: z.enum(["unsupported-input", "invalid-material-observations"]) }),
 ]);
 const outputsSchema = z.array(z.strictObject({ id, result: resultSchema })).max(maxCases);
+// New wire only; the old result/output enum and schema remain unchanged.
+const ownerAlternativeWire = z.literal("r3-pending-owner-alternatives-v1");
+const ownerAlternativeResultSchema = z.union([
+  resultSchema.options[0].extend({ diagnosticProfile: ownerAlternativeWire }),
+  resultSchema.options[1].extend({ diagnosticProfile: ownerAlternativeWire }),
+  resultSchema.options[2].extend({ diagnosticProfile: ownerAlternativeWire }),
+]);
+const ownerAlternativeOutputsSchema = z.array(z.strictObject({ id, result: ownerAlternativeResultSchema })).max(maxCases);
 const clarificationProfile = "r4-clarification-public-proof-v1";
 const lexicalUtc = z.string().refine(value => {
   const clock = new Date(value);
@@ -1534,7 +1542,7 @@ export function comparePublicClarificationProof(
 /** Shared test-only primitives for a distinct, individually authored profile. No
  * existing profile, validator, producer or caller changes behavior. */
 export const individualMaterialProofPrimitives = {
-  manifestSchema, receiptSchema, outputsSchema, labelsSchema, lexicalUtc, lexicalRow,
+  manifestSchema, receiptSchema, outputsSchema, ownerAlternativeOutputsSchema, labelsSchema, lexicalUtc, lexicalRow,
   verifyInputBytes, verifyReceiptBytes, pin, decode, index, sourceRef, key, same,
   inside, literal, realSpan, scopeOf, verifyCaptureProvenance, absentQuantity,
   nominalAtoms, nominalAuthority, spelling, uniqueNominalRole, lexicalRolesFor,

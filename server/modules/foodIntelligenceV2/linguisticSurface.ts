@@ -467,6 +467,7 @@ function isLosslessWrittenDecimal(literal: string, amount: number): boolean {
 
 export type PendingIncrementMode = {
   readonly allowUnquantified: boolean;
+  readonly allowExplicitOwnerAlternatives?: true;
   readonly retainWrittenMeasure?: true;
   readonly proveTerminalNominal?: (observedLiteral: string) => boolean;
 };
@@ -565,10 +566,43 @@ export function hasWrittenClarificationContext(source: string, span: Span): bool
 export type PendingIncrementCue = {
   operator: Segment;
   writtenPrefix?: WrittenClarificationPrefix;
+  ownerMentions?: readonly Segment[];
 } & (
   | { measureSpan: Span; value: number; unit: string }
   | { measureSpan: null; value: null; unit: null }
 );
+
+/** Exact measured alternative destinations in one isolated clause only.
+ * These source slots do not establish an owner until the final observed rows
+ * prove every literal uniquely. No vocabulary or identity resolution. */
+function readExplicitOwnerAlternatives(suffix: Segment, operator: Segment,
+  units: readonly GovernedUnitAlias[], lexicalName: RegExp): PendingIncrementCue | undefined {
+  const marker = /[ \t]+[Pp][Aa][Rr][Aa][ \t]+/u.exec(suffix.text);
+  if (!marker) return undefined;
+  const prefix = suffix.text.slice(0, marker.index);
+  const slots: FoodQuantitySourceSpans = {};
+  const measure = readQuantity(prefix, units, true, slots);
+  if (measure.value === null || !Number.isFinite(measure.value) || measure.value <= 0 ||
+      measure.unit === null || measure.name || measure.uncertain || measure.governedAlias ||
+      slots.quantity?.start !== 0 || slots.quantity.end !== prefix.length) return undefined;
+  const first = marker.index + marker[0].length;
+  const rest = suffix.text.slice(first);
+  const separators = [...rest.matchAll(/[ \t]+[Oo][Uu][ \t]+[Pp][Aa][Rr][Aa][ \t]+/gu)];
+  if (!separators.length || separators.length >= FOOD_CONTRACT_LIMITS.observations) return undefined;
+  const ownerMentions: Segment[] = [];
+  let start = 0;
+  for (const separator of [...separators, { index: rest.length, 0: "" }]) {
+    const name = rest.slice(start, separator.index);
+    if (name.length > FOOD_CONTRACT_LIMITS.nameText || !lexicalName.test(name) ||
+        foldFoodSurface(name).split(/[^\p{L}\p{M}\p{N}]+/u).some(word =>
+          ["e", "ou", "para", "com", "sem", "nao", "nem", "nunca", "mais"].includes(word))) return undefined;
+    const at = suffix.start + first + start;
+    ownerMentions.push({ text: name, start: at, end: at + name.length });
+    start = separator.index + separator[0].length;
+  }
+  return { operator, ownerMentions, measureSpan: { start: suffix.start, end: suffix.start + prefix.length },
+    value: measure.value, unit: measure.unit };
+}
 
 export type MaterialSegmentSyntax = {
   measure: ExplicitIngredientMeasure | null;
@@ -1008,7 +1042,13 @@ export function splitFoodSurface(
             measureSpan: { start: suffix.start, end: suffix.end },
             value: amount.value, unit: amount.unit,
           };
-        } else if (pendingIncrementMode?.allowUnquantified && !indefiniteBlockedBlocks.has(stopIndex) &&
+        } else if (pendingIncrementMode.allowExplicitOwnerAlternatives &&
+            !enclosedRanges.some(range => range.start < part.end && range.end > part.start) &&
+            !hasProtectedPhrase(part.text, protectedTerms)) {
+          pendingIncrement = readExplicitOwnerAlternatives(suffix,
+            { start: op.index, end: operatorEnd, text: op[0] }, governedUnits, lexicalName);
+        }
+        if (!pendingIncrement && pendingIncrementMode?.allowUnquantified && !indefiniteBlockedBlocks.has(stopIndex) &&
             !indefiniteProtected?.increment.has(op.index - (block?.start ?? 0)) &&
             /^[Uu][Mm][ \t]+[Pp][Oo][Uu][Cc][Oo]$/u.test(suffix.text)) {
           // In this diagnostic dialect the isolated indefinite quantifier
