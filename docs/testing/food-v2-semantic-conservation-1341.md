@@ -1120,3 +1120,48 @@ para provar um oráculo não demonstram capacidade de produção do parser.
 Não acessar coorte, gabarito, reserva, captura, R2/R3/R4 produtivos ou
 dados reais para ajustar estes critérios; se a representação independente
 não for comprovada pela saída, manter a lacuna e o denominador.
+
+## Diagnóstico versionado de alternativas explícitas de dono (AC4/AC7)
+
+`r3-pending-owner-alternatives-v1` é um opt-in inativo separado. Usa o
+mesmo schema R3, sem alterar a projeção ordinária, R2, R4 ou os perfis v1/v2.
+Conserva somente a cláusula inteira de incremento com medida explícita
+e destinos literais alternativos (*para* nominal, *ou para* nominal). Cada
+destino precisa denotar exatamente uma ocorrência nominal anterior,
+observada e não vetada na mesma fonte, modalidade e texto original, com
+evidência de nome literal e span UTF-16. Não infere por proximidade, variantes,
+sinônimos, ordem ou lista de alimentos; alternativa faltante, repetida,
+homônima ou contexto protegido/negado/ambíguo preserva `affected` sem filho
+tipado. Por conservadorismo, um escopo anterior retido impede confirmar a
+unicidade do conjunto. Uma continuação sem destinos explícitos mantém os
+controles históricos de `owner_unknown`. Somente um conjunto integral
+com pelo menos dois IDs distintos pode usar `owner_ambiguous`, com quantidade
+material ancorada e sem materializar identidade, ingrediente ou alvo.
+O wire não representa a âncora individual da menção de destino: a prova
+do conjunto de ocorrências não certifica essa âncora nem uma identidade
+nutricional.
+
+`a3-generic-reference-v3` é o sucessor do mesmo comparador genérico para
+esse wire exclusivo, com manifesto, recibo e pins próprios. Não reutilizar
+selos anteriores. A capacidade adicional exige referência independente
+com alternativas distintas, alvo nulo, quantidade exata e donos suportados,
+cujo escopo e âncora de nome sejam anteriores ao incremento (a observação
+vinculada no wire também deve anteceder a pendência);
+o comparador reconcilia cada dono/medida e inversa antes de vincular o
+conjunto exato de IDs às alternativas autorais. Ausência, candidato extra,
+âncora trocada ou referência suportada não provada não recebe crédito.
+Classes não mensuráveis continuam no denominador; o contexto/menção de
+destino não codificado permanece não mensurado. A autoridade da
+classificação autoral continua dependente de revisão independente.
+
+O retorno `privateTrace` apenas deste sucessor reúne fatos, disposições e
+ocorrências consideradas com IDs/âncoras, separando vínculo provado de
+observação examinada; filhos ausentes preservam a identidade da ocorrência
+afetada. Inclui duplicidades, extras e pares e reconcilia os agregados do
+mesmo comparador. Não é outro oráculo. Manter a trilha e o relatório
+individual exclusivamente na custódia privada; usar somente a projeção
+`summarizeGenericReferenceV3` para obter os agregados sem IDs/âncoras; compartilhar somente
+agregados autorizados, nunca IDs, spans, rótulos ou saídas individuais em
+logs, issues ou chats públicos. As fixtures públicas demonstram apenas
+este recorte estrutural/diagnóstico; não medem generalização, efeitos
+operacionais, AC3/AC5/AC9, F34, homologação ou acurácia privada.

@@ -1,11 +1,11 @@
 import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { FOOD_CONTRACT_LIMITS } from "../contracts";
-import { diagnoseFoodMaterialClarificationEvidence, diagnoseFoodMaterialPendingIncrements, diagnoseFoodMaterialUnquantifiedIncrements, type GovernedLexiconEntry } from "../linguisticComprehension";
+import { diagnoseFoodMaterialClarificationEvidence, diagnoseFoodMaterialPendingIncrements, diagnoseFoodMaterialUnquantifiedIncrements, diagnoseFoodMaterialOwnerAlternatives, type GovernedLexiconEntry } from "../linguisticComprehension";
 import { parseFoodMaterialObservationBatch, type FoodMaterialObservation } from "../schemas";
 import { comparePublicClarificationProof, comparePublicTextTranscriptPreservation, compareSealedMaterialProof, compareSealedUnquantifiedMaterialProof, compareSealedUnquantifiedMaterialProofWithPlan, compareSealedUnquantifiedMaterialPairs, prepareMaterialProofInputs, prepareUnquantifiedMaterialProofInputs, preflightUnquantifiedMaterialProofReference } from "./semanticConservation1341.material-proof.test.support";
 
-import { genericReferenceProfile,genericReferenceProfileV2,prepareGenericReferenceInputs,prepareGenericReferenceInputsV2,preflightGenericReference,preflightGenericReferenceV2,compareGenericReference,compareGenericReferenceV2 } from "./semanticConservation1341.generic-reference.test.support";
+import { genericReferenceProfile,genericReferenceProfileV2,prepareGenericReferenceInputs,prepareGenericReferenceInputsV2,preflightGenericReference,preflightGenericReferenceV2,compareGenericReference,compareGenericReferenceV2,genericReferenceProfileV3,prepareGenericReferenceInputsV3,preflightGenericReferenceV3,compareGenericReferenceV3,summarizeGenericReferenceV3 } from "./semanticConservation1341.generic-reference.test.support";
 
 const ref = {
   studyId: "b".repeat(32), parserSha: "c".repeat(40), comparatorSha: "d".repeat(40),
@@ -1663,4 +1663,394 @@ describe.each(["text", "audio_transcript"] as const)("public R4 whole-food contr
         .toBe("member-unproved");
     }
   });
+});
+
+describe("public R3-v2 candidate-owner observation #1341 AC4", () => {
+  it.each(["text", "audio_transcript"] as const)(
+    "retains explicitly named alternative owners without guessing in %s",
+    async modality => {
+      // Authored public wording and independent literal anchors, not labels
+      // reconstructed from the capture. This tests diagnostic observation only.
+      const origin = modality === "text" ? "text" : "transcription";
+      const owners = [
+        { scope: "2 g de milho", name: "milho", value: 2 },
+        { scope: "3 g de abóbora", name: "abóbora", value: 3 },
+        { scope: "4 g de aveia", name: "aveia", value: 4 },
+      ] as const;
+      const probe = async (clause: string, marker: string, id: number) => {
+        const rawText = owners[0].scope + "; " + owners[1].scope + "; " + clause + "; " + owners[2].scope;
+        const entry = input(id, rawText, modality);
+        const sourceRef = "c1b:" + entry.id;
+        const result = await diagnoseFoodMaterialOwnerAlternatives({
+          rawText, sourceRef, modality, lexiconRevision: ref.lexiconRevision, ownerUserId: null,
+          locale: "pt-BR", now: new Date("2026-11-25T00:00:00Z"),
+        }, { load: async () => [] });
+        if (result.ok || result.reason !== "unproven-material") {
+          throw new Error(marker + ":result-boundary:" + (result.ok ? "ok" : result.reason));
+        }
+        expect(result.observations, marker + ":independent-owner-count").toHaveLength(3);
+        const observed = owners.map(({ scope, name, value }) => {
+          const span = at(rawText, scope);
+          const matches = result.observations.filter(o =>
+            o.surfaceSpan.span?.start === span.start && o.surfaceSpan.span.end === span.end);
+          expect(matches, marker + ":owner-unique:" + name).toHaveLength(1);
+          const owner = matches[0];
+          expect(owner, marker + ":owner-provenance:" + name).toMatchObject({
+            rawInput: rawText, modality, surfaceSpan: { sourceRef, span },
+            quantityHints: { value, unit: "g" }, materialClaims: [],
+          });
+          const nameEvidence = owner.evidence.filter(e => e.field === "identity.foodName" && e.origin === origin);
+          expect(nameEvidence, marker + ":owner-name:" + name).toEqual([expect.objectContaining({
+            value: name, anchor: expect.objectContaining({ sourceRef, span: at(rawText, name, span.start) }),
+          })]);
+          const quantityEvidence = owner.evidence.filter(e => e.field === "quantity.value");
+          expect(quantityEvidence, marker + ":owner-quantity:" + name)
+            .toEqual([expect.objectContaining({ value, unit: "g", origin, anchor: expect.objectContaining({ sourceRef }) })]);
+          const quantitySpan = quantityEvidence[0].anchor.span;
+          expect(quantitySpan, marker + ":owner-quantity-anchor:" + name).not.toBeNull();
+          if (!quantitySpan) throw new Error(marker + ":quantity-span-absent");
+          expect(quantitySpan.start).toBeGreaterThanOrEqual(span.start);
+          expect(quantitySpan.end).toBeLessThanOrEqual(span.end);
+          expect(rawText.slice(quantitySpan.start, quantitySpan.end)).toContain(value + " g");
+          expect(owner.identityHints.foodName, marker + ":owner-normalized-name:" + name)
+            .toBe(name === "abóbora" ? "abobora" : name);
+          return owner;
+        });
+        const scope = at(rawText, clause);
+        expect(result.affected, marker + ":affected-count").toHaveLength(1);
+        const [affected] = result.affected;
+        expect(affected.surfaceSpan, marker + ":affected-scope").toMatchObject({ sourceRef, span: scope });
+        const pending = affected.pendingObservation;
+        if (!pending) throw new Error(marker + ":typed-pending-absent-after-affected-scope");
+        expect(pending, marker + ":pending-unmaterialized").toMatchObject({
+          observationId: affected.observationId, rawInput: rawText, modality,
+          surfaceSpan: affected.surfaceSpan, identityHints: { foodName: null },
+          quantityHints: { value: null, unit: null },
+        });
+        expect(pending.materialClaims, marker + ":claim-count").toHaveLength(1);
+        const [claim] = pending.materialClaims;
+        if (claim.kind !== "increment") throw new Error(marker + ":not-increment");
+        expect(claim, marker + ":measure-and-target").toMatchObject({
+          ingredient: null, target: null, unresolvedAmount: { value: 1, unit: "g" },
+          binding: { status: "unresolved" },
+        });
+        expect(pending.evidence, marker + ":exact-operator-and-measure").toEqual(expect.arrayContaining([
+          expect.objectContaining({ evidenceId: claim.operatorEvidenceId, field: "material.increment",
+            origin, value: "mais", anchor: expect.objectContaining({ sourceRef, span: at(rawText, "mais", scope.start) }) }),
+          expect.objectContaining({ evidenceId: claim.unresolvedAmount?.evidenceId, field: "material.amount",
+            origin, value: 1, unit: "g", anchor: expect.objectContaining({ sourceRef, span: at(rawText, "1 g", scope.start) }) }),
+        ]));
+        expect(parseFoodMaterialObservationBatch([...observed, pending]).ok, marker + ":canonical-batch").toBe(true);
+        return { observed, pending, claim, entry, result };
+      };
+      // Nearby food rows alone do not establish any owner.
+      const unknown = await probe("mais 1 g", "N", 2);
+      expect(unknown.claim.binding, "N:unknown-candidates").toEqual({
+        status: "unresolved", reason: "owner_unknown", candidateObservationIds: [],
+      });
+      const known = await probe("mais 1 g para milho ou para abóbora", "P", 1);
+      const expectedIds = known.observed.slice(0, 2).map(o => o.observationId).sort();
+      const exactCandidates = (claim: typeof known.claim) => {
+        expect(claim.binding.status).toBe("unresolved");
+        if (claim.binding.status !== "unresolved") throw new Error("P:wrong-binding");
+        expect(claim.binding.reason, "P:known-owner-reason").toBe("owner_ambiguous");
+        expect([...claim.binding.candidateObservationIds].sort(), "P:exact-owned-occurrences").toEqual(expectedIds);
+      };
+      exactCandidates(known.claim);
+      // This impostor is schema-valid and refers only to observed occurrences
+      // of the same source, but the independent wording excludes aveia.
+      const wrong = structuredClone(known.pending);
+      const [wrongClaim] = wrong.materialClaims;
+      if (wrongClaim.kind !== "increment") throw new Error("P:wrong-control-claim");
+      wrongClaim.binding = { status: "unresolved", reason: "owner_ambiguous",
+        candidateObservationIds: [expectedIds[0], known.observed[2].observationId] };
+      expect(parseFoodMaterialObservationBatch([...known.observed, wrong]).ok).toBe(true);
+      expect(() => exactCandidates(wrongClaim)).toThrow("P:exact-owned-occurrences");
+      // Historical v2's explicit limit is intentionally unchanged.
+      for (const { entry, result } of [known, unknown]) {
+        const old = await diagnoseFoodMaterialUnquantifiedIncrements({
+          rawText: entry.text, sourceRef: "c1b:" + entry.id, modality, lexiconRevision: ref.lexiconRevision,
+          ownerUserId: null, locale: "pt-BR", now: new Date("2026-11-25T00:00:00Z"),
+        }, { load: async () => [] });
+        if (old.ok || old.reason !== "unproven-material") throw Error("historic-profile-boundary");
+        if (entry.id === known.entry.id) {
+          expect(old.observations).toEqual(result.observations);
+          expect(old.affected).toEqual(result.affected.map(({ pendingObservation: _child, ...held }) => held));
+        } else {
+          expect(old).toEqual({ ...result, diagnosticProfile: "r3-pending-increment-v2" });
+        }
+      }
+
+      // Source-authored atomic inventory; the destination context is required
+      // but unmeasured, and the expected owner set is independent of observed IDs.
+      function reference(entry: Input, explicit: boolean) {
+        const atoms: {id:string;role:string;literal:string;sourceRef:string;span:{start:number;end:number}}[]=[];
+        let offset=0;
+        const add=(id:string,role:string,literal:string)=>{
+          const span={start:offset,end:offset+literal.length};offset=span.end;
+          atoms.push({id,role,literal,sourceRef:"c1b:"+entry.id,span});return span;
+        };
+        const sep=(id:string,literal=" ")=>add(id,"separator",literal);
+        const facts:Record<string,unknown>[]=[];
+        const amount=(id:string,kind:string,target:string,value:number,measure:{start:number;end:number},scope:{start:number;end:number},
+          serving:{start:number;end:number}|null)=>({id,kind:"quantity",scope,target:{kind,id:target},status:"exact",
+            alternatives:[],numeral:id+"n",unit:id+"u",portion:null,measure,serving,value,unitCode:"g",reason:null});
+        const owner=(id:string,value:number,name:string,nameKey:string)=>{
+          const start=offset;
+          add(id+"qn","numeral",String(value));sep(id+"s1");add(id+"qu","unit","g");
+          const measure={start,end:offset};sep(id+"s2");add(id+"de","connector","de");
+          const serving={start,end:offset};sep(id+"s3");add(id+"name","name",name);
+          const scope={start,end:offset};
+          facts.push({id,kind:"owner",scope,name:id+"name",nameKey},amount(id+"q","owner",id,value,measure,scope,serving),
+            {id:id+"connector",kind:"connector",scope,atom:id+"de",relation:id+"q"});
+        };
+        owner("corn",2,"milho","milho");sep("break1","; ");
+        owner("pumpkin",3,"abóbora","abobora");sep("break2","; ");
+        const start=offset;
+        add("op","increment","mais");sep("is1");const measureStart=offset;
+        add("incqn","numeral","1");sep("is2");add("incqu","unit","g");
+        const measure={start:measureStart,end:offset};
+        if(explicit){sep("is3");const span=add("dest","context","para milho ou para abóbora");
+          facts.push({id:"destination",kind:"context",scope:span,atom:"dest",status:"unknown",reason:"mention-anchors-not-on-wire"});}
+        const scope={start,end:offset};
+        facts.push({id:"inc",kind:"increment",scope,operator:"op",operand:null,binding:explicit?
+          {status:"unresolved",reason:"owner_ambiguous",alternatives:[{owner:"corn",target:null},{owner:"pumpkin",target:null}]}:
+          {status:"unresolved",reason:"owner_unknown",alternatives:[]}},amount("incq","increment","inc",1,measure,scope,null));
+        sep("break3","; ");owner("oat",4,"aveia","aveia");
+        expect(atoms.map(a=>a.literal).join("")).toBe(entry.text);
+        return {id:entry.id,atoms,facts};
+      }
+      const entries=[known.entry,unknown.entry];
+      const labels=entries.map((entry,i)=>reference(entry,i===0));
+      const pair={id:"4".repeat(32),left:entries[0].id,right:entries[1].id,relation:"change",
+        aligned:labels[0].facts.map(f=>[f.id,labels[1].facts.some(other=>other.id===f.id)?f.id:null]),
+        changed:labels[0].facts.flatMap((f,i)=>f.id==="inc"||f.id==="destination"?[i]:[])};
+      const labelBytes=json({nonce:"3".repeat(64),rows:labels,pairs:[pair]});
+      const lexicalAtUtc="2026-11-25T00:00:00.000Z";
+      const outputRows=[{id:known.entry.id,result:known.result},{id:unknown.entry.id,result:unknown.result}];
+      const packet=(rows:unknown[]=outputRows,profileId:string=genericReferenceProfileV3,referenceBytes=labelBytes)=>{
+        const sealed=seal(entries,rows,[],{profile:"r3-material-proof-v2"},[]);
+        const manifest=json({...JSON.parse(sealed.manifest.toString()),profile:profileId,lexicalAtUtc,labelsSha256:digest(referenceBytes)});
+        const receipt=json({...JSON.parse(sealed.receipt.toString()),profile:profileId,lexicalAtUtc,manifestSha256:digest(manifest)});
+        return {...sealed,manifest,receipt,labels:referenceBytes,pinnedManifestSha256:digest(manifest),pinnedReceiptSha256:digest(receipt),
+          expectedLexicalAtUtc:lexicalAtUtc,readLabels:vi.fn(()=>referenceBytes)};
+      };
+      const sealed=packet();
+      expect(preflightGenericReferenceV3(sealed)).toMatchObject({profile:genericReferenceProfileV3,caseCount:2});
+      expect(prepareGenericReferenceInputsV3(sealed).inputs).toEqual(entries.map(e=>({
+        id:e.id,rawText:e.text,modality:e.modality,sourceRef:"c1b:"+e.id,
+      })));
+      const report=compareGenericReferenceV3(sealed);
+      const fact=(r:typeof report,id:string,factId:string)=>r.privateTrace.cases.find(c=>c.caseId===id)!.facts.find(f=>f.factId===factId)!;
+      expect(fact(report,known.entry.id,"inc")).toMatchObject({status:"PROVED_PENDING",reason:"exact-owner-alternatives"});
+      expect(fact(report,known.entry.id,"incq").status).toBe("PROVED_PENDING");
+      expect(fact(report,unknown.entry.id,"inc")).toMatchObject({status:"PROVED_PENDING",reason:"exact-owner-unknown"});
+      expect(fact(report,known.entry.id,"destination").status).toBe("UNSUPPORTED");
+      expect(report).toMatchObject({completeCases:0,operationalEffects:"NOT_MEASURED",foodCompleteConditional:2,integralEvidenceCompleteConditional:0});
+      expect(report.privateTrace.scope).toBe("custody-only");
+      const aggregate=summarizeGenericReferenceV3(report),publicBytes=JSON.stringify(aggregate);
+      expect(aggregate).toMatchObject({totals:report.totals,strata:report.strata,reasons:report.reasons,extra:report.extra,pairStatuses:{NOT_MEASURED:1}});
+      expect(aggregate).not.toHaveProperty("privateTrace");expect(aggregate).not.toHaveProperty("pairResults");
+      for(const withheld of [known.entry.id,unknown.entry.id,pair.id,known.pending.observationId,
+        known.pending.evidence[0].evidenceId,known.entry.text,"abóbora","observationId","evidenceId","sourceRef","span"])
+        expect(publicBytes).not.toContain(withheld);
+      function reconciled(r:typeof report){
+        const totals={PROVED:0,PROVED_PENDING:0,MISSING:0,MISMATCH:0,UNSUPPORTED:0};
+        const strata:Record<string,typeof totals>={},reasons:Record<string,number>={};
+        let extras=0;
+        for(const row of r.privateTrace.cases){
+          const authored=labels.find(l=>l.id===row.caseId)!;
+          expect(row.facts.map(f=>f.factId)).toEqual(authored.facts.map(f=>f.id));
+          expect(new Set(row.occurrences.map(o=>o.ordinal)).size).toBe(row.occurrences.length);
+          extras+=row.occurrences.filter(o=>o.disposition==="extra").length;
+          for(const f of row.facts){
+            totals[f.status]++;
+            const cell=row.split+"/"+row.modality+"/"+f.kind;
+            (strata[cell]??={PROVED:0,PROVED_PENDING:0,MISSING:0,MISMATCH:0,UNSUPPORTED:0})[f.status]++;
+            const why=f.kind+"/"+f.status+"/"+f.reason;reasons[why]=(reasons[why]??0)+1;
+            for(const ordinal of f.consideredOrdinals)expect(row.occurrences[ordinal]).toBeDefined();
+            if(f.status==="PROVED"||f.status==="PROVED_PENDING"){
+              expect(f.provedOccurrenceOrdinal).not.toBeNull();
+              const observed=row.occurrences[f.provedOccurrenceOrdinal!];
+              expect(f.provedEvidenceIds.length).toBeGreaterThan(0);
+              expect(f.provedEvidenceIds.every(id=>observed.evidence.some(e=>e.evidenceId===id))).toBe(true);
+            }else{expect(f.provedOccurrenceOrdinal).toBeNull();expect(f.provedEvidenceIds).toEqual([]);}
+          }
+        }
+        expect(totals).toEqual(r.totals);expect(strata).toEqual(r.strata);expect(reasons).toEqual(r.reasons);
+        expect(extras).toBe(r.extra);expect(Object.values(totals).reduce((a,b)=>a+b,0)).toBe(r.expected);
+        expect(r.privateTrace.pairs.map(({left:_left,right:_right,...pair})=>pair)).toEqual(r.pairResults);
+      }
+      reconciled(report);
+      expect(report.pairResults).toEqual([{id:pair.id,relation:"change",status:"NOT_MEASURED",scope:"wire-projection-only"}]);
+      expect(compareGenericReferenceV3(packet())).toEqual(report);
+      const mutant=structuredClone(outputRows);
+      mutant[0].result.affected[0].pendingObservation=wrong;
+      const wrongReport=compareGenericReferenceV3(packet(mutant));
+      expect(fact(wrongReport,known.entry.id,"inc").status).toBe("MISMATCH");
+      expect(fact(wrongReport,known.entry.id,"incq").status).toBe("MISMATCH");
+      reconciled(wrongReport);
+      // The restricted producer dialect cannot prove a destination that is
+      // observed only later, even with an otherwise canonical forged wire.
+      const laterLabels=JSON.parse(labelBytes.toString());
+      laterLabels.rows[0].facts.find((f:{id:string})=>f.id==="inc").binding.alternatives=
+        [{owner:"corn",target:null},{owner:"oat",target:null}];
+      const later=compareGenericReferenceV3(packet(mutant,genericReferenceProfileV3,json(laterLabels)));
+      expect(fact(later,known.entry.id,"inc").status).toBe("UNSUPPORTED");
+      expect(fact(later,known.entry.id,"incq").status).toBe("UNSUPPORTED");
+      expect(later.expected).toBe(report.expected);
+      const wrongAmount=structuredClone(outputRows);
+      const wrongAmountChild=wrongAmount[0].result.affected[0].pendingObservation!;
+      const wrongAmountClaim=wrongAmountChild.materialClaims[0];
+      if(wrongAmountClaim.kind!=="increment"||!wrongAmountClaim.unresolvedAmount)throw Error("amount-control");
+      wrongAmountClaim.unresolvedAmount.value=9;
+      wrongAmountChild.evidence.find(e=>e.evidenceId===wrongAmountClaim.unresolvedAmount?.evidenceId)!.value=9;
+      expect(fact(compareGenericReferenceV3(packet(wrongAmount)),known.entry.id,"inc").status).toBe("MISMATCH");
+      const wrongOwner=structuredClone(outputRows);
+      const corn=wrongOwner[0].result.observations.find(o=>o.observationId===known.observed[0].observationId)!;
+      corn.quantityHints.value=9;
+      corn.evidence.find(e=>e.field==="quantity.value")!.value=9;
+      const wrongOwnerReport=compareGenericReferenceV3(packet(wrongOwner));
+      expect(fact(wrongOwnerReport,known.entry.id,"corn").status).toBe("MISMATCH");
+      expect(fact(wrongOwnerReport,known.entry.id,"inc").status).toBe("MISMATCH");
+      const unsupportedLabels=JSON.parse(labelBytes.toString());
+      unsupportedLabels.rows[0].facts.find((f:{id:string})=>f.id==="inc").binding.alternatives[0].target="cornq";
+      const unsupported=compareGenericReferenceV3(packet(outputRows,genericReferenceProfileV3,json(unsupportedLabels)));
+      expect(fact(unsupported,known.entry.id,"inc").status).toBe("UNSUPPORTED");
+      expect(fact(unsupported,known.entry.id,"incq").status).toBe("UNSUPPORTED");
+      const missing=structuredClone(outputRows);
+      delete missing[0].result.affected[0].pendingObservation;
+      const missingReport=compareGenericReferenceV3(packet(missing));
+      expect(fact(missingReport,known.entry.id,"inc").status).toBe("MISSING");
+      expect(missingReport.privateTrace.cases[0].occurrences.find(o=>o.observationId===known.pending.observationId))
+        .toMatchObject({typed:false,pending:true,disposition:"matched"});
+      reconciled(missingReport);
+      const duplicate=structuredClone(outputRows);
+      duplicate[0].result.affected.push({observationId:"public-duplicate-affected",surfaceSpan:known.pending.surfaceSpan});
+      const duplicateReport=compareGenericReferenceV3(packet(duplicate));
+      expect(fact(duplicateReport,known.entry.id,"inc").status).toBe("MISMATCH");
+      expect(duplicateReport.privateTrace.cases[0].occurrences.filter(o=>o.disposition==="duplicate-or-reused")).toHaveLength(2);
+      reconciled(duplicateReport);
+      const extra=structuredClone(outputRows);
+      extra[0].result.affected.push({observationId:"public-extra-affected",surfaceSpan:known.observed[2].surfaceSpan});
+      const extraReport=compareGenericReferenceV3(packet(extra));
+      expect(extraReport.extra).toBe(1);
+      expect(extraReport.privateTrace.cases[0].occurrences.find(o=>o.observationId==="public-extra-affected")?.disposition).toBe("extra");
+      reconciled(extraReport);
+      const oldProfilePacket=packet(outputRows,genericReferenceProfileV2);
+      expect(()=>compareGenericReferenceV2(oldProfilePacket)).toThrow("outputs-shape");
+      expect(oldProfilePacket.readLabels).not.toHaveBeenCalled();
+      const newProfilePacket=packet();
+      expect(()=>compareGenericReferenceV2(newProfilePacket)).toThrow("manifest-shape");
+      expect(newProfilePacket.readLabels).not.toHaveBeenCalled();
+      const oldWirePacket=packet(outputRows.map(row=>({...row,result:{...row.result,diagnosticProfile:"r3-pending-increment-v2"}})));
+      expect(()=>compareGenericReferenceV3(oldWirePacket)).toThrow("outputs-shape");
+      expect(oldWirePacket.readLabels).not.toHaveBeenCalled();
+
+      // Preserve withheld alternatives rather than a partial, guessed binding.
+      for (const [prefix,clause,lexicalEntries] of [
+        ["2 g de milho; 3 g de abóbora","mais 1 g para milho ou para manga",[]],
+        ["2 g de milho; 3 g de abóbora","mais 1 g para milho ou para milho",[]],
+        ["2 g de milho; 3 g de milho; 3 g de abóbora","mais 1 g para milho ou para abóbora",[]],
+        ["2 g de milho; 3 g de abóbora","mais 1 g para milho ou para abóbora sem aveia",[]],
+        ["2 g de milho; 3 g de abóbora","“mais 1 g para milho ou para abóbora”",[]],
+        ["2 g de milho; 3 g de abóbora","mais 1 g para milho ou para abóbora",
+          [lex("para milho",30,{kind:"protected_token",targetType:"none",targetRef:null})]],
+      ] as [string,string,GovernedLexiconEntry[]][]) {
+        const rawText=prefix+"; "+clause+"; 4 g de aveia";
+        const rejected=await diagnoseFoodMaterialOwnerAlternatives({
+          rawText,sourceRef:"public:invalid-owner-alternative:"+modality,modality,
+          lexiconRevision:ref.lexiconRevision,ownerUserId:null,locale:"pt-BR",now:new Date(lexicalAtUtc),
+        },{load:async()=>lexicalEntries});
+        expect(rejected.ok).toBe(false);
+        if("affected" in rejected)expect(rejected.affected.every(a=>!a.pendingObservation)).toBe(true);
+      }
+    },
+  );
+});
+
+it("generic v3 cannot award either of two increments that reuse one affected occurrence",async()=>{
+  // Independent wording has two increments; the negative wire intentionally
+  // combines them into one canonical affected extent with only the first proof.
+  const text="mais 1 g e mais 2 g",entry=input(1,text);
+  const sourceRef="c1b:"+entry.id,scope={start:0,end:text.length};
+  const prior=await diagnoseFoodMaterialOwnerAlternatives({
+    rawText:"mais 1 g",sourceRef,modality:entry.modality,lexiconRevision:ref.lexiconRevision,
+    ownerUserId:null,locale:"pt-BR",now:new Date("2026-11-25T00:00:00Z"),
+  },{load:async()=>[]});
+  if(prior.ok||prior.reason!=="unproven-material"||!prior.affected[0].pendingObservation)
+    throw Error("public adversarial donor absent");
+  const result=structuredClone(prior),affected=result.affected[0],child=affected.pendingObservation!;
+  child.rawInput=text;child.surfaceSpan.span=scope;affected.surfaceSpan.span=scope;
+  expect(parseFoodMaterialObservationBatch([child]).ok).toBe(true);
+  let offset=0;
+  const atoms=[
+    ["op1","increment","mais"],["s1","separator"," "],["n1","numeral","1"],
+    ["s2","separator"," "],["u1","unit","g"],["s3","separator"," "],
+    ["e","connector","e"],["s4","separator"," "],
+    ["op2","increment","mais"],["s5","separator"," "],["n2","numeral","2"],
+    ["s6","separator"," "],["u2","unit","g"],
+  ].map(([id,role,literal])=>{
+    const span={start:offset,end:offset+literal.length};offset=span.end;
+    return {id,role,literal,span,sourceRef};
+  });
+  const binding={status:"unresolved",reason:"owner_unknown",alternatives:[]};
+  const facts=[
+    {id:"inc1",kind:"increment",scope,operator:"op1",operand:null,binding},
+    {id:"inc2",kind:"increment",scope,operator:"op2",operand:null,binding},
+    ...[1,2].map(value=>({id:"q"+value,kind:"quantity",scope,target:{kind:"increment",id:"inc"+value},
+      status:"exact",alternatives:[],numeral:"n"+value,unit:"u"+value,portion:null,
+      measure:at(text,value+" g"),serving:null,value,unitCode:"g",reason:null})),
+    {id:"coordination",kind:"connector",scope,atom:"e",relation:"inc2"},
+  ];
+  const labelBytes=json({nonce:"5".repeat(64),rows:[{id:entry.id,atoms,facts}],pairs:[]});
+  const sealed=seal([entry],[{id:entry.id,result}],[],{profile:"r3-material-proof-v2"},[]);
+  const lexicalAtUtc="2026-11-25T00:00:00.000Z";
+  const manifest=json({...JSON.parse(sealed.manifest.toString()),profile:genericReferenceProfileV3,lexicalAtUtc,labelsSha256:digest(labelBytes)});
+  const receipt=json({...JSON.parse(sealed.receipt.toString()),profile:genericReferenceProfileV3,lexicalAtUtc,manifestSha256:digest(manifest)});
+  const packet={...sealed,manifest,receipt,labels:labelBytes,pinnedManifestSha256:digest(manifest),
+    pinnedReceiptSha256:digest(receipt),expectedLexicalAtUtc:lexicalAtUtc,readLabels:vi.fn(()=>labelBytes)};
+  expect(preflightGenericReferenceV3(packet)).toMatchObject({caseCount:1});
+  const report=compareGenericReferenceV3(packet);
+  expect(report.totals).toEqual({PROVED:0,PROVED_PENDING:0,MISSING:0,MISMATCH:4,UNSUPPORTED:1});
+  expect(report.expected).toBe(5);expect(report.extra).toBe(0);
+  const [trace]=report.privateTrace.cases;
+  expect(trace.occurrences).toEqual([expect.objectContaining({
+    ordinal:0,observationId:affected.observationId,disposition:"duplicate-or-reused",typed:true,pending:true,
+  })]);
+  for(const fact of trace.facts.filter(f=>f.factId!=="coordination")){
+    expect(fact).toMatchObject({status:"MISMATCH",reason:"duplicate-or-reused-occurrence",
+      consideredOrdinals:[0],provedOccurrenceOrdinal:null,provedEvidenceIds:[]});
+  }
+  expect(trace.facts.find(f=>f.factId==="coordination")).toMatchObject({status:"UNSUPPORTED",provedOccurrenceOrdinal:null,provedEvidenceIds:[]});
+});
+
+it("generic v3 private trace distinguishes a same-anchor catalog echo from literal owner proof",async()=>{
+  const entry=input(1,"bolo"),sourceRef="c1b:"+entry.id,scope={start:0,end:entry.text.length};
+  const lexicalEntries=[lex("bolo",1)];
+  const result=await diagnoseFoodMaterialOwnerAlternatives({
+    rawText:entry.text,sourceRef,modality:entry.modality,lexiconRevision:ref.lexiconRevision,
+    ownerUserId:null,locale:"pt-BR",now:new Date("2026-11-25T00:00:00Z"),
+  },{load:async()=>lexicalEntries});
+  if(!result.ok)throw Error("public S2 nominal control");
+  const [owner]=result.observations;
+  const literal=owner.evidence.find(e=>e.field==="identity.foodName"&&e.origin==="text");
+  const echo=owner.evidence.find(e=>e.field==="identity.foodName"&&e.origin==="catalog");
+  expect(literal?.anchor.span).toEqual(scope);expect(echo?.anchor.span).toEqual(scope);
+  const labelBytes=json({nonce:"6".repeat(64),rows:[{id:entry.id,
+    atoms:[{id:"name",role:"name",literal:"bolo",span:scope,sourceRef}],
+    facts:[{id:"owner",kind:"owner",scope,name:"name",nameKey:"bolo"}]}],pairs:[]});
+  const sealed=seal([entry],[{id:entry.id,result}],[],{profile:"r3-material-proof-v2"},lexicalEntries);
+  const lexicalAtUtc="2026-11-25T00:00:00.000Z";
+  const manifest=json({...JSON.parse(sealed.manifest.toString()),profile:genericReferenceProfileV3,lexicalAtUtc,labelsSha256:digest(labelBytes)});
+  const receipt=json({...JSON.parse(sealed.receipt.toString()),profile:genericReferenceProfileV3,lexicalAtUtc,manifestSha256:digest(manifest)});
+  const report=compareGenericReferenceV3({...sealed,manifest,receipt,labels:labelBytes,pinnedManifestSha256:digest(manifest),
+    pinnedReceiptSha256:digest(receipt),expectedLexicalAtUtc:lexicalAtUtc,readLabels:vi.fn(()=>labelBytes)});
+  const [trace]=report.privateTrace.cases;
+  expect(trace.facts[0]).toMatchObject({status:"PROVED",consideredOrdinals:[0],provedOccurrenceOrdinal:0,provedEvidenceIds:[literal!.evidenceId]});
+  expect(trace.occurrences[0].evidence).toEqual(expect.arrayContaining([
+    expect.objectContaining({evidenceId:literal!.evidenceId,origin:"text",anchor:literal!.anchor}),
+    expect.objectContaining({evidenceId:echo!.evidenceId,origin:"catalog",anchor:echo!.anchor}),
+  ]));
+  expect(trace.facts[0].provedEvidenceIds).not.toContain(echo!.evidenceId);
 });

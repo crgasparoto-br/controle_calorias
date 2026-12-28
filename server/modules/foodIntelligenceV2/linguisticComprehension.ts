@@ -744,8 +744,19 @@ export async function comprehendFoodLanguage(
         }
         if (segmentSyntax.pendingIncrement && !exactChoice.selected && exactChoice.competing.length === 0 &&
             span?.start === part.start && span.end === part.end) {
-          material.pendingIncrements?.set(observation.observationId,
-            stagePendingIncrement(segmentSyntax.pendingIncrement, entries, request, now, units));
+          const cue = segmentSyntax.pendingIncrement;
+          // A governed exact lexical role cannot be replaced by the literal
+          // destination grammar, even if an earlier occurrence has that name.
+          if (!cue.ownerMentions || ![...cue.ownerMentions.map(mention => mention.text),
+            cue.operator.text, cue.measureSpan ? request.rawText.slice(cue.measureSpan.start, cue.measureSpan.end) : ""]
+            .some(slot => {
+              const choice = selectLexicon(entries, slot, request.ownerUserId, now);
+              return !!choice.selected || choice.competing.length > 0 ||
+                units.some(unit => unit.term === foldFoodSurface(slot));
+            })) {
+            material.pendingIncrements?.set(observation.observationId,
+              stagePendingIncrement(cue, entries, request, now, units));
+          }
         }
       }
     }
@@ -808,7 +819,8 @@ export type FoodMaterialLanguageResult = MaterialLanguageResult & { diagnosticPr
 
 const pendingIncrementProfile = "r3-pending-increment-v1" as const;
 const unquantifiedIncrementProfile = "r3-pending-increment-v2" as const;
-type IncrementProfile = typeof pendingIncrementProfile | typeof unquantifiedIncrementProfile;
+const ownerAlternativesProfile = "r3-pending-owner-alternatives-v1" as const;
+type IncrementProfile = typeof pendingIncrementProfile | typeof unquantifiedIncrementProfile | typeof ownerAlternativesProfile;
 type PendingIncrementDiagnostic<P extends IncrementProfile> = { diagnosticProfile: P } & (
   Exclude<MaterialLanguageResult, { reason: "unproven-material" }> |
   { ok: false; reason: "unproven-material";
@@ -849,6 +861,13 @@ export async function diagnoseFoodMaterialUnquantifiedIncrements(
   request: LinguisticRequest, lexicon: LinguisticLexiconStore,
 ): Promise<PendingIncrementDiagnostic<typeof unquantifiedIncrementProfile>> {
   return diagnosePendingIncrements(request, lexicon, unquantifiedIncrementProfile);
+}
+
+/** Inactive diagnostic only; versioned separately from the historical v2. */
+export async function diagnoseFoodMaterialOwnerAlternatives(
+  request: LinguisticRequest, lexicon: LinguisticLexiconStore,
+): Promise<PendingIncrementDiagnostic<typeof ownerAlternativesProfile>> {
+  return diagnosePendingIncrements(request, lexicon, ownerAlternativesProfile);
 }
 
 export type FoodMaterialClarificationLanguageResult =
@@ -906,7 +925,10 @@ async function diagnosePendingIncrements<P extends IncrementProfile>(
 ): Promise<PendingIncrementDiagnostic<P>> {
   const pending = new Map<string, FoodMaterialObservation>();
   const result = await collectFoodMaterialLanguage(request, lexicon, {
-    pending, pendingIncrementMode: { allowUnquantified: diagnosticProfile === unquantifiedIncrementProfile },
+    pending, pendingIncrementMode: {
+      allowUnquantified: diagnosticProfile !== pendingIncrementProfile,
+      ...(diagnosticProfile === ownerAlternativesProfile ? { allowExplicitOwnerAlternatives: true } : {}),
+    },
   });
   if (!("affected" in result)) return { ...result, diagnosticProfile };
   return { ...result, diagnosticProfile,
@@ -915,6 +937,40 @@ async function diagnosePendingIncrements<P extends IncrementProfile>(
       return pendingObservation ? { ...row, pendingObservation } : row;
     }),
   };
+}
+
+/** A literal mention proves an occurrence only through its unique original
+ * source-name evidence, never through proximity, an inferred name or alias.
+ * Same-named prior rows are ambiguous even if one alone looks eligible. */
+function exactPriorOwnerIds(pending: FoodMaterialObservation, mentions: readonly Segment[],
+  candidates: readonly FoodMaterialObservation[]): string[] | null {
+  const scope = pending.surfaceSpan.span;
+  const raw = pending.rawInput;
+  if (!scope || typeof raw !== "string" || mentions.length < 2) return null;
+  const ids = new Set<string>();
+  const origin = pending.modality === "audio_transcript" ? "transcription" : "text";
+  for (const mention of mentions) {
+    if (mention.start < scope.start || mention.end > scope.end ||
+        raw.slice(mention.start, mention.end) !== mention.text) return null;
+    const matches = candidates.filter(row => {
+      const span = row.surfaceSpan.span;
+      return span && span.end <= scope.start && row.rawInput === raw &&
+        row.modality === pending.modality && row.surfaceSpan.sourceRef === pending.surfaceSpan.sourceRef &&
+        row.evidence.some(e => {
+          const name = e.anchor.span;
+          return e.field === "identity.foodName" && e.origin === origin && e.value === mention.text &&
+            e.anchor.sourceRef === row.surfaceSpan.sourceRef && name && name.start >= span.start && name.end <= span.end &&
+            raw.slice(name.start, name.end) === mention.text;
+        });
+    });
+    if (matches.length !== 1) return null;
+    const [owner] = matches;
+    if (ids.has(owner.observationId) || owner.identityHints.foodName !== foldFoodSurface(mention.text, true) ||
+        (owner.unresolvedReason !== null && owner.unresolvedReason !== "unknown_surface") ||
+        owner.alternatives.length || owner.normalizationPath.some(step => step.stage === "S2")) return null;
+    ids.add(owner.observationId);
+  }
+  return [...ids];
 }
 
 async function collectFoodMaterialLanguage(
@@ -949,6 +1005,12 @@ async function collectFoodMaterialLanguage(
   }
   const lateVetoes = [...(material.lateVetoes?.values() ?? [])];
   const affected = [...material.withheld.values(), ...lateVetoes];
+  // Keep the statically typed increment projection deferred until all
+  // ordinary candidates and vetoes are final. No unknown binding is inserted
+  // for an explicitly named alternative awaiting its source proof.
+  const deferred: { row: FoodMaterialObservation;
+    claim: Extract<FoodMaterialObservation["materialClaims"][number], { kind: "increment" }>;
+    mentions: readonly Segment[] }[] = [];
   const candidates = base.flatMap<FoodMaterialObservation>(observation => {
     const span = observation.surfaceSpan.span;
     // Only the opt-in diagnostic produces late vetoes; keep independent
@@ -981,7 +1043,13 @@ async function collectFoodMaterialLanguage(
           origin: modality === transcriptModality ? "transcription" as const : "text" as const,
           confidence: request.transcriptionConfidence ?? null, verified: false, sourceId: null,
         };
-        pending.set(observationId, {
+        const claim: Extract<FoodMaterialObservation["materialClaims"][number], { kind: "increment" }> = {
+          kind: "increment", claimId, operatorEvidenceId, ingredient: null, target: null,
+          binding: { status: "unresolved", reason: "owner_unknown", candidateObservationIds: [] },
+          unresolvedAmount: increment.measureSpan
+            ? { value: increment.value, unit: increment.unit, evidenceId: amountId } : null,
+        };
+        const row: FoodMaterialObservation = {
           ...observation, modality, schemaVersion: FOOD_MATERIAL_OBSERVATION_SCHEMA_VERSION,
           normalizedInput: null, identityHints: emptyIdentity(), quantityHints: emptyQuantity(),
           alternatives: [], normalizationPath: [], unresolvedReason: "unknown_surface",
@@ -992,13 +1060,10 @@ async function collectFoodMaterialLanguage(
             ...evidence, evidenceId: amountId, field: "material.amount", value: increment.value, unit: increment.unit,
             anchor: anchor(request.sourceRef, increment.measureSpan),
           }] : [])],
-          materialClaims: [{
-            kind: "increment", claimId, operatorEvidenceId, ingredient: null, target: null,
-            binding: { status: "unresolved", reason: "owner_unknown", candidateObservationIds: [] },
-            unresolvedAmount: increment.measureSpan
-              ? { value: increment.value, unit: increment.unit, evidenceId: amountId } : null,
-          }],
-        });
+          materialClaims: [claim],
+        };
+        if (increment.ownerMentions) deferred.push({ row, claim, mentions: increment.ownerMentions });
+        else pending.set(observationId, row);
       }
       return []; // Never expose a guessed food for the clause that needs clarification.
     }
@@ -1057,6 +1122,21 @@ async function collectFoodMaterialLanguage(
       }],
     }];
   });
+  // Explicit alternatives are resolved only against the final ordinary
+  // candidate partition, after all late vetoes. No partial candidate set.
+  if (pending && pendingIncrementMode?.allowExplicitOwnerAlternatives) {
+    for (const { row, claim, mentions } of deferred) {
+      const scope = row.surfaceSpan.span;
+      // A prior withheld scope can hide another occurrence of a destination.
+      // Keep this first dialect conservative rather than infer uniqueness.
+      const earlierWithheld = !scope || affected.some(a =>
+        a.observationId !== row.observationId && (a.surfaceSpan.span?.start ?? -1) < scope.start);
+      const ids = earlierWithheld ? null : exactPriorOwnerIds(row, mentions, candidates);
+      if (ids) pending.set(row.observationId, { ...row, materialClaims: [{
+        ...claim, binding: { status: "unresolved", reason: "owner_ambiguous", candidateObservationIds: ids },
+      }] });
+    }
+  }
   // Validate both partitions together for shared batch limits and distinct
   // provenance; after validation emit evidence-only rows under affected only.
   const checked = parseFoodMaterialObservationBatch(pending ? [...candidates, ...pending.values()] : candidates);
