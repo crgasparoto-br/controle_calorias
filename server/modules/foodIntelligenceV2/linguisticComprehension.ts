@@ -1005,6 +1005,12 @@ async function collectFoodMaterialLanguage(
   }
   const lateVetoes = [...(material.lateVetoes?.values() ?? [])];
   const affected = [...material.withheld.values(), ...lateVetoes];
+  // Keep the statically typed increment projection deferred until all
+  // ordinary candidates and vetoes are final. No unknown binding is inserted
+  // for an explicitly named alternative awaiting its source proof.
+  const deferred: { row: FoodMaterialObservation;
+    claim: Extract<FoodMaterialObservation["materialClaims"][number], { kind: "increment" }>;
+    mentions: readonly Segment[] }[] = [];
   const candidates = base.flatMap<FoodMaterialObservation>(observation => {
     const span = observation.surfaceSpan.span;
     // Only the opt-in diagnostic produces late vetoes; keep independent
@@ -1037,7 +1043,13 @@ async function collectFoodMaterialLanguage(
           origin: modality === transcriptModality ? "transcription" as const : "text" as const,
           confidence: request.transcriptionConfidence ?? null, verified: false, sourceId: null,
         };
-        pending.set(observationId, {
+        const claim: Extract<FoodMaterialObservation["materialClaims"][number], { kind: "increment" }> = {
+          kind: "increment", claimId, operatorEvidenceId, ingredient: null, target: null,
+          binding: { status: "unresolved", reason: "owner_unknown", candidateObservationIds: [] },
+          unresolvedAmount: increment.measureSpan
+            ? { value: increment.value, unit: increment.unit, evidenceId: amountId } : null,
+        };
+        const row: FoodMaterialObservation = {
           ...observation, modality, schemaVersion: FOOD_MATERIAL_OBSERVATION_SCHEMA_VERSION,
           normalizedInput: null, identityHints: emptyIdentity(), quantityHints: emptyQuantity(),
           alternatives: [], normalizationPath: [], unresolvedReason: "unknown_surface",
@@ -1048,13 +1060,10 @@ async function collectFoodMaterialLanguage(
             ...evidence, evidenceId: amountId, field: "material.amount", value: increment.value, unit: increment.unit,
             anchor: anchor(request.sourceRef, increment.measureSpan),
           }] : [])],
-          materialClaims: [{
-            kind: "increment", claimId, operatorEvidenceId, ingredient: null, target: null,
-            binding: { status: "unresolved", reason: "owner_unknown", candidateObservationIds: [] },
-            unresolvedAmount: increment.measureSpan
-              ? { value: increment.value, unit: increment.unit, evidenceId: amountId } : null,
-          }],
-        });
+          materialClaims: [claim],
+        };
+        if (increment.ownerMentions) deferred.push({ row, claim, mentions: increment.ownerMentions });
+        else pending.set(observationId, row);
       }
       return []; // Never expose a guessed food for the clause that needs clarification.
     }
@@ -1116,18 +1125,16 @@ async function collectFoodMaterialLanguage(
   // Explicit alternatives are resolved only against the final ordinary
   // candidate partition, after all late vetoes. No partial candidate set.
   if (pending && pendingIncrementMode?.allowExplicitOwnerAlternatives) {
-    for (const [id, row] of pending) {
-      const mentions = material.pendingIncrements?.get(id)?.ownerMentions;
-      if (!mentions) continue;
+    for (const { row, claim, mentions } of deferred) {
       const scope = row.surfaceSpan.span;
       // A prior withheld scope can hide another occurrence of a destination.
       // Keep this first dialect conservative rather than infer uniqueness.
       const earlierWithheld = !scope || affected.some(a =>
-        a.observationId !== id && (a.surfaceSpan.span?.start ?? -1) < scope.start);
+        a.observationId !== row.observationId && (a.surfaceSpan.span?.start ?? -1) < scope.start);
       const ids = earlierWithheld ? null : exactPriorOwnerIds(row, mentions, candidates);
-      const claim = row.materialClaims[0];
-      if (!ids || claim.kind !== "increment") pending.delete(id);
-      else claim.binding = { status: "unresolved", reason: "owner_ambiguous", candidateObservationIds: ids };
+      if (ids) pending.set(row.observationId, { ...row, materialClaims: [{
+        ...claim, binding: { status: "unresolved", reason: "owner_ambiguous", candidateObservationIds: ids },
+      }] });
     }
   }
   // Validate both partitions together for shared batch limits and distinct
