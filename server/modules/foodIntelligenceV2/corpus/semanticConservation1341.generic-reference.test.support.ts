@@ -316,14 +316,40 @@ function quantityFor(row:PreparedRow,id:string){
 function exact(q:Qty|undefined):q is Qty&{value:number;unitCode:string}{
   return !!q&&q.status==="exact"&&q.value!==null&&q.unitCode!==null;
 }
+// Capability belongs to the authored reference and fixed wire profile, not
+// to the presence, absence or correctness of a captured occurrence.
+function ownerCapable(ref:PreparedRow,owner:Owner):owner is Owner&{nameKey:string}{
+  const q=quantityFor(ref,owner.id);
+  return owner.nameKey!==null&&(!q||exact(q)&&q.serving!==null);
+}
+function incrementCapable(ref:PreparedRow,f:Increment){
+  const q=quantityFor(ref,f.id),b=f.binding;
+  return b.status==="unresolved"&&b.reason==="owner_unknown"&&!b.alternatives.length&&f.operand===null&&(!q||exact(q));
+}
+function proofCapable(ref:PreparedRow,f:Fact):boolean{
+  switch(f.kind){
+    case "owner":return ownerCapable(ref,f);
+    case "ingredient":return ownerCapable(ref,factFor(ref,f.owner,"owner"))&&exact(quantityFor(ref,f.id));
+    case "negation":return ownerCapable(ref,factFor(ref,f.owner,"owner"));
+    case "increment":return incrementCapable(ref,f);
+    case "quantity":
+      if(f.target.id===null||!exact(f))return false;
+      if(f.target.kind==="owner")return ownerCapable(ref,factFor(ref,f.target.id,"owner"));
+      if(f.target.kind==="ingredient")return proofCapable(ref,factFor(ref,f.target.id,"ingredient"));
+      if(f.target.kind==="increment")return incrementCapable(ref,factFor(ref,f.target.id,"increment"));
+      return false;
+    default:return false;
+  }
+}
+type RecordFinding=(id:string,status:Status,reason:string)=>void;
 function sameRole(row:PreparedRow,id:string){return row.atoms.get(id)!.span;}
 function scopeContains(scope:Span,row:FoodMaterialObservation){return row.surfaceSpan.span!==null&&h.inside(scope,row.surfaceSpan.span);}
-function proveOwnerGroup(ref:PreparedRow,owner:Owner,actual:FoodMaterialObservation,findings:Map<string,Finding>){
+function proveOwnerGroup(ref:PreparedRow,owner:Owner,actual:FoodMaterialObservation,put:RecordFinding){
   const {input}=ref,q=quantityFor(ref,owner.id);
   const local=[...ref.facts.values()].filter((f):f is Extract<Fact,{kind:"ingredient"|"negation"}>=>(f.kind==="ingredient"||f.kind==="negation")&&f.owner===owner.id);
   const linked=[owner,...(q?[q]:[]),...local,...local.flatMap(f=>{const amount=quantityFor(ref,f.id);return amount?[amount]:[];})];
-  const mark=(status:Status,reason:string)=>linked.forEach(f=>findings.set(f.id,finding(status,reason)));
-  if(owner.nameKey===null||q&&(!exact(q)||!q.serving)){
+  const mark=(status:Status,reason:string)=>linked.forEach(f=>put(f.id,status,reason));
+  if(!ownerCapable(ref,owner)){
     mark("UNSUPPORTED","owner-hint-or-whole-quantity");return;
   }
   const gold={name:sameRole(ref,owner.name),nameHint:owner.nameKey,
@@ -331,12 +357,13 @@ function proveOwnerGroup(ref:PreparedRow,owner:Owner,actual:FoodMaterialObservat
   if(actual.unresolvedReason!==null||!h.ownerProof(input,actual,gold)){mark("MISMATCH","owner-or-quantity-proof");return;}
   if(!scopeContains(owner.scope,actual)){mark("MISMATCH","owner-scope");return;}
   const used=new Set<number>(),usedEvidence=new Set<string>();
-  findings.set(owner.id,finding("PROVED","anchored-owner"));
-  if(q)findings.set(q.id,finding("PROVED","anchored-whole"));
+  put(owner.id,"PROVED","anchored-owner");
+  if(q)put(q.id,"PROVED","anchored-whole");
   for(const f of local){
     const amount=quantityFor(ref,f.id);
     if(f.kind==="ingredient"&&!exact(amount)){
-      findings.set(f.id,finding("UNSUPPORTED","unmeasured-ingredient"));
+      put(f.id,"UNSUPPORTED","unmeasured-ingredient");
+      if(amount)put(amount.id,"UNSUPPORTED","unmeasured-ingredient-quantity");
       continue;
     }
     const goldFact=f.kind==="ingredient"&&exact(amount)?{kind:"ingredient-measured" as const,scope:f.scope,owner:gold,
@@ -345,24 +372,24 @@ function proveOwnerGroup(ref:PreparedRow,owner:Owner,actual:FoodMaterialObservat
     if(!goldFact)continue;
     const matches=actual.materialClaims.flatMap((claim,i)=>scopeContains(f.scope,actual)&&h.provesFact(input,{...actual,materialClaims:[claim]},goldFact)?[{claim,i}]:[]);
     if(matches.length!==1||used.has(matches[0].i)){
-      findings.set(f.id,finding("MISMATCH","claim-occurrence"));
-      if(amount)findings.set(amount.id,finding("MISMATCH","claim-quantity"));continue;
+      put(f.id,"MISMATCH","claim-occurrence");
+      if(amount)put(amount.id,"MISMATCH","claim-quantity");continue;
     }
     const {claim,i}=matches[0];used.add(i);
     if(claim.kind==="increment")return fail("unexpected-increment");
     usedEvidence.add(claim.ingredient.evidenceId);
     if(claim.kind==="ingredient"&&claim.amount)usedEvidence.add(claim.amount.evidenceId);
     if(claim.kind==="negation")usedEvidence.add(claim.operatorEvidenceId);
-    findings.set(f.id,finding("PROVED","anchored-material"));
-    if(amount)findings.set(amount.id,finding("PROVED","anchored-material-amount"));
+    put(f.id,"PROVED","anchored-material");
+    if(amount)put(amount.id,"PROVED","anchored-material-amount");
   }
   if(used.size!==actual.materialClaims.length||actual.evidence.some(e=>e.field.startsWith("material.")?!usedEvidence.has(e.evidenceId):e.field!=="identity.foodName"&&e.field!=="quantity.value"))
     mark("MISMATCH","unreconciled-claim-or-evidence");
 }
-function proveIncrement(ref:PreparedRow,f:Increment,row:FoodMaterialObservation,findings:Map<string,Finding>){
-  const q=quantityFor(ref,f.id), b=f.binding;
-  const mark=(status:Status,reason:string)=>{findings.set(f.id,finding(status,reason));if(q)findings.set(q.id,finding(status,reason));};
-  if(b.status!=="unresolved"||b.reason!=="owner_unknown"||b.alternatives.length||f.operand!==null||q&&!exact(q)){
+function proveIncrement(ref:PreparedRow,f:Increment,row:FoodMaterialObservation,put:RecordFinding){
+  const q=quantityFor(ref,f.id);
+  const mark=(status:Status,reason:string)=>{put(f.id,status,reason);if(q)put(q.id,status,reason);};
+  if(!incrementCapable(ref,f)){
     mark("UNSUPPORTED","increment-binding-or-amount");return;
   }
   const [claim]=row.materialClaims,identity=row.identityHints;
@@ -379,6 +406,8 @@ function proveIncrement(ref:PreparedRow,f:Increment,row:FoodMaterialObservation,
 }
 function compareCase(ref:PreparedRow,actual:Actual[]){
   const findings=new Map<string,Finding>([...ref.facts.values()].map(f=>[f.id,finding("UNSUPPORTED","not-proven-by-wire-class")]));
+  const capable=new Set([...ref.facts.values()].filter(f=>proofCapable(ref,f)).map(f=>f.id));
+  const put:RecordFinding=(id,status,reason)=>{findings.set(id,finding(capable.has(id)?status:"UNSUPPORTED",reason));};
   const used=new Set<number>();
   for(const f of ref.facts.values()){
     if(f.kind!=="owner"&&f.kind!=="increment")continue;
@@ -388,21 +417,19 @@ function compareCase(ref:PreparedRow,actual:Actual[]){
     });
     const q=quantityFor(ref,f.id);
     const mark=(status:Status,reason:string)=>{
-      findings.set(f.id,finding(status,reason));if(q)findings.set(q.id,finding(status,reason));
+      put(f.id,status,reason);if(q)put(q.id,status,reason);
       if(f.kind==="owner")for(const child of ref.facts.values()){
         if((child.kind==="ingredient"||child.kind==="negation")&&child.owner===f.id){
-          findings.set(child.id,finding(status,reason));const amount=quantityFor(ref,child.id);if(amount)findings.set(amount.id,finding(status,reason));
+          put(child.id,status,reason);const amount=quantityFor(ref,child.id);if(amount)put(amount.id,status,reason);
         }
       }
     };
-    const unsupported=f.kind==="increment"&&(f.binding.status!=="unresolved"||f.binding.reason!=="owner_unknown"||f.binding.alternatives.length>0||f.operand!==null||q&&!exact(q))||
-      f.kind==="owner"&&(f.nameKey===null||q&&(!exact(q)||!q.serving));
-    if(!candidates.length){mark(unsupported?"UNSUPPORTED":"MISSING","occurrence-absent");continue;}
+    if(!candidates.length){mark("MISSING","occurrence-absent");continue;}
     if(candidates.length!==1||used.has(candidates[0])){candidates.forEach(i=>used.add(i));mark("MISMATCH","duplicate-or-reused-occurrence");continue;}
     const i=candidates[0],a=actual[i];used.add(i);
-    if(!a.row){mark(unsupported?"UNSUPPORTED":"MISSING","typed-evidence-absent");continue;}
-    if(f.kind==="owner")proveOwnerGroup(ref,f,a.row,findings);
-    else proveIncrement(ref,f,a.row,findings);
+    if(!a.row){mark("MISSING","typed-evidence-absent");continue;}
+    if(f.kind==="owner")proveOwnerGroup(ref,f,a.row,put);
+    else proveIncrement(ref,f,a.row,put);
   }
   const extra=actual.length-used.size;
   const proved=(x:Finding)=>x.status==="PROVED"||x.status==="PROVED_PENDING";
