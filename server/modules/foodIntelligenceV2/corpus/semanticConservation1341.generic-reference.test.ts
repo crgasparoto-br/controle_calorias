@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { describe,expect,it,vi } from "vitest";
-import type { FoodMaterialObservation } from "../schemas";
+import { parseFoodMaterialObservationBatch, type FoodMaterialObservation } from "../schemas";
 import { genericReferenceProfile as profile, prepareGenericReferenceInputs,preflightGenericReference,compareGenericReference } from "./semanticConservation1341.generic-reference.test.support";
 const clock="2026-11-25T00:00:00.000Z",runId="f".repeat(32);
 const ref={studyId:"a".repeat(32),parserSha:"b".repeat(40),comparatorSha:"c".repeat(40),adrSha256:"d".repeat(64),lockfileSha256:"e".repeat(64),lexiconRevision:"generic-public"};
@@ -240,8 +240,19 @@ describe("public prospective independent-reference structure C01–C13, C16, C18
   expect(()=>compareGenericReference({...p,expectedRunId:"0".repeat(32)})).toThrow("receipt-identity");
   expect(()=>compareGenericReference({...p,outputs:json([])})).toThrow("outputs-digest");
   expect(p.readLabels).not.toHaveBeenCalled();
-  const crossed=structuredClone(x.actual);crossed.rawInput="different";
-  expect(()=>compareGenericReference(seal([x],[good(x.sample,[crossed])]))).toThrow("entry-provenance");
+  const malformed=structuredClone(x.actual);malformed.rawInput="different";
+  expect(parseFoodMaterialObservationBatch([malformed]).ok).toBe(false);
+  const malformedPacket=seal([x],[good(x.sample,[malformed])]);
+  expect(()=>compareGenericReference(malformedPacket)).toThrow("invalid-wire");
+  expect(malformedPacket.readLabels).not.toHaveBeenCalled();
+  // Preserve every canonical anchor and evidence literal; change only the
+  // captured original bytes outside those anchors. The canonical schema must
+  // accept the row, and the comparator must still reject entry provenance.
+  const crossed=structuredClone(x.actual);crossed.rawInput=x.sample.entry.text+" ";
+  expect(parseFoodMaterialObservationBatch([crossed]).ok).toBe(true);
+  const crossedPacket=seal([x],[good(x.sample,[crossed])]);
+  expect(()=>compareGenericReference(crossedPacket)).toThrow("entry-provenance");
+  expect(crossedPacket.readLabels).not.toHaveBeenCalled();
  });
 });
 describe("C14/C15/C17/C18 same independent oracles, conditional public wire fixtures only",()=>{
