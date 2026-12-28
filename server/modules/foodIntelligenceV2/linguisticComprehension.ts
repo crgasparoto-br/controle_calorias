@@ -945,21 +945,22 @@ async function diagnosePendingIncrements<P extends IncrementProfile>(
 function exactPriorOwnerIds(pending: FoodMaterialObservation, mentions: readonly Segment[],
   candidates: readonly FoodMaterialObservation[]): string[] | null {
   const scope = pending.surfaceSpan.span;
-  if (!scope || mentions.length < 2) return null;
+  const raw = pending.rawInput;
+  if (!scope || typeof raw !== "string" || mentions.length < 2) return null;
   const ids = new Set<string>();
   const origin = pending.modality === "audio_transcript" ? "transcription" : "text";
   for (const mention of mentions) {
     if (mention.start < scope.start || mention.end > scope.end ||
-        pending.rawInput.slice(mention.start, mention.end) !== mention.text) return null;
+        raw.slice(mention.start, mention.end) !== mention.text) return null;
     const matches = candidates.filter(row => {
       const span = row.surfaceSpan.span;
-      return span && span.end <= scope.start && row.rawInput === pending.rawInput &&
+      return span && span.end <= scope.start && row.rawInput === raw &&
         row.modality === pending.modality && row.surfaceSpan.sourceRef === pending.surfaceSpan.sourceRef &&
         row.evidence.some(e => {
           const name = e.anchor.span;
           return e.field === "identity.foodName" && e.origin === origin && e.value === mention.text &&
             e.anchor.sourceRef === row.surfaceSpan.sourceRef && name && name.start >= span.start && name.end <= span.end &&
-            row.rawInput.slice(name.start, name.end) === mention.text;
+            raw.slice(name.start, name.end) === mention.text;
         });
     });
     if (matches.length !== 1) return null;

@@ -349,8 +349,11 @@ function ownerCapable(ref:PreparedRow,owner:Owner):owner is Owner&{nameKey:strin
 function explicitOwnerCapability(ref:PreparedRow,f:Increment,profile:Profile){
   const b=f.binding;
   return profile===genericReferenceProfileV3&&b.status==="unresolved"&&b.reason==="owner_ambiguous"&&
-    f.operand===null&&b.alternatives.length>=2&&b.alternatives.every(a=>a.target===null&&ownerCapable(ref,factFor(ref,a.owner,"owner")))&&
-    exact(quantityFor(ref,f.id));
+    f.operand===null&&b.alternatives.length>=2&&b.alternatives.every(a=>{
+      const owner=factFor(ref,a.owner,"owner");
+      return a.target===null&&ownerCapable(ref,owner)&&owner.scope.end<=f.scope.start&&
+        sameRole(ref,owner.name).end<=f.scope.start;
+    })&&exact(quantityFor(ref,f.id));
 }
 function incrementCapable(ref:PreparedRow,f:Increment,profile:Profile){
   const q=quantityFor(ref,f.id),b=f.binding;
@@ -431,7 +434,7 @@ function proveOwnerGroup(ref:PreparedRow,owner:Owner,actual:FoodMaterialObservat
     mark("MISMATCH","unreconciled-claim-or-evidence");
 }
 function proveIncrement(ref:PreparedRow,f:Increment,row:FoodMaterialObservation,put:RecordFinding,profile:Profile,
-  ownerIds:ReadonlyMap<string,string>){
+  ownerIds:ReadonlyMap<string,Actual>){
   const q=quantityFor(ref,f.id);
   const mark=(status:Status,reason:string)=>{put(f.id,status,reason);if(q)put(q.id,status,reason);};
   if(!incrementCapable(ref,f,profile)){
@@ -448,8 +451,9 @@ function proveIncrement(ref:PreparedRow,f:Increment,row:FoodMaterialObservation,
     mark("MISMATCH","pending-authority");return;
   }
   if(explicitOwnerCapability(ref,f,profile)&&f.binding.status==="unresolved"){
-    const ids=f.binding.alternatives.map(a=>ownerIds.get(a.owner));
-    if(ids.some(id=>id===undefined)||new Set(ids).size!==ids.length||
+    const owners=f.binding.alternatives.map(a=>ownerIds.get(a.owner));
+    const ids=owners.map(owner=>owner?.id);
+    if(owners.some(owner=>!owner||owner.scope.end>f.scope.start)||new Set(ids).size!==ids.length||
       claim.binding.reason!=="owner_ambiguous"||
       JSON.stringify([...claim.binding.candidateObservationIds].sort())!==JSON.stringify([...ids].sort())){
       mark("MISMATCH","explicit-owner-set-or-unproved-member");return;
@@ -467,7 +471,7 @@ function compareCase(ref:PreparedRow,actual:Actual[],roles:LexicalRoles|undefine
   const put:RecordFinding=(id,status,reason)=>{findings.set(id,finding(capable.has(id)?status:"UNSUPPORTED",reason));};
   const used=new Set<number>(),ambiguous=new Set<number>();
   const considered=new Map<string,number[]>();
-  const ownerIds=new Map<string,string>();
+  const ownerIds=new Map<string,Actual>();
   function linkedFacts(f:Owner|Increment){
     const q=quantityFor(ref,f.id);
     const linked:Fact[]=[f,...(q?[q]:[])];
@@ -507,9 +511,16 @@ function compareCase(ref:PreparedRow,actual:Actual[],roles:LexicalRoles|undefine
         linkedFacts(owner).forEach(f=>put(f.id,"MISMATCH","duplicate-or-reused-occurrence"));continue;
       }
       if(matches.length===1&&findings.get(owner.id)?.status==="PROVED"&&(!q||findings.get(q.id)?.status==="PROVED"))
-        ownerIds.set(owner.id,actual[matches[0]].id);
+        ownerIds.set(owner.id,actual[matches[0]]);
     }
-    facts.filter((f):f is Increment=>f.kind==="increment").forEach(process);
+    const increments=facts.filter((f):f is Increment=>f.kind==="increment");
+    increments.forEach(process);
+    // An occurrence can be reused by a later increment reference. Reconcile
+    // all linked facts only after the last increment, as with the owners.
+    for(const increment of increments){
+      if((considered.get(increment.id)??[]).some(i=>ambiguous.has(i)))
+        linkedFacts(increment).forEach(f=>put(f.id,"MISMATCH","duplicate-or-reused-occurrence"));
+    }
   }else{
     for(const f of facts)if(f.kind==="owner"||f.kind==="increment")process(f);
   }
@@ -524,16 +535,19 @@ function compareCase(ref:PreparedRow,actual:Actual[],roles:LexicalRoles|undefine
 // evaluator or source of proof. The considered row may be invalid; only
 // final PROVED/PROVED_PENDING results link an occurrence as proved.
 function privateCaseTrace(ref:PreparedRow,actual:Actual[],result:ReturnType<typeof compareCase>){
-  const evidenceAt=(row:FoodMaterialObservation,field:string,span:Span)=>
-    row.evidence.filter(e=>e.field===field&&e.anchor.span&&h.same(e.anchor.span,span)).map(e=>e.evidenceId);
+  const evidenceAt=(row:FoodMaterialObservation,field:FoodMaterialObservation["evidence"][number]["field"],
+    span:Span,value:string|number,unit:string|null=null)=>
+    row.evidence.filter(e=>h.proof(ref.input,e,field,span,value,unit)).map(e=>e.evidenceId);
+  const literalEvidence=(row:FoodMaterialObservation,field:FoodMaterialObservation["evidence"][number]["field"],atomId:string)=>
+    evidenceAt(row,field,sameRole(ref,atomId),ref.atoms.get(atomId)!.literal);
   function provedEvidence(f:Fact,row:FoodMaterialObservation){
     switch(f.kind){
-      case "owner":return evidenceAt(row,"identity.foodName",sameRole(ref,f.name));
-      case "quantity":return evidenceAt(row,f.target.kind==="owner"?"quantity.value":"material.amount",f.measure);
-      case "ingredient":return evidenceAt(row,"material.ingredient",sameRole(ref,f.ingredient));
-      case "negation":return [...evidenceAt(row,"material.negation",sameRole(ref,f.operator)),
-        ...evidenceAt(row,"material.ingredient",sameRole(ref,f.ingredient))];
-      case "increment":return evidenceAt(row,"material.increment",sameRole(ref,f.operator));
+      case "owner":return literalEvidence(row,"identity.foodName",f.name);
+      case "quantity":return exact(f)?evidenceAt(row,f.target.kind==="owner"?"quantity.value":"material.amount",f.measure,f.value,f.unitCode):[];
+      case "ingredient":return literalEvidence(row,"material.ingredient",f.ingredient);
+      case "negation":return [...literalEvidence(row,"material.negation",f.operator),
+        ...literalEvidence(row,"material.ingredient",f.ingredient)];
+      case "increment":return literalEvidence(row,"material.increment",f.operator);
       default:return [];
     }
   }
@@ -556,7 +570,7 @@ function privateCaseTrace(ref:PreparedRow,actual:Actual[],result:ReturnType<type
       pending:a.pending,typed:a.row!==undefined,disposition:result.ambiguous.has(ordinal)?"duplicate-or-reused":
         result.used.has(ordinal)?"matched":"extra",
       candidateObservationIds:claim?.kind==="increment"&&claim.binding.status==="unresolved"?claim.binding.candidateObservationIds:[],
-      evidence:a.row?.evidence.map(e=>({evidenceId:e.evidenceId,field:e.field,anchor:e.anchor}))??[]};
+      evidence:a.row?.evidence.map(e=>({evidenceId:e.evidenceId,field:e.field,origin:e.origin,anchor:e.anchor}))??[]};
   });
   return {caseId:ref.input.id,split:ref.input.split,modality:ref.input.modality,facts,occurrences,extra:result.extra};
 }

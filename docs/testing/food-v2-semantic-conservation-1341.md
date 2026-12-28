@@ -1144,7 +1144,9 @@ nutricional.
 `a3-generic-reference-v3` é o sucessor do mesmo comparador genérico para
 esse wire exclusivo, com manifesto, recibo e pins próprios. Não reutilizar
 selos anteriores. A capacidade adicional exige referência independente
-com alternativas distintas, alvo nulo, quantidade exata e donos suportados;
+com alternativas distintas, alvo nulo, quantidade exata e donos suportados,
+cujo escopo e âncora de nome sejam anteriores ao incremento (a observação
+vinculada no wire também deve anteceder a pendência);
 o comparador reconcilia cada dono/medida e inversa antes de vincular o
 conjunto exato de IDs às alternativas autorais. Ausência, candidato extra,
 âncora trocada ou referência suportada não provada não recebe crédito.
