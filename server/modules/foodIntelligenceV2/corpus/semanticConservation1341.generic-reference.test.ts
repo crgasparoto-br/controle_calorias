@@ -112,7 +112,8 @@ describe("public prospective independent-reference structure C01–C13, C16, C18
   addIngredient(s,ra,"x",s.span("n1","u1"),6,"g");addIngredient(s,rb,"y",s.span("n2","u2"),6,"g");
   const p=seal([label(s,facts)],[good(s,[ra,rb])]);expect(compareGenericReference(p)).toMatchObject({totals:{PROVED:6},foodCompleteConditional:1,completeCases:0});
   const wrong=structuredClone(rb);wrong.materialClaims=[];wrong.evidence=wrong.evidence.filter(e=>e.field==="identity.foodName");
-  expect(compareGenericReference(seal([label(s,facts)],[good(s,[ra,wrong])])).foodCompleteConditional).toBe(0);
+  expect(compareGenericReference(seal([label(s,facts)],[good(s,[ra,wrong])]))).toMatchObject({totals:{PROVED:4,MISMATCH:2,UNSUPPORTED:0},foodCompleteConditional:0});
+  expect(compareGenericReference(seal([label(s,facts)],[good(s,[])])).totals).toMatchObject({MISSING:6,UNSUPPORTED:0});
   const forged=structuredClone(rb);forged.materialClaims[0].binding={status:"bound",ownerObservationId:"a"};
   expect(()=>compareGenericReference(seal([label(s,facts)],[good(s,[ra,forged])]))).toThrow("invalid-wire");
  });
@@ -147,6 +148,10 @@ describe("public prospective independent-reference structure C01–C13, C16, C18
   const facts=[owner(s,"o","n","bebida de soja"),{id:"neg",kind:"negation",scope:s.scope,owner:"o",operator:"op",ingredient:"i",meaning:"acucar"}];
   const row=nominal(s,"o","n","bebida de soja",s.scope);addNegation(s,row,"op","i");
   expect(compareGenericReference(seal([label(s,facts)],[good(s,[row])]))).toMatchObject({totals:{PROVED:2},foodCompleteConditional:1});
+  expect(compareGenericReference(seal([label(s,facts)],[good(s,[])])).totals).toMatchObject({MISSING:2,UNSUPPORTED:0});
+  const wrongOwner=structuredClone(row);wrongOwner.normalizedInput="outro";wrongOwner.identityHints.foodName="outro";
+  expect(parseFoodMaterialObservationBatch([wrongOwner]).ok).toBe(true);
+  expect(compareGenericReference(seal([label(s,facts)],[good(s,[wrongOwner])])).totals).toMatchObject({MISMATCH:2,UNSUPPORTED:0});
   const q=authored(8,[["n","name","creme"],["sp","separator"," "],["q","qualifier","light"]]);
   const qp=seal([label(q,[owner(q,"o","n","creme"),{id:"f",kind:"qualifier",scope:q.scope,owner:"o",atom:"q",role:null}])],[good(q,[nominal(q,"o","n","creme",q.scope)])]);
   expect(compareGenericReference(qp)).toMatchObject({expected:2,totals:{PROVED:1,UNSUPPORTED:1},foodCompleteConditional:0});
@@ -333,6 +338,37 @@ describe("C14/C15/C17/C18 same independent oracles, conditional public wire fixt
   // proved; matching arbitrary semantic labels cannot supply it.
   expect(report.integralEvidenceCompleteConditional).toBe(4);
   expect(report.pairResults.map(x=>x.status)).toEqual(["NOT_MEASURED","NOT_MEASURED","PROVED_WIRE_RELATION_CONDITIONAL"]);
+ });
+
+ it.each([false,true])("fixed capability: unmeasured ingredient (unresolved amount=%s) is UNSUPPORTED for the same reference in every wire branch",hasAmount=>{
+  const pieces:Piece[]=[["n","name","creme"],["sp","separator"," "],["i","ingredient","anis"]];
+  if(hasAmount)pieces.push(["sp2","separator"," "],["a","portion","punhado"]);
+  const s=authored(38,pieces);
+  const facts:unknown[]=[owner(s,"o","n","creme"),{id:"i",kind:"ingredient",scope:s.scope,owner:"o",ingredient:"i",meaning:"anis"}];
+  if(hasAmount)facts.push({id:"q",kind:"quantity",scope:s.scope,target:{kind:"ingredient",id:"i"},status:"unresolved",alternatives:[],numeral:null,unit:null,portion:"a",measure:s.span("a"),serving:null,value:null,unitCode:null,reason:"uncertain-portion"});
+  const reference=label(s,facts),unsupported=hasAmount?2:1,expected=1+unsupported;
+  const correct=nominal(s,"o","n","creme",s.scope);
+  const wrong=structuredClone(correct);wrong.identityHints.foodName="outro";wrong.normalizedInput="outro";
+  const extra=structuredClone(correct),e="o-ingredient";
+  extra.evidence.push(evidence(s,e,"material.ingredient",s.span("i"),"anis"));
+  extra.materialClaims.push({kind:"ingredient",claimId:"o-claim",binding:{status:"bound",ownerObservationId:"o"},
+    ingredient:{name:"anis",evidenceId:e},amount:null});
+  const duplicate=nominal(s,"other","n","creme",s.scope);
+  const controls=[
+    {observations:[correct],status:"PROVED","reason":"unmeasured-ingredient"},
+    {observations:[],status:"MISSING","reason":"occurrence-absent"},
+    {observations:[wrong],status:"MISMATCH","reason":"owner-or-quantity-proof"},
+    {observations:[extra],status:"MISMATCH","reason":"unreconciled-claim-or-evidence"},
+    {observations:[correct,duplicate],status:"MISMATCH","reason":"duplicate-or-reused-occurrence"},
+  ] as const;
+  for(const c of controls){
+    expect(parseFoodMaterialObservationBatch([...c.observations]).ok).toBe(true);
+    const report=compareGenericReference(seal([reference],[good(s,[...c.observations])]));
+    expect(report).toMatchObject({expected,foodExpected:expected,foodCompleteConditional:0,completeCases:0,
+      totals:{PROVED:c.status==="PROVED"?1:0,PROVED_PENDING:0,MISSING:c.status==="MISSING"?1:0,MISMATCH:c.status==="MISMATCH"?1:0,UNSUPPORTED:unsupported}});
+    expect(report.reasons["ingredient/UNSUPPORTED/"+c.reason]).toBe(1);
+    if(hasAmount)expect(report.reasons["quantity/UNSUPPORTED/"+(c.reason==="unmeasured-ingredient"?"unmeasured-ingredient-quantity":c.reason)]).toBe(1);
+  }
  });
  it("reports facts proved independently from authored connector/unknown and refuses extra wire occurrence",()=>{
   const s=authored(18,[["name","name","noz"],["sp","separator"," "],["c","connector","com"],["sp2","separator"," "],["q","unknown","algo"]]);
