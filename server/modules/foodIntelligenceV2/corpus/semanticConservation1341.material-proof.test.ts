@@ -1664,3 +1664,107 @@ describe.each(["text", "audio_transcript"] as const)("public R4 whole-food contr
     }
   });
 });
+
+describe("public R3-v2 candidate-owner observation #1341 AC4", () => {
+  it.each(["text", "audio_transcript"] as const)(
+    "retains explicitly named alternative owners without guessing in %s",
+    async modality => {
+      // Authored public wording and independent literal anchors, not labels
+      // reconstructed from the capture. This tests diagnostic observation only.
+      const sourceRef = "public:1341:owner-alternatives:" + modality;
+      const origin = modality === "text" ? "text" : "transcription";
+      const owners = [
+        { scope: "2 g de milho", name: "milho", value: 2 },
+        { scope: "3 g de abóbora", name: "abóbora", value: 3 },
+        { scope: "4 g de aveia", name: "aveia", value: 4 },
+      ] as const;
+      const probe = async (clause: string, marker: string) => {
+        const rawText = owners[0].scope + "; " + owners[1].scope + "; " + clause + "; " + owners[2].scope;
+        const result = await diagnoseFoodMaterialUnquantifiedIncrements({
+          rawText, sourceRef, modality, lexiconRevision: ref.lexiconRevision, ownerUserId: null,
+          locale: "pt-BR", now: new Date("2026-11-25T00:00:00Z"),
+        }, { load: async () => [] });
+        if (result.ok || result.reason !== "unproven-material") {
+          throw new Error(marker + ":result-boundary:" + (result.ok ? "ok" : result.reason));
+        }
+        expect(result.observations, marker + ":independent-owner-count").toHaveLength(3);
+        const observed = owners.map(({ scope, name, value }) => {
+          const span = at(rawText, scope);
+          const matches = result.observations.filter(o =>
+            o.surfaceSpan.span?.start === span.start && o.surfaceSpan.span.end === span.end);
+          expect(matches, marker + ":owner-unique:" + name).toHaveLength(1);
+          const owner = matches[0];
+          expect(owner, marker + ":owner-provenance:" + name).toMatchObject({
+            rawInput: rawText, modality, surfaceSpan: { sourceRef, span },
+            quantityHints: { value, unit: "g" }, materialClaims: [],
+          });
+          const nameEvidence = owner.evidence.filter(e => e.field === "identity.foodName" && e.origin === origin);
+          expect(nameEvidence, marker + ":owner-name:" + name).toEqual([expect.objectContaining({
+            value: name, anchor: expect.objectContaining({ sourceRef, span: at(rawText, name, span.start) }),
+          })]);
+          const quantityEvidence = owner.evidence.filter(e => e.field === "quantity.value");
+          expect(quantityEvidence, marker + ":owner-quantity:" + name)
+            .toEqual([expect.objectContaining({ value, unit: "g", origin, anchor: expect.objectContaining({ sourceRef }) })]);
+          const quantitySpan = quantityEvidence[0].anchor.span;
+          expect(quantitySpan, marker + ":owner-quantity-anchor:" + name).not.toBeNull();
+          if (!quantitySpan) throw new Error(marker + ":quantity-span-absent");
+          expect(quantitySpan.start).toBeGreaterThanOrEqual(span.start);
+          expect(quantitySpan.end).toBeLessThanOrEqual(span.end);
+          expect(rawText.slice(quantitySpan.start, quantitySpan.end)).toContain(value + " g");
+          expect(owner.identityHints.foodName, marker + ":owner-normalized-name:" + name)
+            .toBe(name === "abóbora" ? "abobora" : name);
+          return owner;
+        });
+        const scope = at(rawText, clause);
+        expect(result.affected, marker + ":affected-count").toHaveLength(1);
+        const [affected] = result.affected;
+        expect(affected.surfaceSpan, marker + ":affected-scope").toMatchObject({ sourceRef, span: scope });
+        const pending = affected.pendingObservation;
+        if (!pending) throw new Error(marker + ":typed-pending-absent-after-affected-scope");
+        expect(pending, marker + ":pending-unmaterialized").toMatchObject({
+          observationId: affected.observationId, rawInput: rawText, modality,
+          surfaceSpan: affected.surfaceSpan, identityHints: { foodName: null },
+          quantityHints: { value: null, unit: null },
+        });
+        expect(pending.materialClaims, marker + ":claim-count").toHaveLength(1);
+        const [claim] = pending.materialClaims;
+        if (claim.kind !== "increment") throw new Error(marker + ":not-increment");
+        expect(claim, marker + ":measure-and-target").toMatchObject({
+          ingredient: null, target: null, unresolvedAmount: { value: 1, unit: "g" },
+          binding: { status: "unresolved" },
+        });
+        expect(pending.evidence, marker + ":exact-operator-and-measure").toEqual(expect.arrayContaining([
+          expect.objectContaining({ evidenceId: claim.operatorEvidenceId, field: "material.increment",
+            origin, value: "mais", anchor: expect.objectContaining({ sourceRef, span: at(rawText, "mais", scope.start) }) }),
+          expect.objectContaining({ evidenceId: claim.unresolvedAmount?.evidenceId, field: "material.amount",
+            origin, value: 1, unit: "g", anchor: expect.objectContaining({ sourceRef, span: at(rawText, "1 g", scope.start) }) }),
+        ]));
+        expect(parseFoodMaterialObservationBatch([...observed, pending]).ok, marker + ":canonical-batch").toBe(true);
+        return { observed, pending, claim };
+      };
+      // Nearby food rows alone do not establish any owner.
+      const unknown = await probe("mais 1 g", "N");
+      expect(unknown.claim.binding, "N:unknown-candidates").toEqual({
+        status: "unresolved", reason: "owner_unknown", candidateObservationIds: [],
+      });
+      const known = await probe("mais 1 g para milho ou para abóbora", "P");
+      const expectedIds = known.observed.slice(0, 2).map(o => o.observationId).sort();
+      const exactCandidates = (claim: typeof known.claim) => {
+        expect(claim.binding.status).toBe("unresolved");
+        if (claim.binding.status !== "unresolved") throw new Error("P:wrong-binding");
+        expect(claim.binding.reason, "P:known-owner-reason").toBe("owner_ambiguous");
+        expect([...claim.binding.candidateObservationIds].sort(), "P:exact-owned-occurrences").toEqual(expectedIds);
+      };
+      exactCandidates(known.claim);
+      // This impostor is schema-valid and refers only to observed occurrences
+      // of the same source, but the independent wording excludes aveia.
+      const wrong = structuredClone(known.pending);
+      const [wrongClaim] = wrong.materialClaims;
+      if (wrongClaim.kind !== "increment") throw new Error("P:wrong-control-claim");
+      wrongClaim.binding = { status: "unresolved", reason: "owner_ambiguous",
+        candidateObservationIds: [expectedIds[0], known.observed[2].observationId] };
+      expect(parseFoodMaterialObservationBatch([...known.observed, wrong]).ok).toBe(true);
+      expect(() => exactCandidates(wrongClaim)).toThrow("P:exact-owned-occurrences");
+    },
+  );
+});
