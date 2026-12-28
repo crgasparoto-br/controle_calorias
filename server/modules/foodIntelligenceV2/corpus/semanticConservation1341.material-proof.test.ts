@@ -5,6 +5,8 @@ import { diagnoseFoodMaterialClarificationEvidence, diagnoseFoodMaterialPendingI
 import { parseFoodMaterialObservationBatch, type FoodMaterialObservation } from "../schemas";
 import { comparePublicClarificationProof, comparePublicTextTranscriptPreservation, compareSealedMaterialProof, compareSealedUnquantifiedMaterialProof, compareSealedUnquantifiedMaterialProofWithPlan, compareSealedUnquantifiedMaterialPairs, prepareMaterialProofInputs, prepareUnquantifiedMaterialProofInputs, preflightUnquantifiedMaterialProofReference } from "./semanticConservation1341.material-proof.test.support";
 
+import { genericReferenceProfile,genericReferenceProfileV2,prepareGenericReferenceInputs,prepareGenericReferenceInputsV2,preflightGenericReference,preflightGenericReferenceV2,compareGenericReference,compareGenericReferenceV2 } from "./semanticConservation1341.generic-reference.test.support";
+
 const ref = {
   studyId: "b".repeat(32), parserSha: "c".repeat(40), comparatorSha: "d".repeat(40),
   adrSha256: "e".repeat(64), lockfileSha256: "f".repeat(64), lexiconRevision: "public-authored",
@@ -907,6 +909,160 @@ describe("sealed v2 evidence for an indefinite increment", () => {
       expect(fabricatedPacket.readLabels).not.toHaveBeenCalled();
     },
   );
+
+  // Reuse the already published independently authored old R3-v2 surface,
+  // snapshot and exact producer output. No reference is read from a result.
+  // The generic reference expands the same public facts to its atomic schema.
+  function genericPublicReference(entry: Input) {
+    const pieces = [
+      ["emoji","unknown","🍐"],["s0","separator"," "],["wholeN","numeral","2"],["s1","separator"," "],["wholeU","unit","fatias"],
+      ["s2","separator"," "],["de1","connector","de"],["s3","separator"," "],["pao","name","pão"],["s4","separator"," "],
+      ["com","connector","com"],["s5","separator"," "],["ingredientN","numeral","3"],["s6","separator"," "],["ingredientU","unit","g"],
+      ["s7","separator"," "],["de2","connector","de"],["s8","separator"," "],["canela","ingredient","canela"],["sep1","separator","; "],
+      ["bolo","name","bolo"],["s9","separator"," "],["sem","negation","sem"],["s10","separator"," "],["anis","ingredient","anis"],
+      ["sep2","separator","; "],["op1","increment","MAIS"],["s11","separator"," "],["incN","numeral","4"],["s12","separator"," "],["incU","unit","fatias"],
+      ["sep3","separator","; "],["op2","increment","mais"],["s13","separator"," "],["portion","portion","um pouco"],
+      ["sep4","separator","; "],["figos","name","figos"],
+    ] as const;
+    const raw = entry.text;
+    if (pieces.map(x=>x[2]).join("") !== raw) throw Error("published public reference surface");
+    let offset=0;
+    const atoms=pieces.map(([id,role,literal])=>{
+      const span={start:offset,end:offset+literal.length};offset=span.end;
+      return {id,role,literal,span,sourceRef:"c1b:"+entry.id};
+    });
+    const scope=(s:string)=>at(raw,s);
+    const whole=scope("🍐 2 fatias de pão com 3 g de canela"),neg=scope("bolo sem anis"),
+      inc=scope("MAIS 4 fatias"),indef=scope("mais um pouco");
+    const owner=(id:string,name:string,nameKey:string,s:{start:number;end:number})=>({id,kind:"owner",name,nameKey,scope:s});
+    const amount=(id:string,targetKind:string,targetId:string,numeral:string,unit:string,value:number,unitCode:string,measure:string,
+      s:{start:number;end:number},serving:string|null=null)=>({id,kind:"quantity",scope:s,target:{kind:targetKind,id:targetId},status:"exact",
+      alternatives:[],numeral,unit,portion:null,measure:scope(measure),serving:serving===null?null:scope(serving),value,unitCode,reason:null});
+    const connector=(id:string,atom:string,relation:string)=>({id,kind:"connector",atom,scope:atoms.find(a=>a.id===atom)!.span,relation});
+    const binding={status:"unresolved",reason:"owner_unknown",alternatives:[]};
+    return {id:entry.id,atoms,facts:[
+      {id:"visual",kind:"unknown",scope:scope("🍐"),atom:"emoji",reason:"not-resolved"},
+      owner("p","pao","pao",whole),amount("pq","owner","p","wholeN","wholeU",2,"fatia","2 fatias",whole,"2 fatias de"),
+      connector("pd","de1","pq"),connector("pc","com","ing"),{id:"ing",kind:"ingredient",scope:whole,owner:"p",ingredient:"canela",meaning:"canela"},
+      amount("iq","ingredient","ing","ingredientN","ingredientU",3,"g","3 g",whole),connector("id","de2","iq"),
+      owner("b","bolo","bolo",neg),{id:"neg",kind:"negation",scope:neg,owner:"b",operator:"sem",ingredient:"anis",meaning:"anis"},
+      {id:"inc",kind:"increment",scope:inc,operator:"op1",operand:null,binding},
+      amount("incq","increment","inc","incN","incU",4,"fatia","4 fatias",inc),
+      {id:"indef",kind:"increment",scope:indef,operator:"op2",operand:null,binding},
+      {id:"indefq",kind:"quantity",scope:indef,target:{kind:"increment",id:"indef"},status:"unresolved",alternatives:[],
+       numeral:null,unit:null,portion:"portion",measure:scope("um pouco"),serving:null,value:null,unitCode:null,reason:"uncertain-portion"},
+      owner("fig","figos","figos",scope("figos")),
+    ]};
+  }
+  function genericPublicPacket(out:Awaited<ReturnType<typeof run>>,profileId:string=genericReferenceProfile,lexicalEntries=snapshot) {
+    const original=seal(entries,out,labels,version,lexicalEntries);
+    const labelBytes=json({nonce:"1".repeat(64),rows:entries.map(genericPublicReference),pairs:[]});
+    const lexicalAtUtc="2026-11-25T00:00:00.000Z";
+    const manifest=json({...JSON.parse(original.manifest.toString()),profile:profileId,lexicalAtUtc,labelsSha256:digest(labelBytes)});
+    const receipt=json({...JSON.parse(original.receipt.toString()),profile:profileId,lexicalAtUtc,manifestSha256:digest(manifest)});
+    return {...original,manifest,receipt,labels:labelBytes,pinnedManifestSha256:digest(manifest),pinnedReceiptSha256:digest(receipt),
+      expectedLexicalAtUtc:lexicalAtUtc,readLabels:vi.fn(()=>labelBytes)};
+  }
+
+  it("generic v2 proves observed facts from the same published real R3-v2 output without proving identity resolution", async()=>{
+    const out=await run();
+    expect(compareSealedUnquantifiedMaterialProof(seal(entries,out,labels,version)).totals).toEqual({verified:6,abstained:4,missing:0,mismatch:0,duplicate:0,extra:0});
+    for(const {result} of out){
+      if(!("observations" in result))throw Error("published public control");
+      const figos=result.observations.find(o=>o.identityHints.foodName==="figos");
+      const bolo=result.observations.find(o=>o.identityHints.foodName==="bolo");
+      expect(figos).toMatchObject({unresolvedReason:"unknown_surface"});
+      expect(figos?.normalizationPath.some(s=>s.stage==="S2")).toBe(false);
+      expect(bolo).toMatchObject({unresolvedReason:"unknown_surface"});
+      expect(bolo?.normalizationPath).toEqual(expect.arrayContaining([expect.objectContaining({stage:"S2",origin:"lexicon",lexiconEntryId:1})]));
+      expect(bolo?.alternatives).toEqual(expect.arrayContaining([expect.objectContaining({hypothesisId:"lex-1"})]));
+    }
+    const generic=genericPublicPacket(out);
+    const historicalPreflight=preflightGenericReference(generic);
+    const historicalPreflightProfile:typeof genericReferenceProfile=historicalPreflight.profile;
+    expect(historicalPreflight).toMatchObject({profile:historicalPreflightProfile,caseCount:2});
+    expect(prepareGenericReferenceInputs(generic).inputs).toEqual(prepareUnquantifiedMaterialProofInputs(seal(entries,out,labels,version)).inputs);
+    // Preserve the historical outcome; v1's result is not silently repaired.
+    const historical=compareGenericReference(generic);
+    const historicalProfile:typeof genericReferenceProfile=historical.profile;
+    expect(historicalProfile).toBe(genericReferenceProfile);
+    expect(historical.strata).toMatchObject({
+      "holdout/text/owner":{PROVED:0,MISMATCH:3},"holdout/text/negation":{PROVED:0,MISMATCH:1},
+      "holdout/audio_transcript/owner":{PROVED:0,MISMATCH:3},"holdout/audio_transcript/negation":{PROVED:0,MISMATCH:1},
+    });
+    const v2=genericPublicPacket(out,genericReferenceProfileV2);
+    expect(preflightGenericReferenceV2(v2)).toMatchObject({profile:genericReferenceProfileV2,caseCount:2});
+    expect(prepareGenericReferenceInputsV2(v2).inputs).toEqual(prepareGenericReferenceInputs(generic).inputs);
+    const report=compareGenericReferenceV2(v2);
+    const successorProfile:typeof genericReferenceProfileV2=report.profile;
+    expect(successorProfile).toBe(genericReferenceProfileV2);
+    expect(report.strata).toMatchObject({
+      "holdout/text/owner":{PROVED:3,MISMATCH:0},"holdout/text/negation":{PROVED:1,MISMATCH:0},
+      "holdout/text/ingredient":{PROVED:1,MISMATCH:0},"holdout/text/quantity":{PROVED:2,PROVED_PENDING:1,UNSUPPORTED:1},
+      "holdout/text/increment":{PROVED_PENDING:1,UNSUPPORTED:1},
+      "holdout/audio_transcript/owner":{PROVED:3,MISMATCH:0},"holdout/audio_transcript/negation":{PROVED:1,MISMATCH:0},
+    });
+    expect(report).toMatchObject({profile:genericReferenceProfileV2,authority:"diagnostic-only",
+      semanticClassification:"INDEPENDENT_REVIEW_REQUIRED",completeCases:0,operationalEffects:"NOT_MEASURED"});
+    const wrongV1=genericPublicPacket(out),wrongV2=genericPublicPacket(out,genericReferenceProfileV2);
+    expect(()=>compareGenericReferenceV2(wrongV1)).toThrow("manifest-shape");
+    expect(()=>compareGenericReference(wrongV2)).toThrow("manifest-shape");
+    expect(wrongV1.readLabels).not.toHaveBeenCalled();expect(wrongV2.readLabels).not.toHaveBeenCalled();
+    const crossedReceipt={...wrongV2,receipt:wrongV1.receipt,pinnedReceiptSha256:wrongV1.pinnedReceiptSha256};
+    expect(()=>compareGenericReferenceV2(crossedReceipt)).toThrow("receipt-shape");
+    expect(wrongV2.readLabels).not.toHaveBeenCalled();
+    for(const reason of ["unsupported-input","invalid-material-observations"] as const){
+      const technical=[{id:out[0].id,result:{diagnosticProfile:"r3-pending-increment-v2" as const,ok:false as const,reason}},...out.slice(1)];
+      const stopped=genericPublicPacket(technical,genericReferenceProfileV2);
+      expect(()=>compareGenericReferenceV2(stopped)).toThrow("unsupported-wire-or-technical");
+      expect(stopped.readLabels).not.toHaveBeenCalled();
+    }
+
+    const negationMismatch=(p:ReturnType<typeof genericPublicPacket>)=>{
+      const failed=compareGenericReferenceV2(p);
+      expect(failed.strata["holdout/text/negation"]).toMatchObject({PROVED:0,MISMATCH:1,UNSUPPORTED:0});
+      expect(failed.completeCases).toBe(0);
+    };
+    // The captured body is unchanged. Self-consistent new packet hashes do
+    // not turn a missing/conflicting/incompatible lexical witness into proof.
+    for(const candidate of [
+      snapshot.filter(e=>e.id!==1),
+      [...snapshot,lex("bolo",91)],
+      snapshot.map(e=>e.id===1?{...e,status:"revoked" as const}:e),
+      snapshot.map(e=>e.id===1?{...e,kind:"unit_term" as const,targetType:"canonical_term" as const,targetRef:"g"}:e),
+      snapshot.map(e=>e.id===1?{...e,targetRef:"another-variant"}:e),
+    ])negationMismatch(genericPublicPacket(out,genericReferenceProfileV2,candidate));
+
+    // Mutate a clone of the first public wire only. Explicitly require a
+    // canonically valid batch so structural rejection cannot replace the
+    // narrower expected evidence/provenance mismatch.
+    function mutated(name:string,change:(row:FoodMaterialObservation)=>void){
+      const copy=structuredClone(out),r=copy[0].result;
+      if(!("observations" in r))throw Error("public control wire");
+      const row=r.observations.find(o=>o.identityHints.foodName===name);
+      if(!row)throw Error("public observed occurrence");
+      change(row);
+      const pendingRows="affected" in r?r.affected.flatMap(a=>a.pendingObservation?[a.pendingObservation]:[]):[];
+      expect(parseFoodMaterialObservationBatch([...r.observations,...pendingRows]).ok).toBe(true);
+      return genericPublicPacket(copy,genericReferenceProfileV2);
+    }
+    const echo=(r:FoodMaterialObservation)=>r.evidence.find(e=>e.field==="identity.foodName"&&e.origin==="catalog")!;
+    for(const change of [
+      (r:FoodMaterialObservation)=>{echo(r).value="other-echo";},
+      (r:FoodMaterialObservation)=>{r.alternatives.find(a=>a.hypothesisId==="lex-1")!.identityHints.variant="wrong";},
+      (r:FoodMaterialObservation)=>{r.normalizationPath.find(a=>a.stage==="S2")!.anchor={...r.evidence.find(e=>e.field==="identity.foodName"&&e.origin==="text")!.anchor};},
+      (r:FoodMaterialObservation)=>{echo(r).confidence=0.9;r.normalizationPath.find(a=>a.stage==="S2")!.confidence=0.9;r.alternatives.find(a=>a.hypothesisId==="lex-1")!.confidence=0.9;},
+    ])negationMismatch(mutated("bolo",change));
+    const serving=compareGenericReferenceV2(mutated("pao",r=>{r.quantityHints.servingText="changed";}));
+    expect(serving.strata["holdout/text/ingredient"]).toMatchObject({PROVED:0,MISMATCH:1});
+    expect(serving.strata["holdout/text/quantity"]).toMatchObject({PROVED:0,MISMATCH:2,PROVED_PENDING:1,UNSUPPORTED:1});
+    for(const reason of ["source_conflict","provider_unavailable"] as const){
+      const failed=compareGenericReferenceV2(mutated("figos",r=>{r.unresolvedReason=reason;}));
+      expect(failed.strata["holdout/text/owner"]).toMatchObject({PROVED:2,MISMATCH:1});
+    }
+    const resolved=compareGenericReferenceV2(mutated("figos",r=>{r.unresolvedReason=null;}));
+    expect(resolved.strata["holdout/text/owner"]).toMatchObject({PROVED:3,MISMATCH:0});
+  });
 
   it("scores the operator, null measure and explicit sibling evidence independently", async () => {
     const out = await run();

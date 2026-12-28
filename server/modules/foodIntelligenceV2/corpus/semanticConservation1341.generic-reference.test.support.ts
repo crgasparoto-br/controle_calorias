@@ -9,9 +9,15 @@ import {
 } from "./semanticConservation1341.material-proof.test.support";
 
 export const genericReferenceProfile = "a3-generic-reference-v1";
+export const genericReferenceProfileV2 = "a3-generic-reference-v2";
+type Profile=typeof genericReferenceProfile|typeof genericReferenceProfileV2;
 const wire = "r3-pending-increment-v2";
 const manifestSchema=h.manifestSchema.extend({profile:z.literal(genericReferenceProfile),lexicalAtUtc:h.lexicalUtc});
 const receiptSchema=h.receiptSchema.extend({profile:z.literal(genericReferenceProfile),lexicalAtUtc:h.lexicalUtc});
+const manifestSchemaV2=h.manifestSchema.extend({profile:z.literal(genericReferenceProfileV2),lexicalAtUtc:h.lexicalUtc});
+const receiptSchemaV2=h.receiptSchema.extend({profile:z.literal(genericReferenceProfileV2),lexicalAtUtc:h.lexicalUtc});
+type Manifest=z.infer<typeof manifestSchema>|z.infer<typeof manifestSchemaV2>;
+type LexicalRoles=ReturnType<typeof h.lexicalRolesFor>;
 const localId=z.string().min(1).max(100);
 const bounded=z.string().min(1).max(limits.rawText);
 const roles=z.enum(["separator","connector","discourse","unknown","name","ingredient","numeral","unit","portion","qualifier","negation","increment","operation","context","clarification"]);
@@ -199,14 +205,17 @@ function checkReference(input:Input,label:Row):PreparedRow {
   if([...row.atoms.values()].some(a=>a.role!=="separator"&&!assigned.has(a.id)))fail("atom-unassigned");
   return row;
 }
-function prepared(config:Pins){
+function prepared(config:Pins,profile:Profile){
   h.pin(config.manifest,config.pinnedManifestSha256,"manifest");
-  const manifest=h.decode(config.manifest,manifestSchema,"manifest");
+  const manifest=profile===genericReferenceProfile?h.decode(config.manifest,manifestSchema,"manifest"):
+    h.decode(config.manifest,manifestSchemaV2,"manifest");
   if(manifest.lexicalAtUtc!==config.expectedLexicalAtUtc)fail("clock-pin");
   return {manifest,inputs:h.verifyInputBytes(config,manifest)};
 }
-export function prepareGenericReferenceInputs(config:Pins){
-  const {manifest,inputs}=prepared(config);
+export function prepareGenericReferenceInputs(config:Pins){return prepareGenericReferenceInputsFor(config,genericReferenceProfile);}
+export function prepareGenericReferenceInputsV2(config:Pins){return prepareGenericReferenceInputsFor(config,genericReferenceProfileV2);}
+function prepareGenericReferenceInputsFor(config:Pins,profile:Profile){
+  const {manifest,inputs}=prepared(config,profile);
   return {lexiconRevision:manifest.lexiconRevision,inputs:[...inputs.values()].map(x=>({id:x.id,rawText:x.text,modality:x.modality,sourceRef:h.sourceRef(x)}))};
 }
 function semantic(row:PreparedRow,f:Fact,aligned:Map<string,number>,projection:"author"|"wire"){
@@ -261,20 +270,22 @@ function checkedPairs(pairs:Pair[],rows:Map<string,PreparedRow>){
   }
   return comparable;
 }
-function references(manifest:z.infer<typeof manifestSchema>,inputs:Map<string,Input>,bytes:Uint8Array){
+function references(manifest:Manifest,inputs:Map<string,Input>,bytes:Uint8Array){
   h.pin(bytes,manifest.labelsSha256,"labels");
   const data=h.decode(bytes,labelsSchema,"labels"),labels=h.index(data.rows,"labels",inputs);
   const rows=new Map([...inputs].map(([id,input])=>[id,checkReference(input,labels.get(id)!)]));
   const comparable=checkedPairs(data.pairs,rows);
   return {rows,pairs:data.pairs,comparable};
 }
-export function preflightGenericReference(config:Reference){
-  const {manifest,inputs}=prepared(config);
+export function preflightGenericReference(config:Reference){return preflightGenericReferenceFor(config,genericReferenceProfile);}
+export function preflightGenericReferenceV2(config:Reference){return preflightGenericReferenceFor(config,genericReferenceProfileV2);}
+function preflightGenericReferenceFor<P extends Profile>(config:Reference,profile:P){
+  const {manifest,inputs}=prepared(config,profile);
   if(manifest.comparatorSha!==config.comparatorCheckoutSha)fail("comparator-checkout");
   const {rows,pairs}=references(manifest,inputs,config.labels);
   const counts:Record<string,number>={};
   for(const row of rows.values())for(const f of row.facts.values())counts[f.kind]=(counts[f.kind]??0)+1;
-  return {profile:genericReferenceProfile,caseCount:rows.size,counts,pairCount:pairs.length,
+  return {profile,caseCount:rows.size,counts,pairCount:pairs.length,
     semanticClassification:"INDEPENDENT_REVIEW_REQUIRED",authority:"reference-structure-only"};
 }
 
@@ -344,7 +355,18 @@ function proofCapable(ref:PreparedRow,f:Fact):boolean{
 type RecordFinding=(id:string,status:Status,reason:string)=>void;
 function sameRole(row:PreparedRow,id:string){return row.atoms.get(id)!.span;}
 function scopeContains(scope:Span,row:FoodMaterialObservation){return row.surfaceSpan.span!==null&&h.inside(scope,row.surfaceSpan.span);}
-function proveOwnerGroup(ref:PreparedRow,owner:Owner,actual:FoodMaterialObservation,put:RecordFinding){
+// A same-name S2 variant is a hypothesis/transport decoration, not a
+// nutritional or canonical-identity expectation of this generic reference.
+// Derive the only permissible witness from the pinned snapshot and authored
+// literal. Never take the expected entry ID or variant from the output.
+function pinnedNominalDecoration(ref:PreparedRow,owner:Owner&{nameKey:string},actual:FoodMaterialObservation,roles:LexicalRoles|undefined){
+  if(!roles||!actual.normalizationPath.some(step=>step.stage==="S2"))return undefined;
+  if(h.spelling(ref.atoms.get(owner.name)!.literal)!==owner.nameKey)return undefined;
+  const row=h.uniqueNominalRole(owner.nameKey,roles);
+  if(!row||row.targetRef===null||actual.normalizationPath.some(step=>step.stage==="S2"&&step.confidence!==row.confidence))return undefined;
+  return {entryId:row.id,variant:row.targetRef};
+}
+function proveOwnerGroup(ref:PreparedRow,owner:Owner,actual:FoodMaterialObservation,put:RecordFinding,roles:LexicalRoles|undefined){
   const {input}=ref,q=quantityFor(ref,owner.id);
   const local=[...ref.facts.values()].filter((f):f is Extract<Fact,{kind:"ingredient"|"negation"}>=>(f.kind==="ingredient"||f.kind==="negation")&&f.owner===owner.id);
   const linked=[owner,...(q?[q]:[]),...local,...local.flatMap(f=>{const amount=quantityFor(ref,f.id);return amount?[amount]:[];})];
@@ -352,9 +374,11 @@ function proveOwnerGroup(ref:PreparedRow,owner:Owner,actual:FoodMaterialObservat
   if(!ownerCapable(ref,owner)){
     mark("UNSUPPORTED","owner-hint-or-whole-quantity");return;
   }
-  const gold={name:sameRole(ref,owner.name),nameHint:owner.nameKey,
+  const lexical=pinnedNominalDecoration(ref,owner,actual,roles);
+  const gold={name:sameRole(ref,owner.name),nameHint:owner.nameKey,...(lexical?{lexical}:{}),
     whole:q&&exact(q)&&q.serving?{status:"exact" as const,value:q.value,unit:q.unitCode,measure:q.measure,serving:q.serving}:{status:"absent" as const}};
-  if(actual.unresolvedReason!==null||!h.ownerProof(input,actual,gold)){mark("MISMATCH","owner-or-quantity-proof");return;}
+  const observedNominal=actual.unresolvedReason===null||roles!==undefined&&actual.unresolvedReason==="unknown_surface";
+  if(!observedNominal||!h.ownerProof(input,actual,gold)){mark("MISMATCH","owner-or-quantity-proof");return;}
   if(!scopeContains(owner.scope,actual)){mark("MISMATCH","owner-scope");return;}
   const used=new Set<number>(),usedEvidence=new Set<string>();
   put(owner.id,"PROVED","anchored-owner");
@@ -404,7 +428,7 @@ function proveIncrement(ref:PreparedRow,f:Increment,row:FoodMaterialObservation,
   }
   mark("PROVED_PENDING","exact-owner-unknown"); 
 }
-function compareCase(ref:PreparedRow,actual:Actual[]){
+function compareCase(ref:PreparedRow,actual:Actual[],roles:LexicalRoles|undefined){
   const findings=new Map<string,Finding>([...ref.facts.values()].map(f=>[f.id,finding("UNSUPPORTED","not-proven-by-wire-class")]));
   const capable=new Set([...ref.facts.values()].filter(f=>proofCapable(ref,f)).map(f=>f.id));
   const put:RecordFinding=(id,status,reason)=>{findings.set(id,finding(capable.has(id)?status:"UNSUPPORTED",reason));};
@@ -428,7 +452,7 @@ function compareCase(ref:PreparedRow,actual:Actual[]){
     if(candidates.length!==1||used.has(candidates[0])){candidates.forEach(i=>used.add(i));mark("MISMATCH","duplicate-or-reused-occurrence");continue;}
     const i=candidates[0],a=actual[i];used.add(i);
     if(!a.row){mark("MISSING","typed-evidence-absent");continue;}
-    if(f.kind==="owner")proveOwnerGroup(ref,f,a.row,put);
+    if(f.kind==="owner")proveOwnerGroup(ref,f,a.row,put,roles);
     else proveIncrement(ref,f,a.row,put);
   }
   const extra=actual.length-used.size;
@@ -438,15 +462,19 @@ function compareCase(ref:PreparedRow,actual:Actual[]){
   const integralEvidenceComplete=foodComplete&&[...findings.values()].every(proved);
   return {findings,extra,foodComplete,integralEvidenceComplete};
 }
-export function compareGenericReference(config:Sealed){
-  const {manifest,inputs}=prepared(config);
+export function compareGenericReference(config:Sealed){return compareGenericReferenceFor(config,genericReferenceProfile);}
+export function compareGenericReferenceV2(config:Sealed){return compareGenericReferenceFor(config,genericReferenceProfileV2);}
+function compareGenericReferenceFor<P extends Profile>(config:Sealed,profile:P){
+  const {manifest,inputs}=prepared(config,profile);
   if(manifest.comparatorSha!==config.comparatorCheckoutSha)fail("comparator-checkout");
-  const receipt=h.verifyReceiptBytes(config,manifest,receiptSchema);
+  const receipt=profile===genericReferenceProfile?h.verifyReceiptBytes(config,manifest,receiptSchema):
+    h.verifyReceiptBytes(config,manifest,receiptSchemaV2);
   if(receipt.lexicalAtUtc!==manifest.lexicalAtUtc)fail("receipt-clock");
   const outputs=h.index(h.decode(config.outputs,h.outputsSchema,"outputs"),"outputs",inputs);
   const captures=new Map([...inputs].map(([id,input])=>[id,captured(input,manifest.lexiconRevision,outputs.get(id)!.result)]));
+  const roles=profile===genericReferenceProfileV2?h.lexicalRolesFor(config.lexiconSnapshot):undefined;
   const {rows,pairs,comparable}=references(manifest,inputs,config.readLabels());
-  const results=new Map([...rows].map(([id,row])=>[id,compareCase(row,captures.get(id)!)]));
+  const results=new Map([...rows].map(([id,row])=>[id,compareCase(row,captures.get(id)!,roles)]));
   const totals:Record<Status,number>={PROVED:0,PROVED_PENDING:0,MISSING:0,MISMATCH:0,UNSUPPORTED:0};
   const strata:Record<string,Record<Status,number>>={},reasons:Record<string,number>={};
   let expected=0,foodExpected=0,foodCompleteConditional=0,integralEvidenceCompleteConditional=0,extra=0;
@@ -464,7 +492,7 @@ export function compareGenericReference(config:Sealed){
   }
   const pairResults=pairs.map(p=>({id:p.id,relation:p.relation,status:
     comparable.has(p.id)&&results.get(p.left)!.integralEvidenceComplete&&results.get(p.right)!.integralEvidenceComplete?"PROVED_WIRE_RELATION_CONDITIONAL":"NOT_MEASURED",scope:"wire-projection-only"}));
-  return {profile:genericReferenceProfile,wire,authority:"diagnostic-only",semanticClassification:"INDEPENDENT_REVIEW_REQUIRED",conditionalCompletenessBasis:"AUTHORIAL_CLASSIFICATION_NOT_INDEPENDENTLY_VERIFIED",
+  return {profile,wire,authority:"diagnostic-only",semanticClassification:"INDEPENDENT_REVIEW_REQUIRED",conditionalCompletenessBasis:"AUTHORIAL_CLASSIFICATION_NOT_INDEPENDENTLY_VERIFIED",
     studyId:manifest.studyId,runId:receipt.runId,manifestSha256:config.pinnedManifestSha256,receiptSha256:config.pinnedReceiptSha256,
     inputsSha256:manifest.inputsSha256,labelsSha256:manifest.labelsSha256,outputsSha256:receipt.outputsSha256,
     caseCount:rows.size,expected,foodExpected,totals,strata,reasons,extra,foodCompleteConditional,integralEvidenceCompleteConditional,pairResults,
