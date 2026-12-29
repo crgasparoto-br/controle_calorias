@@ -43,6 +43,8 @@
 - `completion_error_code` usa vocabulário fechado. Mensagens de exceção, e-mail, telefone, senha, token e detalhes de banco não podem ser persistidos nesse campo.
 - Retornos após login aceitam somente caminhos internos da aplicação; URLs absolutas, protocol-relative ou normalizadas para outro origin devem ser rejeitadas.
 
+**Food Intelligence V2 — preparação R5 (#1298/#1308).** O inventário de fontes originais, associações e independências é uma entrada interna do adaptador confiável, separada da resposta do extrator. O contrato não autentica uma declaração do cliente/provedor como memória, fonte ou vínculo provado; a identidade do proprietário e o trace devem corresponder ao envelope autorizado. R5 e a decisão material inativa contêm conteúdo observado/ref de origem: mantê-los apenas no processamento experimental autorizado; não registrar nem persistir payload, OCR, região, texto, prompt, URLs, digests de conteúdo ou resposta em telemetria. Nenhum endpoint, chamada real de provider, retenção ou flag é habilitado por esta preparação.
+
 ## Checklist para mudanças
 
 - [ ] A procedure correta foi usada (`protectedProcedure` ou `adminProcedure`)?

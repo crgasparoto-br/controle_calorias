@@ -1,7 +1,7 @@
 /** Continuity is bound to facts accepted by the same validated decision.
  * This does not discover aliases or decide a new identity by text similarity. */
 import { normalizeFoodName } from "../../../scripts/import-foods/normalize_food_name";
-import type { FoodEvidence, FoodObservation, FoodResolutionDecision } from "./schemas";
+import type { FoodEvidence, FoodResolutionObservation, FoodResolutionDecision } from "./schemas";
 import type { GovernedFoodMatch } from "./knowledgeRead";
 import { portionConversionEvidenceIds } from "./portionProvenance";
 
@@ -20,7 +20,7 @@ export function hasAcceptedGovernedVariant(
 }
 
 export function canPreserveAcceptedIdentity(
-  observation: FoodObservation, previous: FoodResolutionDecision,
+  observation: FoodResolutionObservation, previous: FoodResolutionDecision,
 ): boolean {
   const identity = previous.identity;
   if (identity.canonicalName === null || observation.alternatives.length > 0) return false;
@@ -50,7 +50,7 @@ export function canPreserveAcceptedIdentity(
 /** A governed lookup must reconcile every independent, verified identity
  * claim. A matching candidate does not override a different verified ID. */
 export function hasConflictingIdentityEvidence(
-  observation: FoodObservation, match: GovernedFoodMatch,
+  observation: FoodResolutionObservation, match: GovernedFoodMatch,
   evidence: readonly FoodEvidence[], lookupName: string, acceptedName?: string | null,
 ): boolean {
   const sameText = (actual: unknown, expected: string | null | undefined) =>
@@ -86,7 +86,7 @@ export function hasConflictingIdentityEvidence(
  * governed/barcode/label evidence, competing claims in the current turn and
  * old observations from other owners remain subject to conflict checks. */
 export function discardSupersededUserIdentityEvidence(
-  observation: FoodObservation, previous: FoodResolutionDecision,
+  observation: FoodResolutionObservation, previous: FoodResolutionDecision,
   evidence: FoodResolutionDecision["evidence"],
 ): void {
   if (observation.alternatives.length > 0 || observation.unresolvedReason !== null ||
@@ -129,7 +129,7 @@ export function discardSupersededUserIdentityEvidence(
 /** Keep old derived facts in the previous immutable decision, not in the new
  * identity's evidence scope. Independently supplied incoming claims survive. */
 export function discardSupersededDerivedEvidence(
-  observation: FoodObservation, previous: FoodResolutionDecision,
+  observation: FoodResolutionObservation, previous: FoodResolutionDecision,
   evidence: FoodResolutionDecision["evidence"],
 ): void {
   const incomingIds = new Set(observation.evidence.map(item => item.evidenceId));

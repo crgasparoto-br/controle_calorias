@@ -257,3 +257,6 @@ export type FoodNormalizationStep = z.infer<typeof foodNormalizationStepSchema>;
 export type FoodObservationAlternative = z.infer<typeof foodObservationAlternativeSchema>;
 export type FoodLocale = z.infer<typeof foodLocaleSchema>;
 export type FoodObservation = z.infer<typeof foodObservationSchema>;
+
+/** Internals of the same scalar resolver, after the revision-specific validation. */
+export type FoodResolutionObservation = Omit<FoodObservation, "schemaVersion"> & { schemaVersion: number };

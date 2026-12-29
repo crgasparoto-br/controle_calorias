@@ -4,7 +4,7 @@ import { z } from "zod";
 import { FOOD_FIELD_VALUES, FOOD_RESOLUTION_DECISION_SCHEMA_VERSION } from "./contracts";
 import { foodResolutionDecisionSchema } from "./decisionSchemas";
 import { opaqueId, positiveInt } from "./schemaShared";
-import { type FoodObservation, type FoodResolutionDecision } from "./schemas";
+import { type FoodResolutionObservation, type FoodResolutionDecision } from "./schemas";
 
 const VERSION = 1;
 const ID_PREFIX = "resolution-attempt:";
@@ -76,7 +76,7 @@ export const isDetachedResolutionFailure = (decision: FoodResolutionDecision) =>
   decision.decisionId.startsWith(ID_PREFIX);
 
 export function identifyFoodResolutionAttempt(
-  input: FoodObservation, context: AttemptContext, prior: FoodResolutionDecision | null,
+  input: FoodResolutionObservation, context: AttemptContext, prior: FoodResolutionDecision | null,
   requestKey?: string,
 ): { scope: AttemptScope; accepted: PriorSnapshot | null } {
   // A trusted operation supplies this opaque key. It is not included in the result.
