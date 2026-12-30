@@ -49,6 +49,12 @@ type NativeTranscriptionEvidence = Readonly<{
   sourceRef: string; originalSha256: string; bytesSha256: string | null; mimeType: string | null;
   transcriptSha256: string | null; attempted: boolean; status: "invalid_input" | "unavailable" | "transcribed";
 }>;
+/** The transcription stage owns the disposition of its decoder/capability
+ * failures. Diagnostic evidence is not a downstream admission decision. */
+type NativeTranscriptionResult =
+  | { text: string; evidence: NativeTranscriptionEvidence & { status: "transcribed" } }
+  | { text: null; failureStatus: "invalid_acquisition"; evidence: NativeTranscriptionEvidence & { status: "invalid_input" } }
+  | { text: null; failureStatus: "source_unavailable"; evidence: NativeTranscriptionEvidence & { status: "unavailable" } };
 export type MaterialAcquisitionResult = {
   status: AcquisitionStatus;
   envelope: FoodOperationEnvelope;
@@ -231,7 +237,7 @@ async function acquireNativeInlineTranscript(
   inline: NonNullable<NonNullable<SourceTurn["audio"]>["inline"]>,
   sourceRef: string, originalSha256: string, webGrant: NativeWebDraftGrant, ownerUserId: number,
   factories: AiProviderFactoryMap, env: NodeJS.ProcessEnv,
-): Promise<{ text: string | null; evidence: NativeTranscriptionEvidence }> {
+): Promise<NativeTranscriptionResult> {
   const assertActive = () => {
     if (!isNativeWebDraftGrantActive(webGrant, ownerUserId) || getAiUsageGate())
       throw new TypeError("Native Web audio authority lost");
@@ -240,13 +246,13 @@ async function acquireNativeInlineTranscript(
   const file = prepareInlineAudioFile({ audioBase64: inline.base64, mimeType: inline.mimeType });
   const initial = { sourceRef, originalSha256, bytesSha256: null, mimeType: null,
     transcriptSha256: null, attempted: false } as const;
-  if ("error" in file) return { text: null, evidence: { ...initial, status: "invalid_input" } };
+  if ("error" in file) return { text: null, failureStatus: "invalid_acquisition", evidence: { ...initial, status: "invalid_input" } };
   const bytesSha256 = createHash("sha256").update(new Uint8Array(await file.arrayBuffer())).digest("hex");
   assertActive();
   const decoded = { ...initial, bytesSha256, mimeType: file.type };
   const config = resolveCapabilityConfig("TRANSCRIPTION", env);
   if (config.state !== "ready" && config.state !== "degraded")
-    return { text: null, evidence: { ...decoded, status: "unavailable" } };
+    return { text: null, failureStatus: "source_unavailable", evidence: { ...decoded, status: "unavailable" } };
   let attempted = false;
   try {
     const result = await executeResolvedCapability(config, async attempt => {
@@ -268,7 +274,7 @@ async function acquireNativeInlineTranscript(
       transcriptSha256: createHash("sha256").update(text).digest("hex") } };
   } catch {
     assertActive();
-    return { text: null, evidence: { ...decoded, attempted, status: "unavailable" } };
+    return { text: null, failureStatus: "source_unavailable", evidence: { ...decoded, attempted, status: "unavailable" } };
   }
 }
 
@@ -306,10 +312,11 @@ export async function acquireMaterialTurn(
   const webGrant = webBinding?.grant ?? null;
   if (!webGrant && isNativeWebDraftScopeActive()) throw new TypeError("Native Web draft source reader required");
   const nativeInline = turn.audio?.inline;
-  if (nativeInline && (!webGrant || webGrant.kind !== "native-web-draft-audio"))
+  const nativeAudioAdmitted = webBinding?.admitsInlineAudio === true;
+  if (nativeInline && (!webGrant || !nativeAudioAdmitted))
     throw new TypeError("Native Web audio source required");
   if (webGrant && (verifiedGrant || turn.image || webBinding?.contextReader !== deps.contextReader ||
-      (webGrant.kind === "native-web-draft-text" ? !turn.text || turn.audio : !nativeInline || turn.text)))
+      (nativeAudioAdmitted ? !nativeInline || turn.text : !turn.text || turn.audio)))
     throw new TypeError("Native Web draft source conflict");
   const assertWeb = () => {
     if (webGrant && !isNativeWebDraftGrantActive(webGrant, authenticatedOwnerUserId))
@@ -401,7 +408,7 @@ export async function acquireMaterialTurn(
     sources.push(source);
     if (acquired.text === null) {
       rows.push(unavailableRow(source, "audio_transcript", envelope.revisions.lexicon));
-      return disposition(transcription.status === "invalid_input" ? "invalid_acquisition" : "source_unavailable", null, false);
+      return disposition(acquired.failureStatus, null, false);
     }
   } else if (turn.audio) sources.push(turn.audio.transcript?.trim() ?
     { sourceRef: ref(turn, `transcript:${turn.audio.sourceRef}`), origin: "transcription", status: availableSourceStatus.value,

@@ -8,7 +8,13 @@ import { foodOperationEnvelopeSchema, type FoodOperationEnvelope } from "./schem
 import { digestOriginalMaterialTurn, sourceTurnSchema, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
 import type { MaterialContextReader, MaterialContextScope } from "./materialAcquisitionContext";
 
-const nativeReaders = new WeakMap<object, { grant: NativeWebDraftGrant; contextReader: MaterialContextReader }>();
+type NativeWebBinding = Readonly<{
+  grant: NativeWebDraftGrant;
+  contextReader: MaterialContextReader;
+  /** Derived from the original admitted source, not the public marker on a grant. */
+  admitsInlineAudio: boolean;
+}>;
+const nativeReaders = new WeakMap<object, NativeWebBinding>();
 export function nativeWebBindingForReader(reader: object) {
   // Retain the marker on a retained reader after native lifetime ends.
   // It cannot downgrade into the general inactive path.
@@ -81,7 +87,8 @@ function prepareInactiveNativeWebSource(grant: NativeWebDraftGrant, deps: Native
     },
   });
   assertActive();
-  nativeReaders.set(sourceReader, Object.freeze({ grant, contextReader }));
+  nativeReaders.set(sourceReader, Object.freeze({ grant, contextReader,
+    admitsInlineAudio: original.audio?.inline !== undefined }));
   return Object.freeze({ status: "admitted", original: structuredClone(original),
     authenticatedOwnerUserId: ownerUserId, sourceReader, contextReader,
     get now() { return new Date(receivedAtMs); } });

@@ -14,7 +14,7 @@ import { createProcessDraftProcedure } from "../../nutritionRouter";
 import { createMemoryLocalUser, purgeMemoryLocalUser } from "../../repositories/localAuthMemoryStore";
 import { createProcessMealDraftHandler, type NativeWebDraftGrant } from "../meals/processDraftHandler";
 import { acquireMaterialTurn } from "./materialAcquisition";
-import { prepareInactiveNativeWebAudio, prepareInactiveNativeWebText } from "./materialAcquisitionWeb";
+import { nativeWebBindingForReader, prepareInactiveNativeWebAudio, prepareInactiveNativeWebText } from "./materialAcquisitionWeb";
 import { createMaterialSyntheticTransport } from "./materialAcquisitionSyntheticTransport";
 import { digestOriginalMaterialTurn, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
 import type { FoodKnowledgeStore } from "./knowledgeRead";
@@ -388,6 +388,11 @@ describe("inactive native Web inline audio through authenticated boundary and R5
       expect(scope?.userId).toBe(account.user.id);
       if (grant.kind === "native-web-draft-text") {
         const admitted = textState.prepare(grant);
+        const binding = nativeWebBindingForReader(admitted.sourceReader);
+        expect(binding?.grant).toBe(grant);
+        expect(binding?.contextReader).toBe(admitted.contextReader);
+        expect(binding?.admitsInlineAudio).toBe(false);
+        expect(Object.isFrozen(binding)).toBe(true);
         const result = await acquireMaterialTurn(admitted.original, account.user.id,
           textState.dependencies(admitted, "exact", undefined, true, true));
         outcomes.push(result);
@@ -395,6 +400,11 @@ describe("inactive native Web inline audio through authenticated boundary and R5
         return { status: result.status };
       }
       const admitted = state.prepareAudio(grant);
+      const binding = nativeWebBindingForReader(admitted.sourceReader);
+      expect(binding?.grant).toBe(grant);
+      expect(binding?.contextReader).toBe(admitted.contextReader);
+      expect(binding?.admitsInlineAudio).toBe(true);
+      expect(Object.isFrozen(binding)).toBe(true);
       expect(admitted.original.audio).toMatchObject({ transcript: null, inline: audio });
       const originalSha256 = digestOriginalMaterialTurn(admitted.original);
       const dependencies = state.dependencies(admitted, "exact", text, true, true);
@@ -488,6 +498,7 @@ describe("inactive native Web inline audio through authenticated boundary and R5
       const result = await acquireMaterialTurn(admitted.original, account.user.id,
         state.dependencies(admitted, "empty", scenario.response, scenario.enabled));
       expect(result.status).toBe(scenario.status);
+      expect(result.transcription?.status).toBe(scenario.status === "invalid_acquisition" ? "invalid_input" : "unavailable");
       expect(result.transcription?.attempted).toBe(scenario.attempted);
       expect(result.transcription?.transcriptSha256).toBeNull();
       expect(result.sourceContext.sources[0]).toMatchObject({ origin: "transcription", rawText: null, status: "unavailable" });
@@ -610,6 +621,7 @@ describe("inactive native Web inline audio through authenticated boundary and R5
     const original = retained.original;
     const forged = { ...deps, sourceReader: { readOriginalTurn: vi.fn(async () =>
       ({ original, sha256: digestOriginalMaterialTurn(original) })) } };
+    expect(nativeWebBindingForReader(forged.sourceReader)).toBeNull();
     await expect(acquireMaterialTurn(original, account.user.id, forged)).rejects.toThrow();
     expect(forged.sourceReader.readOriginalTurn).not.toHaveBeenCalled();
     await expect(acquireMaterialTurn(original, account.user.id, state.dependencies(retained, "exact", text))).rejects.toThrow();
