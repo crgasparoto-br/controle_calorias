@@ -1488,10 +1488,70 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
     const { acquireMaterialTurn } = await import("./modules/foodIntelligenceV2/materialAcquisition");
     const { createMaterialSyntheticTransport } = await import("./modules/foodIntelligenceV2/materialAcquisitionSyntheticTransport");
     const lifecycle = await import("./modules/whatsapp/messageLifecycle");
-    const repositories = { getDb, onWarning: logPersistenceWarning, phoneVariants: getWhatsAppPhoneNumberVariants };
-    const messages = createDrizzleWhatsAppConversationRepository(repositories);
-    const connections = createDrizzleWhatsAppRepository(repositories);
-    const nativeClaims = createDrizzleWhatsAppProcessingClaimRepository(repositories);
+    // Spy-through observations at the actual DB/claim boundaries only.
+    // Report fixed stage names, enum/boolean outcomes, allowlisted error
+    // identifiers and source line numbers, never SQL, input, IDs or values.
+    const probe: string[] = [];
+    const record = (stage: string, outcome: string) => {
+      if (probe.length < 250) probe.push(stage + ":" + outcome);
+    };
+    const failureCode = (error: unknown) => {
+      const labels: string[] = [];
+      for (let depth = 0; depth < 4 && error && typeof error === "object"; depth++) {
+        const cause = error as { message?: unknown; code?: unknown; errno?: unknown; stack?: unknown; cause?: unknown };
+        if (typeof cause.message === "string" && /^verified-origin-(conflict|connection|duplicate-conflict|duplicate-expired|duplicate-effects|ambiguous-conversation|conversation)$/u.test(cause.message))
+          labels.push(cause.message);
+        if (typeof cause.code === "string" && /^ER_[A-Z0-9_]{1,64}$/u.test(cause.code)) labels.push(cause.code);
+        if (typeof cause.errno === "number" && Number.isSafeInteger(cause.errno)) labels.push("errno=" + cause.errno);
+        if (typeof cause.stack === "string") {
+          const locations = [...cause.stack.matchAll(/\b(whatsappConversationRepository|whatsappProcessingClaimRepository|messageLifecycle|materialAcquisitionWhatsApp|materialAcquisition)\.ts:(\d+):(\d+)/gu)];
+          labels.push(...locations.slice(0, 6).map(match => match[1] + ":" + match[2] + ":" + match[3]));
+        }
+        error = cause.cause;
+      }
+      return labels.join(",") || "unclassified";
+    };
+    const observe = <A extends unknown[], R>(stage: string, call: (...args: A) => Promise<R>, classify: (value: R) => string) =>
+      async (...args: A): Promise<R> => {
+        try {
+          const value = await call(...args);
+          record(stage, classify(value));
+          return value;
+        } catch (error) { record(stage, failureCode(error)); throw error; }
+      };
+    const repositories = { getDb, onWarning: (_scope: string, error: unknown) => record("db-warning", failureCode(error)),
+      phoneVariants: getWhatsAppPhoneNumberVariants };
+    const actualMessages = createDrizzleWhatsAppConversationRepository(repositories);
+    const actualConnections = createDrizzleWhatsAppRepository(repositories);
+    const actualClaims = createDrizzleWhatsAppProcessingClaimRepository(repositories);
+    const messages = { ...actualMessages,
+      beginVerifiedInboundMessage: observe("begin", actualMessages.beginVerifiedInboundMessage, value => value ? "persisted" : "unavailable"),
+      findVerifiedMaterialSource: observe("current", actualMessages.findVerifiedMaterialSource, value => value ? "present" : "unavailable"),
+      findVerifiedMaterialPreviousMessages: observe("prior", actualMessages.findVerifiedMaterialPreviousMessages,
+        value => value === null ? "unavailable" : value.length ? "nonempty" : "empty"),
+    };
+    const connections = { ...actualConnections,
+      findMaterialActiveConnections: observe("connection", actualConnections.findMaterialActiveConnections,
+        value => value === null ? "unavailable" : value.length === 1 ? "unique" : value.length === 0 ? "empty" : "ambiguous"),
+    };
+    const nativeClaims = { ...actualClaims,
+      claimUnprocessedMessage: observe("claim", actualClaims.claimUnprocessedMessage!,
+        value => value.state),
+      heartbeatOwnedUnprocessedMessage: observe("heartbeat", actualClaims.heartbeatOwnedUnprocessedMessage!,
+        value => value ? "owned" : "lost"),
+      releaseOwnedUnprocessedMessage: observe("release", actualClaims.releaseOwnedUnprocessedMessage!,
+        value => value ? "released" : "lost"),
+    };
+    const db = await getDb();
+    if (!db) throw Error("synthetic TiDB unavailable");
+    // Call the original transaction with the original receiver; this does
+    // not intercept or change SQL, results, isolation level or rollback.
+    const transactionTarget = db as unknown as { transaction: (...args: any[]) => Promise<any> };
+    const actualTransaction = transactionTarget.transaction.bind(transactionTarget);
+    const transactionSpy = vi.spyOn(transactionTarget, "transaction").mockImplementation(
+      observe("transaction", actualTransaction, () => "committed"));
+    const diagnosticMessage = (result: { status: string; reason?: string }) =>
+      JSON.stringify({ status: result.status, reason: result.reason ?? null, probe });
     const eventBase = Math.floor(Date.now() / 1000) * 1000 - 4000;
     const body = "120 g de pera";
     const dispatches: unknown[][] = [];
@@ -1513,6 +1573,7 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
           revisions: { code: "synthetic", knowledge: "kb", lexicon: "lex", policy: "policy", resolver: "c2" } },
         contextReader: { readSource: async () => ({ entries: [] }) },
       }, lifecycle, async admitted => {
+        record("acquisition", "entered");
         if (beforeExecution) await beforeExecution();
         const ref = "acq:" + createHash("sha256").update(JSON.stringify([
           admitted.authenticatedOwnerUserId, admitted.original.operation.traceId, "text",
@@ -1536,6 +1597,9 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
               stagePendingEvidence: async () => { throw Error("no diagnostic write"); },
             },
           });
+        } catch (error) {
+          record("acquisition", failureCode(error));
+          throw error;
         } finally { dispatches.push(transport.observedRequests()); }
       }));
     };
@@ -1561,7 +1625,7 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
       const firstInput = makePayload(firstOwner.phoneNumber, firstId, body, eventBase);
       const secondInput = makePayload(firstOwner.phoneNumber, secondId, body, eventBase + 1000);
       const first = await run(firstInput, "native-first");
-      expect(first.status).toBe("diagnostic");
+      expect(first.status, diagnosticMessage(first)).toBe("diagnostic");
       if (first.status !== "diagnostic") throw Error("first native source unavailable");
       expect(first.result.decisions[0].nutrition.consumed?.calories).toBe(60);
       const stored = await read(firstId);
@@ -1571,7 +1635,7 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
       expect(stored[0].whatsappConnectionId).toBeGreaterThan(0);
       expect(stored[0].conversationId).not.toBe(legacyConversation?.id);
       const second = await run(secondInput, "native-second");
-      expect(second.status).toBe("diagnostic");
+      expect(second.status, diagnosticMessage(second)).toBe("diagnostic");
       expect(JSON.stringify(dispatches.at(-1))).toContain("[contexto sanitizado] " + body);
       expect((await read(secondId))[0].conversationId).toBe(stored[0].conversationId);
 
@@ -1589,7 +1653,8 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
         // repository mock. The original native owner remains suspended.
         await sql.execute("UPDATE whatsappMessageProcessingClaims SET heartbeatAt=? WHERE messageId=?",
           [new Date(Date.now() - 60_000), secondRow.id]);
-        expect((await run(secondInput, "native-recovered")).status).toBe("diagnostic");
+        const recovered = await run(secondInput, "native-recovered");
+        expect(recovered.status, diagnosticMessage(recovered)).toBe("diagnostic");
         expect(dispatches.flat().length).toBe(count + 1);
       } finally { proceed(); await older; }
       expect((await older).status).toBe("blocked");
@@ -1615,6 +1680,7 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
       expect(legacyRows[0].whatsappConnectionId).toBeNull();
       expect(controls.processMealInput.mock.calls.length).toBe(legacyBefore);
     } finally {
+      transactionSpy.mockRestore();
       for (const userId of userIds) await sql.execute("DELETE FROM users WHERE id=?", [userId]);
       await sql.end();
     }
