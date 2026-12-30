@@ -12,8 +12,8 @@ import { createPool } from "mysql2/promise";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { foodEvidence, userFoodAliases } from "../../../drizzle/food-intelligence-v2-schema";
 import { normalizeFoodName } from "../../../scripts/import-foods/normalize_food_name";
-import { createFirstPrivateAlias, type CreationReceipt } from "./personalAliasAcquisition";
-import { withPersonalAliasTiDB } from "./personalAliasAcquisitionTiDB";
+import { createConfirmedSuccessorPrivateAlias, createFirstPrivateAlias, type CreationReceipt, type PersonalAliasSuccessorTx, type SuccessorProof } from "./personalAliasAcquisition";
+import { withPersonalAliasSuccessorTiDB, withPersonalAliasTiDB } from "./personalAliasAcquisitionTiDB";
 import { getDb } from "../../db";
 import { createDrizzleAccountRepository } from "../../repositories/accountRepository";
 import { buildFoodObservationFixture } from "./fixtures";
@@ -107,6 +107,96 @@ describe("E1 primeira confirmação: fronteira de transporte", () => {
       expect(transact).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("E1 primeiro sucessor: snapshots da autoridade entre operações", () => {
+  function fixture() {
+    const sha = (value:string) => createHash("sha256").update(value).digest("hex");
+    const now = 1_800_000_000_000, holderId = 17, alias = "alias sintético";
+    const command = {
+      requestKey:"fixture_successor_new",alias,variantId:22,variantRevision:sha("new-target"),
+      predecessorRequestKey:"fixture_successor_original",predecessorAliasId:11,
+      predecessorAliasRevision:sha("old-row"),predecessorVariantRevision:sha("old-target"),
+      predecessorRevocationHash:sha("old-revocation"),
+    };
+    const prior = {
+      fingerprint:sha(JSON.stringify(["first-private-alias-v1",holderId,command.predecessorRequestKey,
+        alias,alias,21,command.predecessorVariantRevision])),
+      state:"revoked" as const,
+      receipt:{aliasId:11,variantId:21,aliasRevision:command.predecessorAliasRevision,
+        confirmationId:31,confirmationHash:sha("old-evidence")},
+    };
+    const history = { revokedAtMs:now-2000 };
+    const proof = {...command,holderId,normalizedAlias:alias,purpose:"successor_private_alias" as const,
+      confirmedAtMs:now-1000,validUntilMs:now+60_000,evidenceUntilMs:now+120_000 };
+    const row = {id:12,holderId,variantId:command.variantId,alias,normalizedAlias:alias,
+      source:"user_confirmed" as const,confidence:null,createdAtMs:now,confirmedAtMs:proof.confirmedAtMs};
+    const insertAndReadAlias = vi.fn<PersonalAliasSuccessorTx["insertAndReadAlias"]>(async () => row);
+    const insertEvidence = vi.fn<PersonalAliasSuccessorTx["insertEvidence"]>(async () => 32);
+    const recordRequest = vi.fn<PersonalAliasSuccessorTx["recordRequest"]>(async () => {});
+    const tx:PersonalAliasSuccessorTx = {
+      readRequest:async (_holder,key)=>key===command.predecessorRequestKey?prior:null,
+      readExistingAlias:async ()=>true,readProof:async ()=>null,
+      readSingleRevokedPredecessor:async ()=>history,readSuccessorProof:async ()=>proof,
+      isEligibleVariant:async ()=>true,insertAndReadAlias,insertEvidence,recordRequest,
+    };
+    const create = createConfirmedSuccessorPrivateAlias({authenticateHolder:async()=>holderId,
+      normalizeAlias:value=>value,nowMs:()=>now,transact:async work=>work(tx)});
+    return { command,holderId,now,prior,history,proof,row,tx,create,insertAndReadAlias,insertEvidence,recordRequest };
+  }
+
+  it("não aceita confirmação do mesmo segundo quando a leitura da prova altera o histórico retornado", async () => {
+    const f = fixture();
+    f.history.revokedAtMs = f.proof.confirmedAtMs;
+    f.tx.readSuccessorProof = async () => {
+      f.history.revokedAtMs -= 2000;
+      return f.proof;
+    };
+    expect(await f.create(f.command)).toEqual(denied);
+    expect(f.insertAndReadAlias).not.toHaveBeenCalled();
+    expect(f.insertEvidence).not.toHaveBeenCalled();
+    expect(f.recordRequest).not.toHaveBeenCalled();
+  });
+
+  it("persiste somente a prova validada, mesmo quando elegibilidade altera o objeto original", async () => {
+    const f = fixture();
+    const prior = {...f.proof};
+    f.tx.isEligibleVariant = async () => {
+      Object.assign(f.proof,{purpose:"first_private_alias",confirmedAtMs:f.history.revokedAtMs,
+        evidenceUntilMs:f.now+999_000,variantId:999});
+      return true;
+    };
+    const result = await f.create(f.command);
+    expect(result).toMatchObject({kind:"created",receipt:{aliasId:12,variantId:22,confirmationId:32}});
+    expect(f.insertAndReadAlias).toHaveBeenCalledWith(expect.objectContaining({variantId:22}),prior.confirmedAtMs);
+    expect(f.insertEvidence).toHaveBeenCalledWith(expect.objectContaining({variantId:22,
+      capturedAtMs:prior.confirmedAtMs,retentionUntilMs:prior.evidenceUntilMs}));
+  });
+
+  it("não reutiliza ID antigo mesmo quando outro callback altera o recibo anterior retornado", async () => {
+    const f = fixture();
+    f.row.id = f.prior.receipt.aliasId;
+    f.tx.readSuccessorProof = async () => {
+      f.prior.receipt.aliasId = 99;
+      return f.proof;
+    };
+    await expect(f.create(f.command)).rejects.toThrow("inconsistent persisted alias");
+    expect(f.insertEvidence).not.toHaveBeenCalled();
+    expect(f.recordRequest).not.toHaveBeenCalled();
+  });
+
+  it("recibo final usa o readback validado antes de outra escrita poder alterar a referência", async () => {
+    const f = fixture();
+    f.insertEvidence.mockImplementation(async e => {
+      expect(Object.isFrozen(e)).toBe(true);
+      Object.assign(f.row,{id:999,variantId:999,confirmedAtMs:0});
+      return 32;
+    });
+    const result = await f.create(f.command);
+    expect(result).toMatchObject({kind:"created",receipt:{aliasId:12,variantId:22,confirmationId:32}});
+    expect(f.recordRequest).toHaveBeenCalledWith(f.holderId,f.command.requestKey,expect.any(String),
+      expect.objectContaining({aliasId:12,variantId:22,confirmationId:32}));
+  });
 });
 
 const rawUrl = process.env.FOOD_V2_REVOCATION_TEST_DB;
@@ -531,18 +621,24 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     const normalizedAlias = normalizeFoodName(command.alias);
     const failure = new Error("fixture: fail between alias and evidence write");
 
-    async function freezeSyntheticProof(now: number, evidenceRemainderMs = 0) {
+    async function ensureProofFixtureTable() {
       await pool.query(`CREATE TABLE IF NOT EXISTS ${fixtureProofTable} (
         holder INT NOT NULL, request_key VARBINARY(128) NOT NULL, full_alias VARBINARY(512) NOT NULL,
         normalized_alias VARBINARY(512) NOT NULL, variant_id INT NOT NULL, variant_revision BINARY(64) NOT NULL,
         confirmed_ms BIGINT NOT NULL, valid_until_ms BIGINT NOT NULL, evidence_until_ms BIGINT NOT NULL,
+        successor_proof_json TEXT NULL,
         PRIMARY KEY(holder, request_key)
       )`);
+    }
+    async function freezeSyntheticProof(now: number, evidenceRemainderMs = 0) {
+      await ensureProofFixtureTable();
       const timestamps = {
         confirmedAtMs: now - 1000, validUntilMs: now + 60_000,
         evidenceUntilMs: Math.floor(now / 1000) * 1000 + 120_000 + evidenceRemainderMs,
       };
-      await pool.execute(`INSERT INTO ${fixtureProofTable} VALUES (?,?,?,?,?,?,?,?,?)`,
+      await pool.execute(`INSERT INTO ${fixtureProofTable}
+        (holder,request_key,full_alias,normalized_alias,variant_id,variant_revision,confirmed_ms,valid_until_ms,evidence_until_ms)
+        VALUES (?,?,?,?,?,?,?,?,?)`,
         [owner, command.requestKey, command.alias, normalizedAlias, variantId, variantRevision,
           timestamps.confirmedAtMs, timestamps.validUntilMs, timestamps.evidenceUntilMs]);
       return timestamps;
@@ -585,7 +681,7 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
                 if (options.fixedClock !== undefined) {
                   const [[proof]] = await c.execute<RowDataPacket[]>(`SELECT confirmed_ms, valid_until_ms, evidence_until_ms
                     FROM ${fixtureProofTable} WHERE holder=? AND request_key=? AND full_alias=? AND normalized_alias=?
-                      AND variant_id=? AND variant_revision=? FOR UPDATE`,
+                      AND variant_id=? AND variant_revision=? AND successor_proof_json IS NULL FOR UPDATE`,
                     [target.holderId, target.requestKey, target.alias, target.normalizedAlias, target.variantId, target.variantRevision]);
                   if (!proof) return null;
                   return { ...target, purpose: "first_private_alias", confirmedAtMs: Number(proof.confirmed_ms),
@@ -625,6 +721,54 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
       });
     }
 
+    async function freezeSuccessorProof(proof: SuccessorProof) {
+      await ensureProofFixtureTable();
+      // A predetermined, independently bound synthetic confirmation. The
+      // transaction reads this exact row; it does not derive proof from input.
+      await pool.execute(`INSERT INTO ${fixtureProofTable}
+        (holder,request_key,full_alias,normalized_alias,variant_id,variant_revision,confirmed_ms,valid_until_ms,evidence_until_ms,successor_proof_json)
+        VALUES (?,?,?,?,?,?,?,?,?,?)`, [proof.holderId,proof.requestKey,proof.alias,proof.normalizedAlias,
+        proof.variantId,proof.variantRevision,proof.confirmedAtMs,proof.validUntilMs,proof.evidenceUntilMs,JSON.stringify(proof)]);
+    }
+
+    function successorService(holder = owner, nowMs = Date.now) {
+      return createConfirmedSuccessorPrivateAlias({
+        authenticateHolder: async () => holder, normalizeAlias: normalizeFoodName, nowMs,
+        transact: work => withPersonalAliasSuccessorTiDB({
+          async getConnection() {
+            const c = await pool.getConnection();
+            try { await c.query("SET SESSION time_zone = '+00:00'"); return c; }
+            catch (error) { c.destroy(); throw error; }
+          },
+        }, holder, c => ({
+          async readBinding(user, key) {
+            const [[r]] = await c.execute<RowDataPacket[]>(`SELECT fingerprint, receipt_json, alias_id
+              FROM ${fixtureOperationTable} WHERE holder=? AND request_key=? FOR UPDATE`, [user,key]);
+            return r ? { fingerprint:r.fingerprint, aliasId:r.alias_id, receipt:JSON.parse(r.receipt_json) } : null;
+          },
+          async readProof() { return null; },
+          async readSuccessorProof(target) {
+            const [[r]] = await c.execute<RowDataPacket[]>(`SELECT successor_proof_json FROM ${fixtureProofTable}
+              WHERE holder=? AND request_key=? AND full_alias=? AND normalized_alias=?
+                AND variant_id=? AND variant_revision=? FOR UPDATE`,
+              [target.holderId,target.requestKey,target.alias,target.normalizedAlias,target.variantId,target.variantRevision]);
+            return r?.successor_proof_json ? JSON.parse(r.successor_proof_json) as SuccessorProof : null;
+          },
+          async isEligibleVariant(id, revision) {
+            if (revision !== digest("ci:known-eligible:" + id)) return false;
+            const [[r]] = await c.execute<RowDataPacket[]>(`SELECT id FROM food_variants
+              WHERE id=? AND status='active' AND governance_status='verified' FOR UPDATE`, [id]);
+            return r?.id === id;
+          },
+          async recordRequest(user,key,fingerprint,receipt) {
+            await c.execute(`INSERT INTO ${fixtureOperationTable}
+              (holder,request_key,fingerprint,alias_id,receipt_json) VALUES(?,?,?,?,?)`,
+              [user,key,fingerprint,receipt.aliasId,JSON.stringify(receipt)]);
+          },
+        }), work),
+      });
+    }
+
     function revoker(receipt: CreationReceipt, txDb: Dependencies["db"]) {
       return createPersonalAliasRevocation({
         db: txDb, authenticateHolder: async () => owner,
@@ -655,7 +799,7 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
         (holder,request_key,fingerprint,alias_id,receipt_json) VALUES(?,?,?,?,?)`,
         [owner,command.requestKey,digest("fixture-dangling"),missingId,JSON.stringify({ aliasId: missingId })]);
     }
-    return { command, failure, freezeSyntheticProof, normalizedAlias, revoker, rows, service, seedDanglingBinding };
+    return { command, failure, freezeSyntheticProof, freezeSuccessorProof, normalizedAlias, revoker, rows, service, successorService, seedDanglingBinding };
   }
 
   it("recusa sessão não UTC antes da autoridade e preserva as tabelas", async () => {
@@ -798,6 +942,141 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     expect(await f.service({approved:freshKey})(freshKey)).toEqual({kind:"conflict"});
     expect(await f.rows()).toEqual(revoked);
   });
+
+  it("primeiro sucessor exige confirmação nova e exata; concorrência não duplica nem restaura o anterior", async () => {
+    const initialTarget = await seedTarget("successor-first", null, 100);
+    const newTarget = await seedTarget("successor-second", null, 200);
+    const alternative = await seedTarget("successor-third", null, 300);
+    const f = await firstAliasFixture("successor-lineage", initialTarget.variantId);
+    const created = await f.service()(f.command);
+    if (created.kind !== "created") throw new Error("fixture: missing original receipt");
+    const prior = created.receipt;
+    const meal = await insert("INSERT INTO meals (userId, mealLabel) VALUES (?, 'Fixture histórica')", [owner]);
+    const snapshot = JSON.stringify({ foodId: initialTarget.foodId, calories: 33, source: "synthetic_history" });
+    const item = await insert(`INSERT INTO mealItems
+      (mealId, foodId, itemType, foodName, canonicalName, portionText, calories, protein, carbs, fat, foodSnapshotJson)
+      VALUES (?, ?, 'food', 'Histórico', 'Histórico', '33 g', 33, 1, 2, 3, ?)`, [meal, initialTarget.foodId, snapshot]);
+    const readState = async () => {
+      const [aliases] = await pool.execute<RowDataPacket[]>(`SELECT * FROM user_food_aliases
+        WHERE user_id=? AND normalized_alias=? ORDER BY id`, [owner,f.normalizedAlias]);
+      const [evidence] = await pool.execute<RowDataPacket[]>(`SELECT * FROM food_evidence
+        WHERE owner_user_id=? AND food_variant_id IN (?,?,?) ORDER BY id`,
+        [owner,initialTarget.variantId,newTarget.variantId,alternative.variantId]);
+      const [operations] = await pool.execute<RowDataPacket[]>(`SELECT * FROM ${fixtureOperationTable}
+        WHERE holder=? ORDER BY request_key`, [owner]);
+      const [history] = await pool.execute<RowDataPacket[]>("SELECT * FROM mealItems WHERE id=?", [item]);
+      return { aliases, evidence, operations, history };
+    };
+    const baseCommand = { alias:f.command.alias, variantId:newTarget.variantId,
+      variantRevision:digest("ci:known-eligible:" + newTarget.variantId), requestKey:"ci_alias_successor_01",
+      predecessorRequestKey:f.command.requestKey, predecessorAliasId:prior.aliasId,
+      predecessorAliasRevision:prior.aliasRevision, predecessorVariantRevision:f.command.variantRevision, predecessorRevocationHash:digest("not-yet-revoked") };
+    const original = await readState();
+    expect(await f.successorService()(baseCommand)).toEqual(denied);
+    expect(await readState()).toEqual(original);
+    const priorRevocation = await f.revoker(prior,db)({ ...prior, requestKey:"ci_revoke_prior_alias" });
+    expect(priorRevocation).toMatchObject({kind:"revoked"});
+    const retired = await readState();
+    const old = retired.aliases[0];
+    expect(old).toMatchObject({id:prior.aliasId,status:"revoked",current_slot:null});
+    expect(old.revocation_request_hash).toMatch(/^[a-f0-9]{64}$/);
+    expect(retired.history).toEqual(original.history);
+    expect(retired.evidence).toEqual(original.evidence);
+    expect(retired.operations).toEqual(original.operations);
+    expect((await onFreshDatabaseSession(() => observeAlias(f.normalizedAlias,owner))).result.kind).toBe("miss");
+
+    // Wait for genuine next-second ordering, not a clock or timestamp rewrite.
+    async function freshConfirmationTime(revokedAt: Date) {
+      const delay = Math.max(0, revokedAt.getTime() + 1000 - Date.now());
+      expect(delay).toBeLessThan(3000);
+      if (delay) await new Promise(resolve => setTimeout(resolve, delay + 5));
+      const now = Math.floor(Date.now()/1000)*1000;
+      expect(now).toBeGreaterThan(revokedAt.getTime());
+      return now;
+    }
+    const confirmedAtMs = await freshConfirmationTime(old.revoked_at);
+    const command = { ...baseCommand, predecessorRevocationHash:String(old.revocation_request_hash) };
+    type Command = typeof command;
+    const proofFor = (c:Command, at = confirmedAtMs): SuccessorProof => ({
+      ...c, holderId:owner, normalizedAlias:f.normalizedAlias, purpose:"successor_private_alias",
+      confirmedAtMs:at, validUntilMs:confirmedAtMs+60_000,evidenceUntilMs:confirmedAtMs+120_000,
+    });
+    const create = f.successorService();
+    // No confirmation, foreign holder, old key, stale revision or wrong hash.
+    await f.freezeSuccessorProof(proofFor({ ...command,requestKey:"ci_alias_successor_seed" }));
+    expect(await create(command)).toEqual(denied);
+    expect(await f.successorService(other)(command)).toEqual(denied);
+    expect(await create({ ...command,requestKey:f.command.requestKey })).toEqual(denied);
+    expect(await create({ ...command,predecessorAliasRevision:digest("stale-revision") })).toEqual(denied);
+    expect(await create({ ...command,predecessorVariantRevision:digest("stale-prior-target") })).toEqual(denied);
+    expect(await create({ ...command,predecessorRevocationHash:digest("other-hash") })).toEqual({kind:"conflict"});
+    const sameSecond = { ...command, requestKey:"ci_alias_successor_same_second" };
+    await f.freezeSuccessorProof(proofFor(sameSecond,old.revoked_at.getTime()));
+    expect(await create(sameSecond)).toEqual(denied);
+    const staleTarget = { ...command,requestKey:"ci_alias_successor_stale_target",variantRevision:digest("stale-target") };
+    await f.freezeSuccessorProof(proofFor(staleTarget));
+    expect(await create(staleTarget)).toEqual(denied);
+    const wrongProof = {...command,requestKey:"ci_alias_successor_wrong_proof"};
+    await f.freezeSuccessorProof({...proofFor(wrongProof),predecessorRevocationHash:digest("wrong-proof-hash")});
+    expect(await create(wrongProof)).toEqual(denied);
+    const expired = {...command,requestKey:"ci_alias_successor_expired"};
+    await f.freezeSuccessorProof({...proofFor(expired),validUntilMs:confirmedAtMs});
+    expect(await create(expired)).toEqual(denied);
+    const impossibleDeadline = {...command,requestKey:"ci_alias_successor_fractional_retention"};
+    await f.freezeSuccessorProof({...proofFor(impossibleDeadline),evidenceUntilMs:confirmedAtMs+120_001});
+    // The actual adapter discovers this after inserting the alias; the
+    // existing transaction must roll back all effects, not emit a receipt.
+    await expect(create(impossibleDeadline)).rejects.toThrow("unrepresentable evidence retention");
+    expect(await readState()).toEqual(retired);
+
+    // Both independently frozen approvals are valid; holder serialization +
+    // single-predecessor check and the existing unique slot allow just one.
+    const competing = {...command,requestKey:"ci_alias_successor_02",variantId:alternative.variantId,
+      variantRevision:digest("ci:known-eligible:" + alternative.variantId)};
+    await f.freezeSuccessorProof(proofFor(command));
+    await f.freezeSuccessorProof(proofFor(competing));
+    const admissions = await Promise.all([create(command),f.successorService()(competing)]);
+    expect(admissions.map(r => r.kind).sort()).toEqual(["conflict","created"]);
+    const winnerIndex = admissions.findIndex(r => r.kind==="created");
+    const winner = admissions[winnerIndex], winnerCommand = [command,competing][winnerIndex];
+    if (winner.kind !== "created") throw new Error("fixture: missing successor receipt");
+    const successor = winner.receipt;
+    expect(successor.aliasId).not.toBe(prior.aliasId);
+    expect(successor.confirmationId).not.toBe(prior.confirmationId);
+    expect(successor.variantId).toBe(winnerCommand.variantId);
+    const active = await readState();
+    expect(active.aliases).toHaveLength(2);
+    expect(active.aliases[0]).toEqual(old);
+    expect(active.aliases[1]).toMatchObject({id:successor.aliasId,food_variant_id:successor.variantId,status:"active",current_slot:1});
+    expect(active.evidence.filter(e=>e.id!==successor.confirmationId)).toEqual(retired.evidence);
+    expect(active.operations.filter(o=>o.alias_id!==successor.aliasId)).toEqual(retired.operations);
+    expect(active.history).toEqual(retired.history);
+    expect((await onFreshDatabaseSession(() => observeAlias(f.normalizedAlias,owner))).result)
+      .toMatchObject({kind:"match",variantId:successor.variantId});
+    expect((await onFreshDatabaseSession(() => observeAlias(f.normalizedAlias,other))).result.kind).toBe("miss");
+    expect(await f.successorService()(winnerCommand)).toEqual({kind:"replayed",receipt:successor});
+    expect(await f.successorService()({...winnerCommand,variantRevision:digest("other-revision")})).toEqual({kind:"conflict"});
+    expect(await f.service()(f.command)).toEqual({kind:"previously_revoked"});
+    expect(await f.revoker(prior,db)({...prior,requestKey:"ci_revoke_prior_alias"})).toEqual(priorRevocation);
+    expect(await readState()).toEqual(active);
+
+    expect(await f.revoker(successor,db)({...successor,requestKey:"ci_revoke_successor_alias"})).toMatchObject({kind:"revoked"});
+    const twoRetired = await readState();
+    expect(twoRetired.aliases[0]).toEqual(old);
+    expect(twoRetired.aliases[1]).toMatchObject({id:successor.aliasId,status:"revoked",current_slot:null});
+    expect(await f.successorService()(winnerCommand)).toEqual({kind:"previously_revoked"});
+    const next = {...winnerCommand,requestKey:"ci_alias_successor_chain_03",predecessorRequestKey:winnerCommand.requestKey,
+      predecessorAliasId:successor.aliasId,predecessorAliasRevision:successor.aliasRevision,
+      predecessorVariantRevision:winnerCommand.variantRevision,predecessorRevocationHash:String(twoRetired.aliases[1].revocation_request_hash)};
+    const nextAt = await freshConfirmationTime(twoRetired.aliases[1].revoked_at);
+    await f.freezeSuccessorProof({...proofFor(next,nextAt),validUntilMs:nextAt+60_000,evidenceUntilMs:nextAt+120_000});
+    expect(await f.successorService()(next)).toEqual(denied);
+    const branch = {...command,requestKey:"ci_alias_successor_branch_03"};
+    await f.freezeSuccessorProof({...proofFor(branch,nextAt),validUntilMs:nextAt+60_000,evidenceUntilMs:nextAt+120_000});
+    expect(await f.successorService()(branch)).toEqual({kind:"conflict"});
+    expect(await readState()).toEqual(twoRetired);
+    expect((await onFreshDatabaseSession(() => observeAlias(f.normalizedAlias,owner))).result.kind).toBe("miss");
+  }, 30_000);
 
   it("confere variante e revisão na reentrega da aquisição sem novos efeitos", async () => {
     const target = await seedTarget("first-alias-replay-reconciliation", null, 100);

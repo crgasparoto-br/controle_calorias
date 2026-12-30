@@ -1,7 +1,7 @@
 import type { Pool, PoolConnection } from "mysql2/promise";
 import type { ResultSetHeader, RowDataPacket } from "mysql2";
 import { readExactMySqlScalar } from "../../_core/mysql2ScalarResult";
-import type { PersonalAliasCreationTx } from "./personalAliasAcquisition";
+import type { PersonalAliasCreationTx, PersonalAliasSuccessorTx } from "./personalAliasAcquisition";
 import { personalAliasRevision } from "./personalAliasRevocation";
 
 type Binding = Pick<NonNullable<Awaited<ReturnType<PersonalAliasCreationTx["readRequest"]>>>,
@@ -38,6 +38,71 @@ export async function withPersonalAliasTiDB<T>(
   lockedPorts: (connection: PoolConnection) => LockedPorts,
   run: (tx: PersonalAliasCreationTx) => Promise<T>,
 ): Promise<T> {
+  return withLockedPersonalAliasTransaction(pool, holderId, lockedPorts, run);
+}
+
+type SuccessorLockedPorts = LockedPorts & Pick<PersonalAliasSuccessorTx, "readSuccessorProof">;
+
+/** Inactive opt-in using the very same transaction and request store as first
+ * acquisition. No inference of a predecessor from legacy IDs or a "latest"
+ * row: multiple historical rows require an approved durable lineage model. */
+export async function withPersonalAliasSuccessorTiDB<T>(
+  pool: Pick<Pool, "getConnection">,
+  holderId: number,
+  lockedPorts: (connection: PoolConnection) => SuccessorLockedPorts,
+  run: (tx: PersonalAliasSuccessorTx) => Promise<T>,
+): Promise<T> {
+  // Preserve the configured authority callbacks for this transaction; the
+  // returned proof and binding are copied at the read boundary.
+  const boundPorts = (connection: PoolConnection): SuccessorLockedPorts => {
+    const ports = lockedPorts(connection);
+    return Object.freeze({
+      readBinding: ports.readBinding.bind(ports),
+      readProof: ports.readProof.bind(ports),
+      readSuccessorProof: ports.readSuccessorProof.bind(ports),
+      isEligibleVariant: ports.isEligibleVariant.bind(ports),
+      recordRequest: ports.recordRequest.bind(ports),
+    });
+  };
+  return withLockedPersonalAliasTransaction(pool, holderId, boundPorts, (tx, c, ports) => run({
+    ...tx,
+    async readSingleRevokedPredecessor(target) {
+      if (target.holderId !== holderId) throw new Error("personal-alias-create: holder mismatch");
+      const [rows] = await c.execute<RowDataPacket[]>(`SELECT id,user_id,food_variant_id,alias,normalized_alias,
+        source,confidence,status,current_slot,revocation_request_hash,
+        UNIX_TIMESTAMP(created_at) AS created_seconds,UNIX_TIMESTAMP(confirmed_at) AS confirmed_seconds,
+        UNIX_TIMESTAMP(revoked_at) AS revoked_seconds FROM user_food_aliases
+        WHERE user_id=? AND normalized_alias=? LIMIT 2 FOR UPDATE`, [holderId,target.normalizedAlias]);
+      if (rows.length !== 1) return null;
+      const row = rows[0];
+      if (row.id !== target.predecessorAliasId || row.user_id !== holderId ||
+          row.alias !== target.alias || row.normalized_alias !== target.normalizedAlias || row.source !== "user_confirmed" ||
+          row.status !== "revoked" || row.current_slot !== null || row.confirmed_seconds === null ||
+          row.revoked_seconds === null || row.revocation_request_hash !== target.predecessorRevocationHash) return null;
+      const confirmedAtMs = readEpochMs(row.confirmed_seconds);
+      const revokedAtMs = readEpochMs(row.revoked_seconds);
+      const revision = personalAliasRevision({
+        id: row.id, userId: row.user_id, foodVariantId: row.food_variant_id, alias: row.alias,
+        normalizedAlias: row.normalized_alias, source: row.source, confidence: row.confidence,
+        confirmedAt: new Date(confirmedAtMs), createdAt: new Date(readEpochMs(row.created_seconds)),
+      });
+      if (revision !== target.predecessorAliasRevision || revokedAtMs < confirmedAtMs) return null;
+      return { revokedAtMs };
+    },
+    async readSuccessorProof(target) {
+      if (target.holderId !== holderId) throw new Error("personal-alias-create: holder mismatch");
+      return ports.readSuccessorProof(target);
+    },
+  }), true);
+}
+
+async function withLockedPersonalAliasTransaction<T, P extends LockedPorts>(
+  pool: Pick<Pool, "getConnection">,
+  holderId: number,
+  lockedPorts: (connection: PoolConnection) => P,
+  run: (tx: PersonalAliasCreationTx, connection: PoolConnection, ports: P) => Promise<T>,
+  snapshotBindings = false,
+): Promise<T> {
   const c = await pool.getConnection();
   let reusable = false;
   let mayHaveTransaction = false;
@@ -56,8 +121,11 @@ export async function withPersonalAliasTiDB<T>(
     const tx: PersonalAliasCreationTx = {
       async readRequest(user, key) {
         requireHolder(user);
-        const binding = await ports.readBinding(user, key);
-        if (binding === null) return null;
+        const returned = await ports.readBinding(user, key);
+        if (returned === null) return null;
+        const binding = snapshotBindings
+          ? Object.freeze({ ...returned, receipt:Object.freeze({ ...returned.receipt }) })
+          : returned;
         if (binding.aliasId !== binding.receipt.aliasId) throw new Error("personal-alias-create: inconsistent request binding");
         const [[row]] = await c.execute<RowDataPacket[]>(`SELECT id,user_id,food_variant_id,alias,
           normalized_alias,source,confidence,status,UNIX_TIMESTAMP(created_at) AS created_seconds,
@@ -120,25 +188,26 @@ export async function withPersonalAliasTiDB<T>(
           (subject_key,food_variant_id,evidence_type,owner_user_id,content_hash,payload_json,captured_at,retention_until)
           VALUES(?,?,'user_correction',?,?,?,?,?)`, [e.subjectKey,e.variantId,holderId,e.contentHash,e.payloadJson,
           utcTimestampText(e.capturedAtMs),utcTimestampText(e.retentionUntilMs)]);
-        if (!Number.isSafeInteger(w.insertId) || w.insertId <= 0) {
+        const insertedId = w.insertId;
+        if (!Number.isSafeInteger(insertedId) || insertedId <= 0) {
           throw new Error("personal-alias-create: missing evidence ID");
         }
         const [[stored]] = await c.execute<RowDataPacket[]>(`SELECT
           UNIX_TIMESTAMP(captured_at) AS captured_seconds,
           UNIX_TIMESTAMP(retention_until) AS retained_seconds
-          FROM food_evidence WHERE id=? AND owner_user_id=? FOR UPDATE`, [w.insertId, holderId]);
+          FROM food_evidence WHERE id=? AND owner_user_id=? FOR UPDATE`, [insertedId, holderId]);
         if (!stored || readEpochMs(stored.captured_seconds) !== e.capturedAtMs
           || readEpochMs(stored.retained_seconds) !== e.retentionUntilMs) {
           throw new Error("personal-alias-create: inconsistent evidence timestamps");
         }
-        return w.insertId;
+        return snapshotBindings ? insertedId : w.insertId;
       },
       async recordRequest(user, key, fingerprint, receipt) {
         requireHolder(user);
         await ports.recordRequest(user,key,fingerprint,receipt);
       },
     };
-    const result = await run(tx);
+    const result = await run(tx, c, ports);
     await c.commit();
     reusable = true;
     return result;
