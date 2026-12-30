@@ -1,0 +1,170 @@
+[
+  {
+    "path": "docs/design-docs/adr-food-intelligence-resolver-v2.md",
+    "blob": "4a99599a4c712c8f48ba2c3ec4c781ece52bca0c",
+    "sha256": "ed482aba87929d96f3b0a258669ad213e23ff6fff1f1099ac59ec459e255e3f5",
+    "bytes": 285915
+  },
+  {
+    "path": "docs/testing/food-v2-semantic-conservation-1341.md",
+    "blob": "79988b60cd25762b00130bfe0e382056b59e8900",
+    "sha256": "59f05b2ffd8fb65393b7b326452d177fd72d3a523d63bc70a8339faee465d0cd",
+    "bytes": 96663
+  },
+  {
+    "path": "package.json",
+    "blob": "29d6f6c0db843846d11e821f340bf460597c170a",
+    "sha256": "ec28a064f3abb08afebd040e361d0fe6adeaa3c69bdbad2734805a611cbc0503",
+    "bytes": 8736
+  },
+  {
+    "path": "pnpm-lock.yaml",
+    "blob": "7eb48f01853476e48a867f4e2dfc0f593e4ad235",
+    "sha256": "13e818f9072e4836c7cc0557c393a60cca3471c9b6b79398275dced4b95969d2",
+    "bytes": 360416
+  },
+  {
+    "path": "scripts/import-foods/normalize_food_name.ts",
+    "blob": "7052d1e256b31eb31bd4bb10d420d438ace0ebc6",
+    "sha256": "46d260183d5938cd170b1ae320304a1547f9dcb2013bc7a5b67cd961655df389",
+    "bytes": 753
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/contracts.ts",
+    "blob": "94a896f0c8b076ec5074d38ff2e7b8ac36795480",
+    "sha256": "32710bfc89c252cbb85e30918c7ac8954daecac2a42d34ba9c87bdef7ac3f8e8",
+    "bytes": 10524
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/corpus/semanticConservation1341.generic-reference.test.support.ts",
+    "blob": "ca69c1a948a7dd2b1e4108accbe69ab4cb859541",
+    "sha256": "64fa31c31a1a177b8ed0c55460e934cb74f9d8c0a87fc762ef58ccb1f5ba2882",
+    "bytes": 44410
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/corpus/semanticConservation1341.generic-reference.test.ts",
+    "blob": "8ead6329026b17626e4ffe4cf2d442c2f446d769",
+    "sha256": "4bf14b84d1fcca36ecae08bb7437859444c8d857892967c094a0eeef63a52c61",
+    "bytes": 38264
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/corpus/semanticConservation1341.material-pair.test.support.ts",
+    "blob": "36bff51db6f5ab8f1c6ca98e82daffc9ae8ebbd1",
+    "sha256": "8acd1efd7178f8afbc7367e0e3c846428e46ac1db50ce94f39baec1657cd5bec",
+    "bytes": 4123
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/corpus/semanticConservation1341.material-proof-reference.test.ts",
+    "blob": "f4ee13603576bd24f8f178eb6560b227c62fa68a",
+    "sha256": "7bc6f2b6a0d89cc6bc9b28d17af3ecb130fc69ac866330f8cdbfad32d98842fe",
+    "bytes": 12921
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/corpus/semanticConservation1341.material-proof.test.support.ts",
+    "blob": "15d5625ed5c89276a5c4ce28cffbd6e4c7e6d8a4",
+    "sha256": "7b9e53b80c958da1abeadc41b6de81c51463e05cef424fa865f63eea80de5d30",
+    "bytes": 88342
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/corpus/semanticConservation1341.public-viability.test.ts",
+    "blob": "5d0be7633ab56233f477db20a17bc603be69e260",
+    "sha256": "cdce429eb2d834f0774fdc76f7cd12594ac02a31d3479bf275b37f266134e6df",
+    "bytes": 17644
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/corpus/sourceUtf16Boundary.ts",
+    "blob": "4052d3e3ad9250a5080aa4b3611e4b674178c8d3",
+    "sha256": "02161080aaefe4b5d3da05da1854a628c7d4e84d3dc9c11905e658c7f0bbe711",
+    "bytes": 178
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/decisionSchemas.ts",
+    "blob": "5eeb498a585b720b5f92f416106cc19afdf4969f",
+    "sha256": "0bb6ba8f0957aff1ad5e66e1b1ad936254dd98b6c5bf9edef34fc507cc484566",
+    "bytes": 20627
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/knowledgeValidity.ts",
+    "blob": "eac2900326ee81ccb7d434a7a787fa4a29804ac4",
+    "sha256": "781e40dfbd4521184ce1f6730d5e8ef94ec41285ff0781bb3f143d86a3dff238",
+    "bytes": 2743
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/linguisticComprehension.ts",
+    "blob": "b3e9a4b9dda8d2eef1711bda582b6f20e3385729",
+    "sha256": "c871e63f04ca110c2d596d23bfd15a0e341d631e01d95b0c1f165d1289748019",
+    "bytes": 66401
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/linguisticLexiconValidity.ts",
+    "blob": "5c54f20c97772fabf13434c9fef73c89321da6fe",
+    "sha256": "2e70e80307cafc9ec0ca1267aaa8e268dae9461b47b10f915c0a84ad044ec9ea",
+    "bytes": 747
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/linguisticLocalIngredientPolarity.preview.fixture.ts",
+    "blob": "b0e84ba1ce6d78219f0d159d82ac6813eb5acef7",
+    "sha256": "5c7d1e90cd57198ba87efb892b947e88b1c76b6cf5e6192c5d991716e3b23232",
+    "bytes": 5302
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/linguisticSurface.ts",
+    "blob": "f9fa59bbbe337770b4ac793ad15ac6646cd83f27",
+    "sha256": "aff367202cdf9b493ce951cfeb463b8032458209c3a81df2d9751dca7b19e85d",
+    "bytes": 63257
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/materialMultisourceSchemas.ts",
+    "blob": "945133b74c74eee78632df03eae183f0990da468",
+    "sha256": "a234d3c7d74bf1fa536b0f8e3820dac535ec6da2f12080024d5cb54fe18e9da8",
+    "bytes": 20066
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/materialObservationSchemas.ts",
+    "blob": "e625489fdfda37dedc83cc850332e16431fd23b9",
+    "sha256": "5ffa62b93ad1699f6bdeb7e3cb308bcd9f909986652556bf4f8f3040d53c6a61",
+    "bytes": 29211
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/nutritionConsistency.ts",
+    "blob": "5961e339c45cfc5efa8574bab76252b691adc5de",
+    "sha256": "23f49bc7df847eb2967f0e8bf56e8c82d638caf55cf3ec3b0eefb0fbd0fba6f8",
+    "bytes": 14987
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/observationSchemas.ts",
+    "blob": "502bd45075fff501fc6c72921184135fd81d3baa",
+    "sha256": "9dc4c140aef66262c06d8d77c26af8ec2a2303672ccf137227f2d5dc569ba3f0",
+    "bytes": 9388
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/portionProvenance.ts",
+    "blob": "6003cc060d378da3f951df475065460001f6ae5b",
+    "sha256": "f23b4cf2305993a3b02dc747fefe5a6ea8c94264a29d7ca9294daecb9e300953",
+    "bytes": 4424
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/schemaShared.ts",
+    "blob": "dd0656f56a9c3d3b337ae2a0a978eb3ceb9bd8b0",
+    "sha256": "099447c292c2fb079165da6c3ada6a93da35e94760811c0e51b6f9d0b84d52e2",
+    "bytes": 6117
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/schemas.ts",
+    "blob": "4af111ec00974917bd31293a960674163c2eca12",
+    "sha256": "9fbeaff5841f08e72193cf1727e7d5aa09e557a1aa500ff57d2ec00054a85c3a",
+    "bytes": 11379
+  },
+  {
+    "path": "server/modules/foodIntelligenceV2/sourceGrants.ts",
+    "blob": "254175080fdf4bf8da0f91326396e919e06a4b58",
+    "sha256": "1e8bbb2084515b0d586f921a1faaff1d44e3f4ac1659c1cf31c0859d05ba9e16",
+    "bytes": 3106
+  },
+  {
+    "path": "tsconfig.json",
+    "blob": "b02aa605869b8147c86913b3bcb40ab3350afbd8",
+    "sha256": "4ea0fbb62b1a8ff6040afaaaa886ac22ea0e5a30953d225cac8aede988d04c05",
+    "bytes": 681
+  }
+]
