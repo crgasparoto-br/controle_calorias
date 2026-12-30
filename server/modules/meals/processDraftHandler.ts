@@ -1,5 +1,5 @@
 /** Native processDraft handoff. The registered handler remains unchanged;
- * only the isolated composition may admit a one-shot Web text or audio source.
+ * only the isolated composition may admit a one-shot Web text, audio or image source.
  * No caller input chooses the inactive composition or an account/turn. */
 import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
@@ -11,13 +11,14 @@ import type { ProcessMealDraftInput } from "./schemas";
 
 type AuthenticatedContext = TrpcContext & { user: NonNullable<TrpcContext["user"]> };
 type NativeScope = NonNullable<ReturnType<typeof getCurrentAiUsageScope>>;
-export type NativeWebDraftGrant = Readonly<{ kind: "native-web-draft-text" | "native-web-draft-audio" }>;
+export type NativeWebDraftGrant = Readonly<{ kind: "native-web-draft-text" | "native-web-draft-audio" | "native-web-draft-image" }>;
 type OriginalWebDraft = Readonly<{
   ownerUserId: number;
   requestRef: string;
   timeZone: string;
   receivedAtMs: number;
-}> & (Readonly<{ modality: "text"; text: string }> | Readonly<{ modality: "audio"; audio: Readonly<NonNullable<ProcessMealDraftInput["audio"]>> }>);
+}> & (Readonly<{ modality: "text"; text: string }> | Readonly<{ modality: "audio"; audio: Readonly<NonNullable<ProcessMealDraftInput["audio"]>> }>
+  | Readonly<{ modality: "image"; image: Readonly<NonNullable<ProcessMealDraftInput["image"]>> }>);
 type ActiveSource = {
   original: OriginalWebDraft;
   scope: NativeScope;
@@ -91,16 +92,22 @@ export function createProcessMealDraftHandler<Legacy, Inactive = never>(deps: {
       base64: input.audio.base64, mimeType: input.audio.mimeType,
       ...(input.audio.fileName !== undefined ? { fileName: input.audio.fileName } : {}),
     });
+    const image = input.image === undefined ? undefined : Object.freeze({
+      base64: input.image.base64, mimeType: input.image.mimeType,
+      ...(input.image.fileName !== undefined ? { fileName: input.image.fileName } : {}),
+    });
     const source = typeof text === "string" && !!text.trim() &&
-        Buffer.from(text, "utf8").toString("utf8") === text && audio === undefined
+        Buffer.from(text, "utf8").toString("utf8") === text && audio === undefined && image === undefined
       ? { modality: "text" as const, text }
-      : text === undefined && audio !== undefined
+      : text === undefined && audio !== undefined && image === undefined
         ? { modality: "audio" as const, audio }
-        : null;
+        : text === undefined && audio === undefined && image !== undefined
+          ? { modality: "image" as const, image }
+          : null;
     if (getAiUsageGate() || !Number.isSafeInteger(ownerUserId) || ownerUserId <= 0 ||
         scope === null || scope.userId !== ownerUserId || scope.conversationId !== null ||
         !hasNativeContext(ctx) || currentByScope.has(scope) ||
-        input.source !== "web" || input.image !== undefined ||
+        input.source !== "web" ||
         source === null) deny();
     const receivedAtMs = Date.now();
     const requestRef = randomUUID();
@@ -115,7 +122,8 @@ export function createProcessMealDraftHandler<Legacy, Inactive = never>(deps: {
     const contextProven = () => !getAiUsageGate() && hasNativeContext(ctx) && ctx.user.id === ownerUserId &&
       scope === getCurrentAiUsageScope() && scope.userId === ownerUserId && scope.conversationId === null;
     if (!contextProven() || currentByScope.has(scope)) deny();
-    const grant: NativeWebDraftGrant = Object.freeze({ kind: source.modality === "audio" ? "native-web-draft-audio" : "native-web-draft-text" });
+    const grant: NativeWebDraftGrant = Object.freeze({ kind: source.modality === "audio" ? "native-web-draft-audio" :
+      source.modality === "image" ? "native-web-draft-image" : "native-web-draft-text" });
     const original: OriginalWebDraft = Object.freeze({ ownerUserId, requestRef, ...source, timeZone, receivedAtMs });
     sources.set(grant, { original, scope, contextProven, consumed: false, lost: false });
     currentByScope.set(scope, grant);

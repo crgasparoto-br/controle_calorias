@@ -44,7 +44,7 @@
 - Retornos após login aceitam somente caminhos internos da aplicação; URLs absolutas, protocol-relative ou normalizadas para outro origin devem ser rejeitadas.
 
 **Food Intelligence V2 — preparação R5 (#1298/#1308).** O inventário de fontes originais, associações e independências é uma entrada interna do adaptador confiável, separada da resposta do extrator. O contrato não autentica uma declaração do cliente/provedor como memória, fonte ou vínculo provado; a identidade do proprietário e o trace devem corresponder ao envelope autorizado. R5 e a decisão material inativa contêm conteúdo observado/ref de origem: mantê-los apenas no processamento experimental autorizado; não registrar nem persistir payload, OCR, região, texto, prompt, URLs, digests de conteúdo ou resposta em telemetria. Nenhum endpoint, chamada real de provider, retenção ou flag é habilitado por esta preparação.
-- A aquisição R5 inativa aceita exclusivamente transporte sintético local de dados (sem callback externo, SDK padrão ou credencial fornecida pelo chamador), usa a configuração/executor de capacidade existente e recusa execução quando o gate de uso está ativo ou o escopo é arbitrário; não altera o gate nem persiste telemetria do experimento. A exceção estritamente inativa permite escopo nativo Web somente para o leitor de origem textual ou áudio inline emitido pela procedure protegida autenticada, limitado ao transporte sintético de dados, com gate nulo e proprietário/escopo exatos por todo o processamento. Não limpa o escopo nem permite credencial de provider, callback externo ou execução produtiva. Exige leitor confiável independente do pedido com admissão registrada do turno, proprietário, conversa, fontes/bytes e digest conferido antes de consulta, extração ou decisão; isso não demonstra que um canal produtivo já fornece tal admissão. Contexto anterior exige leitura vinculada à conversa/turno, nunca histórico efêmero apenas por proprietário; conteúdo de contexto expirado, indisponível ou de outra conta não segue para aquisição. O retorno de OCR/visão é observação não verificada ancorada na mídia original, sem converter rótulo em consumo. Nenhum dado cru ou resposta de provider é gravado ou enviado a produtor externo nesta preparação/testes sintéticos.
+- A aquisição R5 inativa aceita exclusivamente transporte sintético local de dados (sem callback externo, SDK padrão ou credencial fornecida pelo chamador), usa a configuração/executor de capacidade existente e recusa execução quando o gate de uso está ativo ou o escopo é arbitrário; não altera o gate nem persiste telemetria do experimento. A exceção estritamente inativa permite escopo nativo Web somente para o leitor de origem textual, áudio inline ou imagem inline exclusiva emitido pela procedure protegida autenticada, limitado ao transporte sintético de dados, com gate nulo e proprietário/escopo exatos por todo o processamento. Não limpa o escopo nem permite credencial de provider, callback externo ou execução produtiva. Exige leitor confiável independente do pedido com admissão registrada do turno, proprietário, conversa, fontes/bytes e digest conferido antes de consulta, extração ou decisão; isso não demonstra que um canal produtivo já fornece tal admissão. Contexto anterior exige leitura vinculada à conversa/turno, nunca histórico efêmero apenas por proprietário; conteúdo de contexto expirado, indisponível ou de outra conta não segue para aquisição. O retorno de OCR/visão é observação não verificada ancorada na mídia original, sem converter rótulo em consumo. Nenhum dado cru ou resposta de provider é gravado ou enviado a produtor externo nesta preparação/testes sintéticos.
 
 ## Checklist para mudanças
 
@@ -127,7 +127,7 @@ subsequentes e nenhum dry-run marca processado ou grava efeitos de refeição
 ou envio. A liberação do lease não garante unicidade permanente de execução.
 Nenhuma credencial, integração produtiva, política de retenção ou flag mudou.
 
-A preparação Web de texto e áudio inline (#1308) reutiliza a própria procedure protegida
+A preparação Web de texto, áudio ou imagem inline exclusivos (#1308) reutiliza a própria procedure protegida
 `nutrition.meals.processDraft` em composição isolada, sem registrar um endpoint
 V2. O SDK mantém o mesmo codec de sessão e a consulta ao usuário atual; a
 prova privada do contexto existe apenas após essa autenticação, não no bypass
@@ -135,14 +135,22 @@ de desenvolvimento ou em contexto criado pelo chamador. O handler inativo
 revalida o mesmo cookie assinado, a prova do dono e a identidade do escopo
 nativo antes de emitir uma origem efêmera de uso único. Referências de aquisição
 são criadas no servidor para essa submissão isolada, não representam uma
-conversa ou rascunho persistidos. A origem preserva a cadeia de texto decodificado ou áudio inline exato
+conversa ou rascunho persistidos. A origem preserva a cadeia de texto decodificado ou mídia inline exata
 (base64, MIME, nome opcional) e o digest da operação; não afirma autenticação
 dos bytes HTTP por assinatura do corpo. O áudio só é preparado pelo decoder Base64 e a validação de
 MIME/tamanho existentes (não validam fisicamente o contêiner/codec) e pela
 capacidade TRANSCRIPTION no grant ativo e transporte sintético
 único, sem callback externo, URL, credencial ou telemetria. A transcrição é
 derivada e ligada à fonte admitida; uma sequência UTF-16 não representável em
-UTF-8 é recusada antes de R4/R5, e a ausência de confiança não é preenchida. A composição interna é confiável, não uma garantia contra código
+UTF-8 é recusada antes de R4/R5, e a ausência de confiança não é preenchida.
+A imagem exclusiva exige o mesmo grant, base64 estrito, MIME e formato físico
+compatíveis, limite de bytes/pixels, contêiner estático (inclusive sem chunks
+de animação PNG) e normalização bem-sucedida. A cópia de análise derivada e
+seu digest são separados do original; os dois permanecem efêmeros. Resultado
+MEAL_VISION vazio não formula refeição, e evidência visual ancorada é retida
+sem crédito nutricional. Somente transporte sintético de dados, sem upload,
+chamada real ou armazenamento; fontes Web combinadas continuam recusadas.
+Não se prova reconhecimento visual nem H03 integral. A composição interna é confiável, não uma garantia contra código
 servidor arbitrário com acesso a credenciais ou à construção de procedures.
 Leitor envolvido/substituído, escopo diferente, origem consumida ou propriedade
 perdida são recusados; perda observada é terminal. Não guardar texto/digest
