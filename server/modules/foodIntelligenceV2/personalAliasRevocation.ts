@@ -3,12 +3,12 @@ import { and, eq, isNull, sql } from "drizzle-orm";
 import type { MySql2Database } from "drizzle-orm/mysql2";
 import { z } from "zod";
 import { foodEvidence, userFoodAliases } from "../../../drizzle/food-intelligence-v2-schema";
+import { personalAliasRequestKeySchema, personalAliasSha256Schema as sha256 } from "./personalAliasIdentitySchemas";
 
 const dbId = z.number().int().min(1).max(2_147_483_647);
-const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
 const command = z.strictObject({
   aliasId: dbId, variantId: dbId, aliasRevision: sha256, confirmationId: dbId, confirmationHash: sha256,
-  requestKey: z.string().min(16).max(128).regex(/^[A-Za-z0-9_-]+$/),
+  requestKey: personalAliasRequestKeySchema,
 });
 const confirmation = z.strictObject({
   purpose: z.literal("personal_alias_confirmation"), schemaVersion: z.literal(1),

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isPersonalAliasRequestKey, isPersonalAliasSha256 } from "./personalAliasIdentitySchemas";
 
 export type PersonalAliasTarget = Readonly<{
   holderId: number;
@@ -70,9 +71,6 @@ function id(value: unknown): value is number {
   return typeof value === "number" && Number.isInteger(value) && value > 0 && value <= 2_147_483_647;
 }
 
-const keyPattern = /^[A-Za-z0-9_-]{16,128}$/;
-const revisionPattern = /^[a-f0-9]{64}$/;
-
 function validTime(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value)
     && value >= 0 && Number.isFinite(new Date(value).valueOf());
@@ -103,10 +101,10 @@ function readCommand(input: unknown) {
   const fields = ["requestKey", "alias", "variantId", "variantRevision"];
   if (Object.keys(v).length !== fields.length || !fields.every(field => Object.hasOwn(v, field))) return null;
   const { requestKey, alias, variantId, variantRevision } = v;
-  if (typeof requestKey !== "string" || !keyPattern.test(requestKey)
+  if (!isPersonalAliasRequestKey(requestKey)
     || typeof alias !== "string" || !alias.trim() || alias !== alias.trim() || [...alias].length > 255
     || hasNonDisplayScalar(alias)
-    || !id(variantId) || typeof variantRevision !== "string" || !revisionPattern.test(variantRevision)) return null;
+    || !id(variantId) || !isPersonalAliasSha256(variantRevision)) return null;
   return { requestKey, alias, variantId, variantRevision };
 }
 
@@ -227,10 +225,10 @@ function snapshotSuccessorRequest(raw: RequestRecord | null): RequestRecord | nu
   if (raw === null) return null;
   const { fingerprint, state, receipt } = raw;
   const { aliasId, variantId, aliasRevision, confirmationId, confirmationHash } = receipt;
-  if (typeof fingerprint !== "string" || !revisionPattern.test(fingerprint)
+  if (!isPersonalAliasSha256(fingerprint)
       || (state !== "active" && state !== "revoked") || !id(aliasId) || !id(variantId) || !id(confirmationId)
-      || typeof aliasRevision !== "string" || !revisionPattern.test(aliasRevision)
-      || typeof confirmationHash !== "string" || !revisionPattern.test(confirmationHash)) {
+      || !isPersonalAliasSha256(aliasRevision)
+      || !isPersonalAliasSha256(confirmationHash)) {
     throw new Error("personal-alias-successor: inconsistent request binding");
   }
   return Object.freeze({ fingerprint, state, receipt:Object.freeze({
@@ -257,11 +255,11 @@ export function createConfirmedSuccessorPrivateAlias(deps: Readonly<{
     const command = readCommand({ requestKey: v.requestKey, alias: v.alias,
       variantId: v.variantId, variantRevision: v.variantRevision });
     const { predecessorRequestKey, predecessorAliasId, predecessorAliasRevision, predecessorVariantRevision, predecessorRevocationHash } = v;
-    if (!command || typeof predecessorRequestKey !== "string" || !keyPattern.test(predecessorRequestKey)
+    if (!command || !isPersonalAliasRequestKey(predecessorRequestKey)
         || command.requestKey === predecessorRequestKey || !id(predecessorAliasId)
-        || typeof predecessorAliasRevision !== "string" || !revisionPattern.test(predecessorAliasRevision)
-        || typeof predecessorVariantRevision !== "string" || !revisionPattern.test(predecessorVariantRevision)
-        || typeof predecessorRevocationHash !== "string" || !revisionPattern.test(predecessorRevocationHash)) {
+        || !isPersonalAliasSha256(predecessorAliasRevision)
+        || !isPersonalAliasSha256(predecessorVariantRevision)
+        || !isPersonalAliasSha256(predecessorRevocationHash)) {
       return { kind: "denied" };
     }
     const holderId = await deps.authenticateHolder();
@@ -287,7 +285,7 @@ export function createConfirmedSuccessorPrivateAlias(deps: Readonly<{
           predecessor.receipt.aliasId !== target.predecessorAliasId ||
           predecessor.receipt.aliasRevision !== target.predecessorAliasRevision ||
           !id(predecessor.receipt.variantId) ||
-          !id(predecessor.receipt.confirmationId) || !revisionPattern.test(predecessor.receipt.confirmationHash)) {
+          !id(predecessor.receipt.confirmationId) || !isPersonalAliasSha256(predecessor.receipt.confirmationHash)) {
         return { kind: "denied" };
       }
       // Reconstruct the *original first acquisition* identity from its

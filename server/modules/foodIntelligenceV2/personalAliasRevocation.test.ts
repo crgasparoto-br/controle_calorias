@@ -14,6 +14,7 @@ import { foodEvidence, userFoodAliases } from "../../../drizzle/food-intelligenc
 import { normalizeFoodName } from "../../../scripts/import-foods/normalize_food_name";
 import { createConfirmedSuccessorPrivateAlias, createFirstPrivateAlias, type CreationReceipt, type PersonalAliasSuccessorTx, type SuccessorProof } from "./personalAliasAcquisition";
 import { withPersonalAliasSuccessorTiDB, withPersonalAliasTiDB } from "./personalAliasAcquisitionTiDB";
+import { isPersonalAliasRequestKey, isPersonalAliasSha256, personalAliasRequestKeySchema, personalAliasSha256Schema } from "./personalAliasIdentitySchemas";
 import { getDb } from "../../db";
 import { createDrizzleAccountRepository } from "../../repositories/accountRepository";
 import { buildFoodObservationFixture } from "./fixtures";
@@ -31,6 +32,67 @@ type Dependencies = Parameters<typeof createPersonalAliasRevocation>[0];
 const sample = { aliasId: 1, variantId: 2, aliasRevision: "a".repeat(64), confirmationId: 3,
   confirmationHash: "b".repeat(64), requestKey: "fixture_request_001" };
 const denied = { kind: "denied" };
+
+describe("identidade técnica compartilhada do alias pessoal", () => {
+  it("preserva os domínios anteriores de aquisição e revogação sem coerção ou transformação", () => {
+    const validKey = "Aa09_-".repeat(3);
+    const validHash = "0123456789abcdef".repeat(4);
+    const boundaries = [undefined, null, 0, true, {}, [], new String(validKey),
+      "", ...[15, 16, 17, 63, 64, 65, 127, 128, 129].map(n => "a".repeat(n)),
+      validKey, validHash, validHash.toUpperCase(),
+      ...[" ", "\n", "\r", "\r\n", "\t", "\0", "\u2028", "\u2029", "\ud800", "\u200d", "é", "Ａ", "🙂", "/", ".", "+", "="].flatMap(c =>
+        [c + validKey, validKey + c, validKey.slice(0, 8) + c + validKey.slice(9),
+         c + validHash, validHash + c, validHash.slice(0, 31) + c + validHash.slice(32)])];
+    for (const value of boundaries) {
+      const oldAcquire = typeof value === "string" && /^[A-Za-z0-9_-]{16,128}$/.test(value);
+      const oldRevoke = typeof value === "string" && value.length >= 16 && value.length <= 128 && /^[A-Za-z0-9_-]+$/.test(value);
+      const oldHash = typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+      expect(oldAcquire).toBe(oldRevoke);
+      expect(isPersonalAliasRequestKey(value)).toBe(oldAcquire);
+      expect(isPersonalAliasSha256(value)).toBe(oldHash);
+      const parsedKey = personalAliasRequestKeySchema.safeParse(value);
+      const parsedHash = personalAliasSha256Schema.safeParse(value);
+      expect(parsedKey.success).toBe(oldRevoke);
+      expect(parsedHash.success).toBe(oldHash);
+      if (parsedKey.success) expect(parsedKey.data).toBe(value);
+      if (parsedHash.success) expect(parsedHash.data).toBe(value);
+    }
+  });
+
+  it("mantém a mesma recusa de identidade antes de autenticação nas três entradas", async () => {
+    const authenticateHolder = vi.fn(async () => null);
+    const transact = vi.fn();
+    const create = createFirstPrivateAlias({ authenticateHolder, transact, normalizeAlias: normalizeFoodName, nowMs: Date.now });
+    const successor = createConfirmedSuccessorPrivateAlias({ authenticateHolder, transact, normalizeAlias: normalizeFoodName, nowMs: Date.now });
+    const revoke = createPersonalAliasRevocation({ db: { transaction: transact }, authenticateHolder, lockConfirmationAuthority: async () => null });
+    const first = { requestKey: sample.requestKey, alias: "apelido fixture", variantId: sample.variantId, variantRevision: sample.aliasRevision };
+    const next = { ...first, requestKey: "fixture_successor_01", predecessorRequestKey: first.requestKey, predecessorAliasId: sample.aliasId,
+      predecessorAliasRevision: sample.aliasRevision, predecessorVariantRevision: sample.aliasRevision, predecessorRevocationHash: sample.confirmationHash };
+    for (const invalid of [undefined, null, 123, "", "a".repeat(15), "a".repeat(129), sample.requestKey + "\n"]) {
+      await expect(create({ ...first, requestKey: invalid })).resolves.toEqual(denied);
+      await expect(successor({ ...next, requestKey: invalid })).resolves.toEqual(denied);
+      await expect(successor({ ...next, predecessorRequestKey: invalid })).resolves.toEqual(denied);
+      await expect(revoke({ ...sample, requestKey: invalid })).resolves.toEqual(denied);
+    }
+    for (const invalid of [undefined, null, 123, "", "a".repeat(63), "a".repeat(65), "A".repeat(64), sample.aliasRevision + "\n"]) {
+      await expect(create({ ...first, variantRevision: invalid })).resolves.toEqual(denied);
+      await expect(successor({ ...next, variantRevision: invalid })).resolves.toEqual(denied);
+      for (const field of ["predecessorAliasRevision", "predecessorVariantRevision", "predecessorRevocationHash"]) {
+        await expect(successor({ ...next, [field]: invalid })).resolves.toEqual(denied);
+      }
+      await expect(revoke({ ...sample, aliasRevision: invalid })).resolves.toEqual(denied);
+      await expect(revoke({ ...sample, confirmationHash: invalid })).resolves.toEqual(denied);
+    }
+    expect(authenticateHolder).not.toHaveBeenCalled();
+    expect(transact).not.toHaveBeenCalled();
+    // Positive transport control: valid identity reaches authentication, not persistence.
+    await expect(create(first)).resolves.toEqual(denied);
+    await expect(successor(next)).resolves.toEqual(denied);
+    await expect(revoke(sample)).resolves.toEqual(denied);
+    expect(authenticateHolder).toHaveBeenCalledTimes(3);
+    expect(transact).not.toHaveBeenCalled();
+  });
+});
 
 describe("E1 revogação do alias pessoal: fronteira inativa", () => {
   it.each([{ ...sample, userId: 17 }, { ...sample, sourceFeedbackId: 51 },
