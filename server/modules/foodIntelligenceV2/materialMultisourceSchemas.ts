@@ -12,23 +12,28 @@ import { foodAnchorSchema, opaqueId, positiveInt } from "./schemaShared";
 import { validateFoodObservationFields } from "./observationSchemas";
 import {
   materialClarificationObservationSchema, validateMaterialBatch,
-  validateWrittenClarificationBatch, materialEvidenceSchemaForFields, type MaterialFields, type MaterialEvidence,
+  validateWrittenClarificationBatch, materialEvidenceSchemaForFields, type MaterialFields, type MaterialEvidence, unresolvedStatus,
 } from "./materialObservationSchemas";
 import type { FoodAnchor } from "./schemaShared";
 import { foldFoodSurface } from "./linguisticSurface";
 
 const sourceRefSchema = opaqueId(512).refine(ref => !ref.includes("://"),
   "A referência original é opaca, não uma URL de mídia.");
+export const availableSourceStatus = z.literal("available");
+export const unavailableSourceStatus = z.literal("unavailable");
+const packageQuantityEvidenceField = z.literal("quantity.visiblePackageQuantity");
+const packageUnitEvidenceField = z.literal("quantity.visiblePackageUnit");
+const visualCountUnit = z.literal("un");
 const textSource = z.strictObject({
   sourceRef: sourceRefSchema,
   origin: z.enum(["text", "transcription"]),
-  status: z.literal("available"),
+  status: availableSourceStatus,
   rawText: z.string().min(1).max(FOOD_CONTRACT_LIMITS.rawText),
 });
 const ocrSource = z.strictObject({
   sourceRef: sourceRefSchema,
   origin: z.literal("ocr"),
-  status: z.literal("available"),
+  status: availableSourceStatus,
   rawText: z.string().min(1).max(FOOD_CONTRACT_LIMITS.rawText),
   mediaSourceRef: sourceRefSchema,
   region: foodAnchorSchema.shape.region.unwrap(),
@@ -36,13 +41,13 @@ const ocrSource = z.strictObject({
 const visionSource = z.strictObject({
   sourceRef: sourceRefSchema,
   origin: z.literal("vision"),
-  status: z.literal("available"),
+  status: availableSourceStatus,
   rawText: z.null(),
 });
 const unavailableSource = z.strictObject({
   sourceRef: sourceRefSchema,
   origin: z.enum(["text", "transcription", "ocr", "vision"]),
-  status: z.literal("unavailable"),
+  status: unavailableSourceStatus,
   rawText: z.null(),
 });
 const sourceSchema = z.union([textSource, ocrSource, visionSource, unavailableSource]);
@@ -73,7 +78,7 @@ export const foodMultisourceMaterialObservationSchema = z.strictObject({
   schemaVersion: z.literal(FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION),
   modality: z.enum(FOOD_INPUT_TYPES),
   evidence: z.array(materialEvidenceSchemaForFields(field => isGovernedEvidenceField(field) ||
-    field === "quantity.visiblePackageQuantity" || field === "quantity.visiblePackageUnit"))
+    field === packageQuantityEvidenceField.value || field === packageUnitEvidenceField.value))
     .max(FOOD_CONTRACT_LIMITS.collection),
   sourceScopes: z.array(foodAnchorSchema).min(1).max(FOOD_CONTRACT_LIMITS.collection),
   associationId: opaqueId().nullable(),
@@ -112,7 +117,7 @@ function overlaps(a: FoodAnchor, b: FoodAnchor) {
 }
 function validAnchor(source: Source | undefined, anchor: FoodAnchor) {
   if (!source) return false;
-  if (source.status === "unavailable") return anchor.span === null && anchor.region === null;
+  if (source.status === unavailableSourceStatus.value) return anchor.span === null && anchor.region === null;
   if (source.origin === "vision") return anchor.span === null && anchor.region !== null;
   const text = source.rawText;
   const span = anchor.span;
@@ -155,9 +160,9 @@ export function foodMultisourceMaterialObservationBatchSchema(contextInput: unkn
       const sources = new Map(context.data.sources.map(source => [source.sourceRef, source]));
       if (sources.size !== context.data.sources.length) fail([], "Referência de fonte duplicada.");
       for (const source of sources.values()) {
-        if (source.status === "available" && source.origin === "ocr") {
+        if (source.status === availableSourceStatus.value && source.origin === "ocr") {
           const media = sources.get(source.mediaSourceRef);
-          if (!media || media.origin !== "vision" || media.status !== "available")
+          if (!media || media.origin !== "vision" || media.status !== availableSourceStatus.value)
             fail([], "OCR exige mídia original disponível, com referência distinta.");
         }
       }
@@ -169,7 +174,7 @@ export function foodMultisourceMaterialObservationBatchSchema(contextInput: unkn
         if (new Set(scopes.map(anchorKey)).size !== scopes.length ||
             new Set(scopes.map(scope => scope.sourceRef)).size < 2 ||
             scopes.some(scope => !validAnchor(sources.get(scope.sourceRef), scope) ||
-              sources.get(scope.sourceRef)?.status !== "available"))
+              sources.get(scope.sourceRef)?.status !== availableSourceStatus.value))
           fail([], "Associação exige fontes disponíveis, distintas e âncoras válidas.");
         for (const scope of scopes) {
           if (priorScopes.some(other => other.id !== id && overlaps(other.scope, scope)))
@@ -185,7 +190,7 @@ export function foodMultisourceMaterialObservationBatchSchema(contextInput: unkn
       function position(row: MaterialFields, evidence: MaterialEvidence) {
         const original = byRow.get(row.observationId);
         const source = sources.get(evidence.anchor.sourceRef);
-        if (!original || !source || source.status !== "available" ||
+        if (!original || !source || source.status !== availableSourceStatus.value ||
             evidence.origin !== source.origin ||
             !validAnchor(source, evidence.anchor) ||
             !original.sourceScopes.some(scope => contains(scope, evidence.anchor))) return null;
@@ -216,12 +221,12 @@ export function foodMultisourceMaterialObservationBatchSchema(contextInput: unkn
           const scopedSource = sources.get(scope.sourceRef);
           if (!validAnchor(scopedSource, scope))
             fail([index, "sourceScopes"], "Âncora fora da fonte original autorizada.");
-          if (scopedSource?.status === "unavailable" && (row.sourceScopes.length !== 1 ||
+          if (scopedSource?.status === unavailableSourceStatus.value && (row.sourceScopes.length !== 1 ||
               row.rawInput !== null || row.evidence.length > 0 || row.normalizationPath.length > 0 ||
               row.unresolvedReason === null || !hasNoIdentityOrQuantity(row)))
             fail([index, "sourceScopes"], "Fonte indisponível exige pendência explícita sem fatos inventados.");
           seenSources.add(scope.sourceRef);
-          if (scopedSource?.status === "available" && scopedSource.origin === "ocr")
+          if (scopedSource?.status === availableSourceStatus.value && scopedSource.origin === "ocr")
             usedImageMedia.add(scopedSource.mediaSourceRef);
           // Association may be consumed only by one observation. A distinct row
           // may not independently claim any part of those authorized scopes.
@@ -261,13 +266,13 @@ export function foodMultisourceMaterialObservationBatchSchema(contextInput: unkn
         const packageUnit = row.quantityHints.visiblePackageUnit;
         if ((packageQuantity === null) !== (packageUnit === null) ||
             packageQuantity !== null && !row.evidence.some(item =>
-              item.field === "quantity.visiblePackageQuantity" && item.value === packageQuantity &&
+              item.field === packageQuantityEvidenceField.value && item.value === packageQuantity &&
               item.unit === packageUnit && item.origin === "ocr" && !!position(row, item)?.span) ||
             packageUnit !== null && !row.evidence.some(item =>
-              item.field === "quantity.visiblePackageUnit" && item.value === packageUnit &&
+              item.field === packageUnitEvidenceField.value && item.value === packageUnit &&
               item.origin === "ocr" && !!position(row, item)?.span) ||
-            row.evidence.some(item => item.field === "quantity.visiblePackageQuantity" && item.value !== packageQuantity ||
-              item.field === "quantity.visiblePackageUnit" && item.value !== packageUnit))
+            row.evidence.some(item => item.field === packageQuantityEvidenceField.value && item.value !== packageQuantity ||
+              item.field === packageUnitEvidenceField.value && item.value !== packageUnit))
           fail([index, "quantityHints"], "Medida de embalagem exige valor e unidade OCR correspondentes, sem atribuição implícita ao consumo.");
         if (row.alternatives.some(item => item.evidenceIds.length === 0))
           fail([index, "alternatives"], "Alternativa exige evidência de origem.");
@@ -289,30 +294,30 @@ export function foodMultisourceMaterialObservationBatchSchema(contextInput: unkn
 
       validateMaterialBatch(rows, ctx, {
         position,
-        literalMatches: (_row, evidence, anchor) => typeof evidence.value !== "string" ||
-          (anchor.span ? sources.get(anchor.sourceRef)?.rawText?.slice(anchor.span.start, anchor.span.end) === evidence.value :
-            // A visual ingredient is a reported observation only; no literal,
-            // numeric measure or operator is derived from its region.
-            evidence.origin === "vision"),
+        sourceLiteral: (_row, anchor) => anchor.span ?
+          sources.get(anchor.sourceRef)?.rawText?.slice(anchor.span.start, anchor.span.end) ?? null : null,
+        // A visual ingredient is a reported observation only; no literal,
+        // numeric measure or operator is derived from its region.
+        visualReported: evidence => evidence.origin === "vision",
         // The alternatives are declarations, not a resolved association.
         // Existence and identity are checked by the common validator.
         candidate: (_row, candidate) => byRow.has(candidate.observationId),
         // A reported, integral visual count is not a mass or volume. It is
         // preserved as observation, with material resolution withheld.
         visualCount: (_row, evidence) => evidence.origin === "vision" &&
-          evidence.unit === "un" && typeof evidence.value === "number" &&
+          evidence.unit === visualCountUnit.value && typeof evidence.value === "number" &&
           Number.isInteger(evidence.value) && evidence.value > 0,
       });
       validateWrittenClarificationBatch(rows, ctx);
       const pending = new Map(rows.flatMap(row => row.materialClaims
-        .filter(claim => claim.binding.status === "unresolved")
+        .filter(claim => claim.binding.status === unresolvedStatus.value)
         .map(claim => [claim.claimId, claim] as const)));
       const independent = new Set<string>();
       for (const check of context.data.independence) {
         const claim = pending.get(check.claimId);
         const row = byRow.get(check.observationId);
         const key = JSON.stringify([check.claimId, check.observationId]);
-        if (independent.has(key) || !claim || claim.binding.status !== "unresolved" ||
+        if (independent.has(key) || !claim || claim.binding.status !== unresolvedStatus.value ||
             claim.binding.candidateObservationIds.includes(check.observationId) ||
             !row || row.identityHints.foodName === null ||
             !row.sourceScopes.some(scope => sameAnchor(scope, check.scope)))

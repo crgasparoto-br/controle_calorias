@@ -7,7 +7,7 @@ import {
   type FoodOperationEnvelope, type FoodAnchor, type FoodResolutionDecision, type FoodObservation,
 } from "./schemas";
 import { comprehendFoodLanguage, diagnoseFoodMaterialClarificationEvidence } from "./linguisticComprehension";
-import { resolveFoodObservation, resolveMultisourceMaterialObservations } from "./resolver";
+import { resolveFoodObservation, resolveFoodObservations, type MaterialBatchOptions } from "./resolver";
 import type { FoodKnowledgeLocalResult, FoodKnowledgeStore } from "./knowledgeRead";
 
 type Row = FoodMultisourceMaterialObservation;
@@ -111,6 +111,11 @@ function store(local: FoodKnowledgeLocalResult = { kind: "miss", reason: "not_fo
   };
   return { db, calls };
 }
+const resolveMultisourceMaterialObservations = (
+  observations: unknown, sourceContext: unknown, envelope: unknown, authenticatedOwnerUserId: number,
+  db: FoodKnowledgeStore, options: Omit<MaterialBatchOptions, "materialContractVersion">,
+) => resolveFoodObservations(observations, { sourceContext, envelope, authenticatedOwnerUserId }, db,
+  { ...options, materialContractVersion: 5 });
 const scalarAuthority = { now: new Date("2026-12-29T00:00:00Z"), lexicon: { load: async () => [] } };
 async function canonicalRows(ref: string, rawText: string, origin: "text" | "transcription" = "text"): Promise<Row[]> {
   const result = await diagnoseFoodMaterialClarificationEvidence({
@@ -460,6 +465,57 @@ describe("#1298/#1308 canonical R5 inactive material preparation", () => {
     });
     assert(held.every(item => item.materialState === "held" && item.scalarProof === null));
     assert.deepEqual(failed.calls, []);
+  });
+
+  it("cannot enter the canonical scalar owner via a forged internal material capability", async () => {
+    const [a] = await canonicalRows("scope", "30 g de mortadela");
+    const state = store();
+    const ctx = {
+      traceId: env.traceId, userId: env.ownerUserId, knowledgeRevision: env.revisions.knowledge,
+      policyVersion: env.revisions.policy, resolverVersion: env.revisions.resolver,
+    };
+    await assert.rejects(() => resolveFoodObservation({ observation: a }, ctx, state.db));
+    await assert.rejects(() => resolveFoodObservation(a as unknown as FoodObservation, ctx, state.db));
+    await assert.rejects(() => resolveFoodObservations([a as unknown as FoodObservation], ctx, state.db));
+    assert.deepEqual(state.calls, []);
+  });
+
+  it("pins the original commercial suppression and operation references across deferred lexical proof", async () => {
+    const [a] = await canonicalRows("race", "20 g de queijo");
+    const ctx = contexts([source("race", a.rawInput!)]);
+    const state = store();
+    const now = new Date(scalarAuthority.now);
+    let release!: () => void;
+    let entered!: () => void;
+    const paused = new Promise<void>(done => { entered = done; });
+    const resume = new Promise<void>(done => { release = done; });
+    let externalCalls = 0, replacementReads = 0, replacementLexical = 0;
+    const mutable: MaterialBatchOptions = {
+      materialContractVersion: 5,
+      skipCommercialNutritionSearch: true,
+      externalLookup: async () => { externalCalls++; return null; },
+      scalarAuthority: { now, lexicon: { async load() {
+        entered();
+        await resume;
+        return [];
+      } } },
+    };
+    const result = resolveFoodObservations([a],
+      { sourceContext: ctx, envelope: env, authenticatedOwnerUserId: 7 }, state.db, mutable);
+    await paused;
+    mutable.skipCommercialNutritionSearch = false;
+    mutable.externalLookup = async () => { externalCalls++; return null; };
+    now.setTime(0);
+    mutable.scalarAuthority!.lexicon.load = async () => { replacementLexical++; return []; };
+    state.db.readLocal = async () => { replacementReads++; return { kind: "miss", reason: "not_found" }; };
+    release();
+    const [decision] = await result;
+    assert.equal(decision.materialState, "independent");
+    assert.equal(externalCalls, 0);
+    assert.equal(replacementReads, 0);
+    assert.equal(replacementLexical, 0);
+    assert.deepEqual(state.calls, ["local:queijo", "pending:queijo"]);
+    assert.equal(decision.scalarProof?.lexicalAtUtc, scalarAuthority.now.toISOString());
   });
 
   it("nonvacuous suppression at the actual V2 provisional lookup after a local miss; no write", async () => {

@@ -146,7 +146,7 @@ export const foodDecisionClassificationSchema = z.strictObject({
   provisional: z.boolean(),
   evidenceIds: evidenceIdList,
 });
-const foodResolutionDecisionBaseSchema = z
+export const foodResolutionDecisionSchema = z
   .strictObject({
     schemaVersion: z.literal(FOOD_RESOLUTION_DECISION_SCHEMA_VERSION),
     decisionId: opaqueId(),
@@ -177,9 +177,8 @@ const foodResolutionDecisionBaseSchema = z
     policyVersion: nonEmptyText.max(FOOD_CONTRACT_LIMITS.shortText),
     // Historical snapshots remain readable; absence forces a fresh governed lookup.
     knowledgeValidity: foodKnowledgeValiditySchema.optional(),
-  });
-
-export function validateDecisionFields(decision: z.infer<typeof foodResolutionDecisionBaseSchema>, ctx: z.RefinementCtx) {
+  })
+  .superRefine((decision, ctx) => {
     if (decision.ownerUserId !== undefined && decision.knowledgeValidity &&
         decision.ownerUserId !== decision.knowledgeValidity.userId) {
       ctx.addIssue({ code: z.ZodIssueCode.custom,
@@ -527,10 +526,7 @@ export function validateDecisionFields(decision: z.infer<typeof foodResolutionDe
         path: ["identity", "barcode"],
       });
     }
-  }
-
-export const foodResolutionDecisionSchema = foodResolutionDecisionBaseSchema.superRefine(validateDecisionFields);
-
+  });
 export type FoodNutritionValues = z.infer<typeof foodNutritionValuesSchema>;
 export type FoodNutritionBasis = z.infer<typeof foodNutritionBasisSchema>;
 export type FoodDecisionNutrition = z.infer<typeof foodDecisionNutritionSchema>;

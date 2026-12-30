@@ -24,7 +24,7 @@ const ingredientEvidenceField = z.literal("material.ingredient");
 const negationEvidenceField = z.literal("material.negation");
 const incrementEvidenceField = z.literal("material.increment");
 const measuredEvidenceField = z.literal("material.amount");
-const wholeQuantityEvidenceField = z.literal("quantity.value");
+export const wholeQuantityEvidenceField = z.literal("quantity.value");
 const materialEvidenceFieldSchema = z.union([
   ingredientEvidenceField,
   negationEvidenceField,
@@ -32,7 +32,7 @@ const materialEvidenceFieldSchema = z.union([
   measuredEvidenceField,
 ]);
 const boundStatus = z.literal("bound");
-const unresolvedStatus = z.literal("unresolved");
+export const unresolvedStatus = z.literal("unresolved");
 const unresolvedReasonSchema = z.enum([
   "owner_ambiguous",
   "owner_unknown",
@@ -240,14 +240,14 @@ function unionSpans(spans: Span[]): Span[] {
 export type MaterialPosition = z.infer<typeof foodAnchorSchema>;
 type MaterialSourcePolicy = {
   position: (row: MaterialFields, evidence: MaterialEvidence) => MaterialPosition | null;
-  literalMatches: (row: MaterialFields, evidence: MaterialEvidence, position: MaterialPosition) => boolean;
+  sourceLiteral: (row: MaterialFields, position: MaterialPosition) => string | null;
+  visualReported?: (evidence: MaterialEvidence) => boolean;
   candidate: (row: MaterialFields, candidate: MaterialFields) => boolean;
   visualCount?: (row: MaterialFields, evidence: MaterialEvidence, position: MaterialPosition) => boolean;
 };
 const singleSourcePolicy: MaterialSourcePolicy = {
   position: (row, evidence) => localAnchor(row, evidence) ? evidence.anchor : null,
-  literalMatches: (row, evidence, position) => typeof evidence.value !== "string" ||
-    !!position.span && row.rawInput?.slice(position.span.start, position.span.end) === evidence.value,
+  sourceLiteral: (row, position) => position.span ? row.rawInput?.slice(position.span.start, position.span.end) ?? null : null,
   candidate: (row, candidate) => candidate.surfaceSpan.sourceRef === row.surfaceSpan.sourceRef &&
     candidate.rawInput === row.rawInput && candidate.modality === row.modality,
 };
@@ -405,7 +405,9 @@ export function validateMaterialBatch(
           ? typeof evidence.value !== "string" || !evidence.value.trim()
           : evidence.value !== expected) ||
         evidence.unit !== (unit ?? null) ||
-        !policy.literalMatches(observation, evidence, position)
+        (typeof evidence.value === "string" &&
+          (position.span ? policy.sourceLiteral(observation, position) !== evidence.value :
+            !policy.visualReported?.(evidence)))
       ) {
         fail(
           "Fato material exige evidência do campo, valor e fonte correspondentes."

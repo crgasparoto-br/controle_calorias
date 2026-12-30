@@ -29,11 +29,15 @@ export const CANONICAL_ADR_PATH =
  * declaradas. Alterar a ADR sem atualizar este pino **reprova** a verificação:
  * a referência precisa ser reexaminada, não herdada.
  */
-// #1309: revalidated after documenting preassigned food-review authorization.
-// Existing equivalence/case references and food oracles remain unchanged;
-// referenceSource.test.ts still verifies every declared section exists.
+// #1308: independent source revalidation of the public corpus before advancing
+// the ADR pin (old fb17132c27450dfe8c06ada47f38dc4110e42c0af129fcbb0a8ad03cd69ec579).
+// Removing only the new inactive R5 subsection and reverting the version header
+// reproduces the old ADR byte-for-byte. 121 numbered headings, 75 cases, 1 learning
+// scenario and all 172 declared section references (20 distinct, none missing)
+// are unchanged. Existing public equivalence/case declarations and oracles
+// remain unchanged; referenceSource.test.ts verifies the current exact hash.
 export const CANONICAL_ADR_SHA256 =
-  "fb17132c27450dfe8c06ada47f38dc4110e42c0af129fcbb0a8ad03cd69ec579";
+  "5c258410add8fa61326fce0b53fe49e6c10264214022d086d2068f421c6e8e1b";
 
 export interface CanonicalReference {
   readonly path: string;

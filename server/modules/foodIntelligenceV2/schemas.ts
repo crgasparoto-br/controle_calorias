@@ -32,7 +32,7 @@ import {
   foodMaterialObservationBatchSchema, foodMaterialClarificationObservationBatchSchema,
   type FoodMaterialObservation, type FoodMaterialClarificationObservation,
 } from "./materialObservationSchemas";
-import { foodResolutionDecisionSchema, validateDecisionFields, type FoodResolutionDecision } from "./decisionSchemas";
+import { foodResolutionDecisionSchema, type FoodResolutionDecision } from "./decisionSchemas";
 import { foodMultisourceMaterialObservationBatchSchema, foodMultisourceMaterialObservationSchema, type FoodMultisourceMaterialObservation } from "./materialMultisourceSchemas";
 
 export const foodMealOperationSchema = z.strictObject({
@@ -245,6 +245,8 @@ export type { FoodMultisourceMaterialObservation, FoodMaterialSourceContext } fr
  * reference is embedded without a downgrade; the context source dispositions
  * are those of the separately authenticated envelope, not producer claims.
  */
+const heldState = z.literal("held");
+const independentState = z.literal("independent");
 export const foodMaterialResolutionDecisionSchema = z.strictObject({
   ...foodResolutionDecisionSchema.shape,
   schemaVersion: z.literal(FOOD_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION),
@@ -259,13 +261,18 @@ export const foodMaterialResolutionDecisionSchema = z.strictObject({
     lexicalAtUtc: z.string().datetime(),
     lexiconSnapshotDigest: z.string().regex(/^[a-f0-9]{64}$/u),
   }).nullable(),
-  materialState: z.enum(["held", "independent"]),
+  materialState: z.union([heldState, independentState]),
 }).superRefine((decision, ctx) => {
   // Common decision invariants only. This is not an observation downgrade:
   // the original R5 retains all material scopes, claims and anchors.
-  validateDecisionFields({ ...decision, schemaVersion: FOOD_RESOLUTION_DECISION_SCHEMA_VERSION }, ctx);
+  const { materialObservation, sourceContextDigest, operationContextDigest,
+    contextSources, scalarProof, materialState, ...common } = decision;
+  const checked = foodResolutionDecisionSchema.safeParse({
+    ...common, schemaVersion: FOOD_RESOLUTION_DECISION_SCHEMA_VERSION,
+  });
+  if (!checked.success) for (const issue of checked.error.issues) ctx.addIssue({ ...issue });
   const row = decision.materialObservation;
-  const held = decision.materialState === "held";
+  const held = decision.materialState === heldState.value;
   const emptyFields = (value: Record<string, unknown>) =>
     Object.values(value).every(field => field == null || field === false ||
       Array.isArray(field) && field.length === 0);
