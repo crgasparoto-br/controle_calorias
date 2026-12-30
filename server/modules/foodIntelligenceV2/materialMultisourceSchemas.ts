@@ -26,9 +26,16 @@ const packageUnitEvidenceField = z.literal("quantity.visiblePackageUnit");
 const visualCountUnit = z.literal("un");
 const textSource = z.strictObject({
   sourceRef: sourceRefSchema,
-  origin: z.enum(["text", "transcription"]),
+  origin: z.literal("text"),
   status: availableSourceStatus,
   rawText: z.string().min(1).max(FOOD_CONTRACT_LIMITS.rawText),
+});
+const transcriptionSource = textSource.extend({
+  origin: z.literal("transcription"),
+  // Optional for existing R5 sources. A supplied value is never stripped or
+  // treated as semantic evidence. Only the authenticated transcription reader
+  // may provide it.
+  transcriptionConfidence: z.number().finite().min(0).max(1).nullable().optional(),
 });
 const ocrSource = z.strictObject({
   sourceRef: sourceRefSchema,
@@ -50,7 +57,7 @@ const unavailableSource = z.strictObject({
   status: unavailableSourceStatus,
   rawText: z.null(),
 });
-const sourceSchema = z.union([textSource, ocrSource, visionSource, unavailableSource]);
+const sourceSchema = z.union([textSource, transcriptionSource, ocrSource, visionSource, unavailableSource]);
 type Source = z.infer<typeof sourceSchema>;
 
 /** The source inventory and scope associations belong to the authorized

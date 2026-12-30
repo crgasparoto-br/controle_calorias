@@ -112,6 +112,12 @@ function parseNumber(value: string): number | null {
   return Number.isFinite(number) && number > 0 ? number : null;
 }
 
+/** A bare spoon has no defined size. Admission can ask for clarification
+ * before an extractor, but it must never infer a conversion from that unit. */
+export function isUnqualifiedSpoonUnit(unit: string | null): boolean {
+  return unit !== null && unit === unitMap.colher;
+}
+
 export function recognizedUnit(value: string): string | null {
   return unitMap[foldFoodSurface(value)] ?? null;
 }
