@@ -1,5 +1,5 @@
 /** Native processDraft handoff. The registered handler remains unchanged;
- * only the isolated composition may admit a one-shot Web text source.
+ * only the isolated composition may admit a one-shot Web text or audio source.
  * No caller input chooses the inactive composition or an account/turn. */
 import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
@@ -11,14 +11,13 @@ import type { ProcessMealDraftInput } from "./schemas";
 
 type AuthenticatedContext = TrpcContext & { user: NonNullable<TrpcContext["user"]> };
 type NativeScope = NonNullable<ReturnType<typeof getCurrentAiUsageScope>>;
-export type NativeWebDraftGrant = Readonly<{ kind: "native-web-draft-text" }>;
+export type NativeWebDraftGrant = Readonly<{ kind: "native-web-draft-text" | "native-web-draft-audio" }>;
 type OriginalWebDraft = Readonly<{
   ownerUserId: number;
   requestRef: string;
-  text: string;
   timeZone: string;
   receivedAtMs: number;
-}>;
+}> & (Readonly<{ modality: "text"; text: string }> | Readonly<{ modality: "audio"; audio: Readonly<NonNullable<ProcessMealDraftInput["audio"]>> }>);
 type ActiveSource = {
   original: OriginalWebDraft;
   scope: NativeScope;
@@ -66,7 +65,7 @@ export function isNativeWebDraftScopeActive() {
 }
 
 function deny(): never {
-  throw new TRPCError({ code: "FORBIDDEN", message: "Web text admission unavailable." });
+  throw new TRPCError({ code: "FORBIDDEN", message: "Web source admission unavailable." });
 }
 
 export function createProcessMealDraftHandler<Legacy, Inactive = never>(deps: {
@@ -86,13 +85,23 @@ export function createProcessMealDraftHandler<Legacy, Inactive = never>(deps: {
     const ownerUserId = ctx.user.id;
     const scope = getCurrentAiUsageScope();
     // The context and scope are owned by the real protected procedure, not
-    // by a body field. Copy exact text before the first suspension.
+    // by a body field. Copy the exact single source before the first suspension.
     const text = input.text;
+    const audio = input.audio === undefined ? undefined : Object.freeze({
+      base64: input.audio.base64, mimeType: input.audio.mimeType,
+      ...(input.audio.fileName !== undefined ? { fileName: input.audio.fileName } : {}),
+    });
+    const source = typeof text === "string" && !!text.trim() &&
+        Buffer.from(text, "utf8").toString("utf8") === text && audio === undefined
+      ? { modality: "text" as const, text }
+      : text === undefined && audio !== undefined
+        ? { modality: "audio" as const, audio }
+        : null;
     if (getAiUsageGate() || !Number.isSafeInteger(ownerUserId) || ownerUserId <= 0 ||
         scope === null || scope.userId !== ownerUserId || scope.conversationId !== null ||
         !hasNativeContext(ctx) || currentByScope.has(scope) ||
-        input.source !== "web" || input.image !== undefined || input.audio !== undefined ||
-        typeof text !== "string" || !text.trim() || Buffer.from(text, "utf8").toString("utf8") !== text) deny();
+        input.source !== "web" || input.image !== undefined ||
+        source === null) deny();
     const receivedAtMs = Date.now();
     const requestRef = randomUUID();
     // Reuse the SDK's exact session codec independently of the composition
@@ -106,8 +115,8 @@ export function createProcessMealDraftHandler<Legacy, Inactive = never>(deps: {
     const contextProven = () => !getAiUsageGate() && hasNativeContext(ctx) && ctx.user.id === ownerUserId &&
       scope === getCurrentAiUsageScope() && scope.userId === ownerUserId && scope.conversationId === null;
     if (!contextProven() || currentByScope.has(scope)) deny();
-    const grant: NativeWebDraftGrant = Object.freeze({ kind: "native-web-draft-text" });
-    const original = Object.freeze({ ownerUserId, requestRef, text, timeZone, receivedAtMs });
+    const grant: NativeWebDraftGrant = Object.freeze({ kind: source.modality === "audio" ? "native-web-draft-audio" : "native-web-draft-text" });
+    const original: OriginalWebDraft = Object.freeze({ ownerUserId, requestRef, ...source, timeZone, receivedAtMs });
     sources.set(grant, { original, scope, contextProven, consumed: false, lost: false });
     currentByScope.set(scope, grant);
     try {

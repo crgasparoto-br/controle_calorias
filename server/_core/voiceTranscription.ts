@@ -260,6 +260,20 @@ function toFileBuffer(buffer: Buffer) {
   ) as ArrayBuffer;
 }
 
+function prepareAudioFile(downloaded: DownloadedAudio): File | TranscriptionError {
+  const validationError = validateAudio(downloaded);
+  if (validationError) return validationError;
+  return new File([toFileBuffer(downloaded.buffer)], `audio.${getFileExtension(downloaded.mimeType)}`,
+    { type: downloaded.mimeType });
+}
+
+/** Same inline codec, size/MIME validation and File construction as the
+ * capability entrypoint. This pure preparation never fetches or dispatches. */
+export function prepareInlineAudioFile(options: Extract<TranscribeOptions, { audioBase64: string }>): File | TranscriptionError {
+  const downloaded = decodeInlineAudio(options);
+  return "error" in downloaded ? downloaded : prepareAudioFile(downloaded);
+}
+
 function sanitizeExecutionError(error: unknown): string {
   if (error instanceof AiOperationalError) {
     return `Transcription provider failed with a recoverable ${error.code} condition.`;
@@ -303,14 +317,8 @@ export async function transcribeAudio(
     : await downloadAudio(options.audioUrl);
   if ("error" in downloaded) return downloaded;
 
-  const validationError = validateAudio(downloaded);
-  if (validationError) return validationError;
-
-  const audioFile = new File(
-    [toFileBuffer(downloaded.buffer)],
-    `audio.${getFileExtension(downloaded.mimeType)}`,
-    { type: downloaded.mimeType },
-  );
+  const audioFile = prepareAudioFile(downloaded);
+  if ("error" in audioFile) return audioFile;
 
   try {
     const result = await executeResolvedCapability(

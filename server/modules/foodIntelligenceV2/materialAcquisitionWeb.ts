@@ -1,4 +1,4 @@
-/** Read-only, one-shot native Web text source admission. Canonical R5
+/** Read-only, one-shot native Web source admission. Canonical R5
  * materialAcquisition owns all execution; no upload, draft, history inference,
  * user-supplied identity or alternate resolver. */
 import { readNativeWebDraftGrant, isNativeWebDraftGrantActive,
@@ -15,13 +15,24 @@ export function nativeWebBindingForReader(reader: object) {
   return nativeReaders.get(reader) ?? null;
 }
 
-export function prepareInactiveNativeWebText(grant: NativeWebDraftGrant, deps: {
+type NativeWebDependencies = {
   revisions: FoodOperationEnvelope["revisions"];
   contextReader: MaterialContextReader;
-}): AdmittedMaterialTurn {
+};
+
+export function prepareInactiveNativeWebText(grant: NativeWebDraftGrant, deps: NativeWebDependencies): AdmittedMaterialTurn {
+  return prepareInactiveNativeWebSource(grant, deps, "text");
+}
+
+export function prepareInactiveNativeWebAudio(grant: NativeWebDraftGrant, deps: NativeWebDependencies): AdmittedMaterialTurn {
+  return prepareInactiveNativeWebSource(grant, deps, "audio");
+}
+
+function prepareInactiveNativeWebSource(grant: NativeWebDraftGrant, deps: NativeWebDependencies,
+  modality: "text" | "audio"): AdmittedMaterialTurn {
   const native = readNativeWebDraftGrant(grant);
-  if (!native) throw new TypeError("Native Web draft source unavailable");
-  const { ownerUserId, requestRef, receivedAtMs, timeZone, text } = native;
+  if (!native || native.modality !== modality) throw new TypeError("Native Web draft source unavailable");
+  const { ownerUserId, requestRef, receivedAtMs, timeZone } = native;
   const at = new Date(receivedAtMs).toISOString();
   const traceId = `web-material:${requestRef}`;
   const scope = Object.freeze({ ownerUserId, traceId,
@@ -31,7 +42,10 @@ export function prepareInactiveNativeWebText(grant: NativeWebDraftGrant, deps: {
     idempotencyKey: traceId, effectiveTimeZone: timeZone,
     revisions: structuredClone(deps.revisions), mealOperation: null,
   });
-  const original = sourceTurnSchema.parse({ operation, occurredAtUtc: at, text });
+  const original = sourceTurnSchema.parse({ operation, occurredAtUtc: at,
+    ...(native.modality === "text" ? { text: native.text } :
+      { audio: { sourceRef: `${traceId}:audio`, transcript: null, inline: native.audio } }),
+  });
   const sha256 = digestOriginalMaterialTurn(original);
   const sameScope = (offered: MaterialContextScope) =>
     offered.ownerUserId === scope.ownerUserId && offered.traceId === scope.traceId &&

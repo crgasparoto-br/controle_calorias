@@ -31,7 +31,7 @@ A faixa inativa Web reutiliza a mesma definição protegida de `meals.processDra
 em composição isolada do router, mantendo a composição padrão e a assinatura
 produtiva. A autenticação real do SDK liga a sessão ao usuário atual; o handler
 inativo revalida o mesmo codec, a prova privada do contexto e o escopo nativo
-antes de admitir o texto exato, com referências efêmeras do servidor. O leitor
+antes de admitir uma única fonte de texto exato ou áudio inline, com referências efêmeras do servidor. O leitor
 e seu contexto são ligados ao grant de uso único até o fim do handler. Não
 existe histórico de conversa Web demonstrado nessa submissão; não consulta
 memória global do dono como mensagem anterior. A execução R5/MEAL_TEXT/C2
@@ -39,9 +39,18 @@ já existente aceita, somente nessa faixa, o escopo nativo autenticado com
 transporte sintético de dados e ausência de gate, sem limpar/recriar escopo.
 O escopo arbitrário, gate ativo, leitor substituído/reutilizado ou origem
 incompatível continuam recusados. Não cria upload, rascunho, decisão
-confirmada, refeição ou chamada de provider real. Mídia e transcrição
-permanecem fora deste recorte de admissão, sem extrapolação sobre H05,
-homologação ou critérios de aceite A3.
+confirmada, refeição ou chamada de provider real. Para áudio inline, o grant
+vincula bytes/MIME e digest do turno antes de qualquer extração. Reutiliza o
+decoder Base64 e as validações de MIME/tamanho existentes (não inspecionam
+assinatura mágica, contêiner físico ou conteúdo acústico), passa pelo executor TRANSCRIPTION
+com transporte exclusivamente sintético e sink nulo, assim como pela aquisição
+MEAL_TEXT/R5 se houver transcrição útil. O resultado derivado é ligado à
+fonte de áudio admitida, preserva texto Unicode representável e não inventa
+confiança observacional. Entrada inválida,
+capacidade indisponível ou transcrição ausente encerra sem extração de refeição.
+Imagem e combinações de fontes Web permanecem fora desta admissão. Trata-se de
+preparação parcial H02 (bytes e cadeia técnica, não acurácia de ASR), sem
+extrapolação sobre H01–H06 integrais, homologação ou critérios de aceite A3.
 
 A #1306 acrescenta um **comparador experimental e não produtivo** em `server/modules/foodIntelligenceV2/corpus/calibration.test.support.ts`, reutilizando o Golden Food Corpus/harness da #1299. Para cada parâmetro, o responsável deve pré-registrar objetivo, unidade, escopo (por fonte/campo, família/atributo ou nutriente), candidatos, revisão da política, código, corpus, fonte independente de rótulos, orçamento externo zero e critério de comparação antes da primeira medição. O comparador só seleciona por evidências do split `calibration`, bloqueia regressões por caso, segmento e classe, e exige congelamento anterior à medição do `holdout`. Mesmo com holdout aprovado tecnicamente, retorna `awaiting_independent_approval` e `approved=false`; **não publica thresholds, estimativas, materialidade ou política de S3**. A prova de integração em `resolver.golden.test.ts` mede o resolvedor real contra o corpus, mas com uma loja governada de fixture deliberadamente limitada; seus resultados não equivalem à acurácia de produção nem à calibração de busca semântica. Os itens 2/7/8/17/19/22/30 da ADR permanecem `OPEN` sem experimentos comparativos independentes, valores aprovados e responsável nominal. O teste focado usa `pnpm exec vitest run server/modules/foodIntelligenceV2/corpus/calibration.test.ts server/modules/foodIntelligenceV2/resolver.golden.test.ts`.
 
