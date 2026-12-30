@@ -1488,7 +1488,7 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
     const { createInactiveVerifiedHttpIngress } = await import("./modules/whatsapp/verifiedTextIngress");
     const { registerWhatsAppPublicPostRoute } = await import("./whatsappPublicRoute");
     const { default: express } = await import("express");
-    const { createServer } = await import("node:http");
+    const { createServer, request: httpRequest } = await import("node:http");
     const { acquireMaterialTurn } = await import("./modules/foodIntelligenceV2/materialAcquisition");
     const { createMaterialSyntheticTransport } = await import("./modules/foodIntelligenceV2/materialAcquisitionSyntheticTransport");
     const lifecycle = await import("./modules/whatsapp/messageLifecycle");
@@ -1629,11 +1629,22 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
       try {
         const address = server.address();
         if (!address || typeof address === "string") throw Error("synthetic HTTP route unavailable");
-        const response = await fetch(`http://127.0.0.1:${address.port}/api/whatsapp/webhook`, {
-          method: "POST", headers: { "content-type": "application/json", "x-hub-signature-256": input.signature },
-          body: new Uint8Array(input.rawBody),
+        // The preceding TiDB recovery fixture deliberately replaces global
+        // fetch with its external-provider fake. Keep it in place and use
+        // the actual Node HTTP client solely for this loopback POST.
+        const status = await new Promise<number>((resolve, reject) => {
+          const request = httpRequest(`http://127.0.0.1:${address.port}/api/whatsapp/webhook`, {
+            method: "POST", headers: { host: `127.0.0.1:${address.port}`, "content-type": "application/json", "x-hub-signature-256": input.signature,
+              "content-length": input.rawBody.length, connection: "close" },
+          }, response => {
+            response.resume();
+            response.once("error", reject);
+            response.once("end", () => resolve(response.statusCode!));
+          });
+          request.once("error", reject);
+          request.end(input.rawBody);
         });
-        expect(response.status).toBe(204);
+        expect(status).toBe(204);
         expect(outcomes).toHaveLength(1);
         return outcomes[0];
       } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }

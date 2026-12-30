@@ -627,7 +627,10 @@ describe("H06: isolated real POST to native verified source", () => {
       const canonical = payload(), base = Buffer.from(JSON.stringify(canonical));
       const signature = (raw: Buffer) => "sha256=" + createHmac("sha256", key).update(raw).digest("hex");
       const post = (raw: Buffer, signatures: string[] = [signature(raw)], extra: string[] = []) => new Promise<number>((resolve, reject) => {
-        const headers = ["Content-Type", "application/json", "Content-Length", String(raw.length),
+        // Raw header arrays preserve physical duplicate signature lines.
+        // Node does not synthesize Host for this form; HTTP/1.1 needs it.
+        const headers = ["Host", `127.0.0.1:${address.port}`, "Content-Type", "application/json",
+          "Content-Length", String(raw.length),
           ...signatures.flatMap(value => ["X-Hub-Signature-256", value]), ...extra];
         const req = httpRequest(url, { method: "POST", headers }, res => {
           res.resume(); res.once("end", () => resolve(res.statusCode!));
