@@ -310,7 +310,7 @@ function strictRuntime(ownerToken = "owner-verified") {
       const origin = consumeVerifiedInboundOrigin(grant);
       if (!origin) return null;
       const persisted = { message: { id: 9, conversationId: 5, externalMessageId: origin.externalMessageId,
-        userId: origin.userId, rawTextStored: false, text: null, sanitizedText: origin.text, occurredAt: new Date(origin.occurredAtMs) }, wasNewInsert: true };
+        userId: origin.userId, contentType: "text", rawTextStored: false, text: null, sanitizedText: origin.text, occurredAt: new Date(origin.occurredAtMs) }, wasNewInsert: true };
       return bindVerifiedInboundOrigin(grant, persisted as never) ? persisted : null;
     }),
   };
