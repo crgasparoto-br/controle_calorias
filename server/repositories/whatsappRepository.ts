@@ -1,4 +1,4 @@
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq, or } from "drizzle-orm";
 import { whatsappConnections } from "../../drizzle/schema";
 
 type DbProvider = () => Promise<any | null>;
@@ -14,11 +14,32 @@ export type WhatsAppRepository = {
   disable(connectionId: number): Promise<void>;
 };
 
+export type WhatsAppMaterialConnectionRepository = {
+  findMaterialActiveConnections(phone: string): Promise<WhatsAppConnectionRecord[] | null>;
+};
+
 export function createDrizzleWhatsAppRepository(deps: {
   getDb: DbProvider;
   onWarning: PersistenceWarningHandler;
-}): WhatsAppRepository {
+  /** Existing canonical phone policy supplied by repository composition. */
+  phoneVariants?: (phone: string) => string[];
+}): WhatsAppRepository & WhatsAppMaterialConnectionRepository {
+  const phoneVariants = deps.phoneVariants;
   return {
+    async findMaterialActiveConnections(phone) {
+      if (!phoneVariants) return null;
+      const phones = phoneVariants(phone);
+      if (phones.length < 1 || phones.length > 2 || !phones.includes(phone)) return null;
+      const db = await deps.getDb();
+      if (!db) return null;
+      try {
+        return await db.select().from(whatsappConnections).where(and(
+          eq(whatsappConnections.status, "active"),
+          or(...phones.map(phone => eq(whatsappConnections.phoneNumber, phone))),
+        )).limit(2);
+      } catch { return null; }
+    },
+
     async findAllByUserId(userId) {
       const db = await deps.getDb();
       if (!db) return [];

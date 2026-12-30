@@ -1,0 +1,424 @@
+import { describe, expect, it, vi } from "vitest";
+import { createHash, createHmac } from "node:crypto";
+import { prepareInactiveWhatsAppText } from "./materialAcquisitionWhatsApp";
+import { acquireMaterialTurn } from "./materialAcquisition";
+import { getWhatsAppPhoneNumberVariants } from "../../dbImplementation";
+import { createMaterialSyntheticTransport } from "./materialAcquisitionSyntheticTransport";
+import type { WhatsAppConversationMessageRecord, WhatsAppConversationRecord } from "../../repositories/whatsappConversationRepository";
+import type { WhatsAppConnectionRecord } from "../../repositories/whatsappRepository";
+import { createDrizzleWhatsAppRepository } from "../../repositories/whatsappRepository";
+import { createDrizzleWhatsAppConversationRepository } from "../../repositories/whatsappConversationRepository";
+import { whatsappConnections, whatsappConversations, whatsappConversationMessages } from "../../../drizzle/schema";
+
+type AdmissionDeps = Parameters<typeof prepareInactiveWhatsAppText>[1];
+type ExecutionDeps = Pick<Parameters<typeof acquireMaterialTurn>[2], "lexicon" | "knowledge" | "syntheticTransport" | "skipCommercialNutritionSearch">;
+type FixtureDeps = AdmissionDeps & ExecutionDeps;
+
+// Exercise the actual source adapter and the single existing canonical
+// acquisition entrypoint, not a new production execution wrapper.
+async function acquireInactiveWhatsAppText(input: Parameters<typeof prepareInactiveWhatsAppText>[0], deps: FixtureDeps) {
+  const pinnedExecution: ExecutionDeps = {
+    lexicon: deps.lexicon, knowledge: deps.knowledge, syntheticTransport: deps.syntheticTransport,
+    skipCommercialNutritionSearch: deps.skipCommercialNutritionSearch,
+  };
+  const admission = await prepareInactiveWhatsAppText(input, deps);
+  if (admission.status === "blocked") return admission;
+  try {
+    const result = await acquireMaterialTurn(admission.original, admission.authenticatedOwnerUserId, {
+      ...pinnedExecution, contextReader: admission.contextReader, sourceReader: admission.sourceReader, now: admission.now,
+    });
+    return { status: "admitted" as const, result };
+  } catch { return { status: "blocked" as const, reason: "acquisition_unavailable" as const }; }
+}
+
+async function consumePrepared(admission: Extract<Awaited<ReturnType<typeof prepareInactiveWhatsAppText>>, { status: "admitted" }>,
+  state: ReturnType<typeof setup>, clock = admission.now) {
+  return acquireMaterialTurn(admission.original, admission.authenticatedOwnerUserId, {
+    lexicon: state.deps.lexicon, knowledge: state.deps.knowledge, syntheticTransport: state.deps.syntheticTransport,
+    sourceReader: admission.sourceReader, contextReader: admission.contextReader, now: clock,
+  });
+}
+
+const legacy = vi.hoisted(() => vi.fn(() => { throw new Error("V1 forbidden"); }));
+vi.mock("../../mealAiExtraction", () => ({ extractWithAi: legacy }));
+const key = Buffer.alloc(32, 41); // public synthetic bytes, not a credential
+const channel = "synthetic-channel", phone = "5511999990000", messageId = "synthetic-event";
+const now = new Date("2026-12-29T21:01:00.000Z");
+const occurredAt = new Date("2026-12-29T21:00:00.000Z");
+const bodyText = "120 g de pera";
+const signed = (payload: unknown) => {
+  const rawBody = Buffer.from(JSON.stringify(payload));
+  return { rawBody, signature: "sha256=" + createHmac("sha256", key).update(rawBody).digest("hex"), messageId };
+};
+const message = (patch = {}) => ({
+  id: messageId, from: phone, timestamp: String(occurredAt.getTime() / 1000),
+  type: "text", text: { body: bodyText }, ...patch,
+});
+const payload = (messages = [message()], phoneNumberId: string | undefined = channel) => ({
+  object: "whatsapp_business_account",
+  entry: [{ changes: [{ field: "messages", value: { metadata: { phone_number_id: phoneNumberId }, messages } }] }],
+  decoy: { messages: [message({ from: "5511999990001" })] },
+});
+function row(patch: Partial<WhatsAppConversationMessageRecord> = {}): WhatsAppConversationMessageRecord {
+  return {
+    id: 10, conversationId: 5, userId: 7, direction: "inbound", channel: "whatsapp",
+    externalMessageId: messageId, idempotencyKey: `whatsapp:inbound:${messageId}`, contentType: "text",
+    rawTextStored: true, text: bodyText, sanitizedText: null, transcript: null, sanitizedTranscript: null,
+    captionText: null, mediaStorageKey: null, mediaMimeType: null, privacyPolicyVersion: "test",
+    retentionExpiresAt: new Date("2026-12-30T00:00:00Z"), respondsToMessageId: null,
+    occurredAt, processedAt: null, createdAt: occurredAt, updatedAt: occurredAt, ...patch,
+  };
+}
+const conversation: WhatsAppConversationRecord = {
+  id: 5, userId: 7, whatsappConnectionId: 2, phoneNumber: phone, status: "active",
+  startedAt: new Date("2026-12-29T20:30:00Z"), lastActivityAt: occurredAt, endedAt: null,
+  version: 1, createdAt: new Date("2026-12-29T20:30:00Z"), updatedAt: occurredAt,
+};
+const connection: WhatsAppConnectionRecord = {
+  id: 2, userId: 7, phoneNumber: phone, displayName: null, status: "active", createdAt: new Date("2026-12-29T20:30:00Z"), updatedAt: new Date("2026-12-29T20:30:00Z"),
+};
+const match = {
+  kind: "match", matchingEvidence: "exact_variant", foodId: 101, variantId: 102, profileId: 103,
+  variantName: "Pera", sourceId: 104, sourceVersion: "source-1", sourceReference: "https://example.org/pera",
+  nutrition: { caloriesKcal: 50, proteinG: 1, carbG: 12, fatG: 0.2, basisQuantity: 100, basisUnit: "g" },
+  governanceStatus: "verified", portions: [],
+} as const;
+function setup(text = bodyText) {
+  // External provider fixture from original independent source/operation IDs;
+  // no resolver calls to establish expected amount or source span.
+  const traceId = "wa-material:" + createHash("sha256")
+    .update(JSON.stringify(["trace", 7, channel, 5, 10, messageId])).digest("hex");
+  const sourceRef = "acq:" + createHash("sha256").update(JSON.stringify([7, traceId, "text"])).digest("hex");
+  const transport = createMaterialSyntheticTransport({
+    selectors: { AI_MEAL_TEXT_PROVIDER: "openai", AI_MEAL_TEXT_MODEL: "gpt-4.1-mini" },
+    reports: [JSON.stringify({ textualOccurrences: [{ sourceRef, span: { start: 0, end: text.length } }],
+      ocrBlocks: [], visualObservations: [] })],
+  });
+  const priorTime = new Date(occurredAt.getTime() - 60_000);
+  const prior = row({ id: 9, externalMessageId: "synthetic-prior", idempotencyKey: "whatsapp:inbound:synthetic-prior",
+    occurredAt: priorTime, text: "earlier-valid-guidance" });
+  const deps: FixtureDeps = {
+    expectedChannelId: channel, syntheticSigningKey: key, now,
+    policy: { effectiveTimeZone: "America/Sao_Paulo",
+      revisions: { code: "public", knowledge: "kb", lexicon: "lex", policy: "policy", resolver: "c2" } },
+    connections: { findMaterialActiveConnections: vi.fn(async () => [connection]) },
+    messages: {
+      findMaterialSource: vi.fn(async () => ({ conversation, message: row({ text }) })),
+      // Repository boundary fixture includes impossible foreign rows deliberately.
+      findMaterialPreviousMessages: vi.fn(async () => [
+        prior, { ...prior, id: 8, conversationId: 6, text: "foreign-conversation" },
+        { ...prior, id: 7, userId: 8, text: "foreign-owner" },
+        { ...prior, id: 10, text: "current-turn" },
+        { ...prior, id: 6, occurredAt: now, text: "future-turn" },
+        { ...prior, id: 5, retentionExpiresAt: now, text: "expired-prior" },
+        { ...prior, id: 4, occurredAt: new Date("2026-12-29T20:29:00Z"), text: "before-scope-origin" },
+        { ...prior, id: 3, createdAt: new Date("2026-12-29T20:29:00Z"), text: "before-persistence-origin" },
+      ]),
+    },
+    contextReader: { readSource: vi.fn(async () => ({ entries: [] })) },
+    lexicon: { load: vi.fn(async () => []) },
+    knowledge: { readLocal: vi.fn(async () => match), readPendingEvidence: vi.fn(async () => null),
+      stagePendingEvidence: vi.fn(async () => { throw new Error("Unexpected write"); }) },
+    syntheticTransport: transport.handle,
+  };
+  const noAcquisition = () => {
+    expect(transport.observedRequests()).toHaveLength(0);
+    expect(deps.contextReader.readSource).not.toHaveBeenCalled();
+    expect(deps.messages.findMaterialPreviousMessages).not.toHaveBeenCalled();
+    expect(deps.lexicon.load).not.toHaveBeenCalled();
+    expect(deps.knowledge.readLocal).not.toHaveBeenCalled();
+    expect(deps.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+    expect(legacy).not.toHaveBeenCalled();
+  };
+  return { deps, transport, noAcquisition };
+}
+
+describe("inactive signed WhatsApp textual acquisition", () => {
+  it("exact signed ingress + linked owner + persisted turn supports actual R5/C2; prior scope guarded", async () => {
+    const state = setup();
+    const result = await acquireInactiveWhatsAppText(signed(payload()), state.deps);
+    expect(result.status).toBe("admitted");
+    if (result.status !== "admitted") throw Error("not admitted");
+    expect(result.result.status).toBe("prepared");
+    expect(result.result.envelope.ownerUserId).toBe(7);
+    expect(result.result.sourceContext.sources[0].rawText).toBe(bodyText);
+    expect(result.result.decisions[0].nutrition.consumed?.calories).toBe(60);
+    expect(result.result.decisions[0].scalarProof?.profile).toBe("r4-source-exact");
+    expect(state.deps.connections.findMaterialActiveConnections).toHaveBeenCalledWith(phone);
+    expect(state.deps.messages.findMaterialSource).toHaveBeenCalledWith({ ownerUserId: 7, externalMessageId: messageId, phoneNumber: phone, at: now });
+    expect(state.deps.messages.findMaterialPreviousMessages).toHaveBeenCalledWith({
+      ownerUserId: 7, conversationId: 5, beforeOccurredAt: occurredAt, beforeId: 10, at: expect.any(Date),
+      afterOccurredAt: connection.createdAt, afterCreatedAt: conversation.startedAt,
+    });
+    const requests = state.transport.observedRequests();
+    expect(requests).toHaveLength(1);
+    const encoded = JSON.stringify(requests[0]);
+    expect(encoded).toContain("earlier-valid-guidance");
+    for (const marker of ["foreign-conversation", "foreign-owner", "current-turn", "future-turn", "expired-prior", "before-scope-origin", "before-persistence-origin"])
+      expect(encoded).not.toContain(marker);
+    expect(state.deps.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+    expect(legacy).not.toHaveBeenCalled();
+    // Already consumed synthetic handle cannot dispatch again, no persistent
+    // replay/effects claim for a new handle (read-only preparation).
+    const repeat = await acquireInactiveWhatsAppText(signed(payload()), state.deps);
+    expect(repeat).toEqual({ status: "blocked", reason: "acquisition_unavailable" });
+    expect(state.transport.observedRequests()).toHaveLength(1);
+  });
+
+  it("composes actual Drizzle repository methods with signed admission and C2 (synthetic DB boundary)", async () => {
+    const state = setup();
+    const calls: unknown[] = [];
+    let messageReads = 0;
+    const db = {
+      select: () => ({ from(table: unknown) {
+        calls.push(table);
+        const values = table === whatsappConnections ? [connection] :
+          table === whatsappConversations ? [conversation] :
+          table === whatsappConversationMessages ? (++messageReads !== 3 ? [row()] :
+          [row({ id: 9, externalMessageId: "repo-prior", idempotencyKey: "whatsapp:inbound:repo-prior", text: "repository-prior-guidance", occurredAt: new Date(occurredAt.getTime() - 60_000) })]) : [];
+        const chain = { where: () => chain, orderBy: () => chain, limit: async () => values };
+        return chain;
+      } }),
+    };
+    const repositoryDeps = { getDb: async () => db, onWarning: vi.fn(), phoneVariants: getWhatsAppPhoneNumberVariants };
+    state.deps.connections = createDrizzleWhatsAppRepository(repositoryDeps);
+    state.deps.messages = createDrizzleWhatsAppConversationRepository(repositoryDeps);
+    const result = await acquireInactiveWhatsAppText(signed(payload()), state.deps);
+    expect(result.status).toBe("admitted");
+    if (result.status !== "admitted") throw Error("not admitted");
+    expect(result.result.decisions[0].nutrition.consumed?.calories).toBe(60);
+    expect(calls).toEqual([whatsappConnections, whatsappConversationMessages, whatsappConversations,
+      whatsappConversationMessages, whatsappConversations, whatsappConnections, whatsappConversationMessages,
+      whatsappConversationMessages, whatsappConversations, whatsappConnections]);
+    expect(JSON.stringify(state.transport.observedRequests())).toContain("repository-prior-guidance");
+    expect(legacy).not.toHaveBeenCalled();
+  });
+
+  it("does not forward duplicate prior identifiers or a current event as historical context", async () => {
+    const state = setup();
+    const prior = row({ id: 9, externalMessageId: "duplicate-prior", idempotencyKey: "whatsapp:inbound:duplicate-prior",
+      text: "duplicated-guide", occurredAt: new Date(occurredAt.getTime() - 60_000) });
+    state.deps.messages.findMaterialPreviousMessages = vi.fn(async () => [
+      prior, { ...prior, id: 8 }, { ...prior, id: 7, externalMessageId: messageId,
+        idempotencyKey: `whatsapp:inbound:${messageId}`, text: "current-event-decoy" },
+    ]);
+    const result = await acquireInactiveWhatsAppText(signed(payload()), state.deps);
+    expect(result.status).toBe("admitted");
+    if (result.status !== "admitted") throw Error("not admitted");
+    expect(result.result.envelope.contextSources.previousMessage.status).toBe("unavailable");
+    expect(JSON.stringify(state.transport.observedRequests())).not.toContain("duplicated-guide");
+    expect(JSON.stringify(state.transport.observedRequests())).not.toContain("current-event-decoy");
+  });
+
+  it("allows legitimate first event before conversation persistence, but never prior rows before persistence", async () => {
+    const state = setup();
+    const persistedAt = new Date(occurredAt.getTime() + 10_000);
+    state.deps.messages.findMaterialSource = vi.fn(async () => ({
+      message: row({ createdAt: persistedAt, updatedAt: persistedAt }),
+      conversation: { ...conversation, startedAt: persistedAt, createdAt: persistedAt, lastActivityAt: persistedAt },
+    }));
+    const result = await acquireInactiveWhatsAppText(signed(payload()), state.deps);
+    expect(result.status).toBe("admitted");
+    if (result.status !== "admitted") throw Error("not admitted");
+    expect(result.result.decisions[0].nutrition.consumed?.calories).toBe(60);
+    expect(JSON.stringify(state.transport.observedRequests())).not.toContain("earlier-valid-guidance");
+  });
+
+  it("snapshots verified raw input, operation policy and bound reads across async authority lookup", async () => {
+    const state = setup();
+    state.deps.now = new Date(now);
+    const input = signed(payload());
+    const expectedRead = state.deps.messages.findMaterialSource;
+    state.deps.connections.findMaterialActiveConnections = vi.fn(async () => {
+      await Promise.resolve();
+      input.rawBody.fill(0);
+      state.deps.now.setTime(0);
+      state.deps.policy.revisions.lexicon = "mutated-after-await";
+      state.deps.messages.findMaterialSource = vi.fn(async () => null);
+      state.deps.skipCommercialNutritionSearch = false;
+      return [connection];
+    });
+    const result = await acquireInactiveWhatsAppText(input, state.deps);
+    expect(result.status).toBe("admitted");
+    if (result.status !== "admitted") throw Error("not admitted");
+    expect(result.result.envelope.revisions.lexicon).toBe("lex");
+    expect(result.result.sourceContext.sources[0].rawText).toBe(bodyText);
+    expect(result.result.decisions[0].nutrition.consumed?.calories).toBe(60);
+    expect(expectedRead).toHaveBeenCalled();
+    expect(state.deps.messages.findMaterialSource).not.toHaveBeenCalled();
+    expect(state.transport.observedRequests()).toHaveLength(1);
+    expect(state.transport.observedProvisionalCalls()).toBe(0);
+  });
+
+  it("rejects correctly signed invalid UTF-8 and BOM before any authority read", async () => {
+    for (const rawBody of [Buffer.from([0xff, 0xfe]), Buffer.concat([
+      Buffer.from([0xef, 0xbb, 0xbf]), signed(payload()).rawBody,
+    ])]) {
+      const state = setup();
+      const input = { messageId, rawBody,
+        signature: "sha256=" + createHmac("sha256", key).update(rawBody).digest("hex") };
+      expect(await acquireInactiveWhatsAppText(input, state.deps)).toEqual({ status: "blocked", reason: "invalid_ingress" });
+      expect(state.deps.connections.findMaterialActiveConnections).not.toHaveBeenCalled();
+      state.noAcquisition();
+    }
+  });
+
+  it.each([
+    ["missing signature", () => ({ ...signed(payload()), signature: null })],
+    ["altered signature", () => ({ ...signed(payload()), signature: "sha256=" + "0".repeat(64) })],
+    ["altered bytes", () => ({ ...signed(payload()), rawBody: Buffer.from(JSON.stringify(payload([message({ text: { body: "300 g de pera" } })]))) })],
+    ["foreign channel", () => signed(payload([message()], "other"))],
+    ["missing channel", () => signed(payload([message()], ""))],
+    ["duplicate id", () => signed(payload([message(), message()]))],
+    ["nested decoy only", () => signed(payload([]))],
+    ["invalid timestamp", () => signed(payload([message({ timestamp: "0" })]))],
+    ["media unverified", () => signed(payload([message({ type: "audio", audio: { id: "unverified" } })]))],
+    ["hidden extra media", () => signed(payload([message({ video: { id: "unverified" } })]))],
+    ["quoted context not admitted", () => signed(payload([message({ context: { id: "quoted" } })]))],
+  ] as const)("rejects %s before connection/context/provider", async (_name, input) => {
+    const state = setup();
+    const result = await acquireInactiveWhatsAppText(input(), state.deps);
+    expect(result.status).toBe("blocked");
+    expect(state.deps.connections.findMaterialActiveConnections).not.toHaveBeenCalled();
+    expect(state.deps.messages.findMaterialSource).not.toHaveBeenCalled();
+    state.noAcquisition();
+  });
+
+  it.each([
+    ["unknown", []],
+    ["ambiguous aliases", [connection, { ...connection, id: 3, userId: 8, phoneNumber: phone.slice(2) }]],
+    ["nonexact linked alias", [{ ...connection, phoneNumber: phone.slice(2) }]],
+    ["inactive", [{ ...connection, status: "disabled" as const }]],
+    ["link changed after event", [{ ...connection, updatedAt: now }]],
+  ] as const)("rejects %s connection", async (_name, connections) => {
+    const state = setup();
+    state.deps.connections.findMaterialActiveConnections = vi.fn(async () => [...connections]);
+    expect(await acquireInactiveWhatsAppText(signed(payload()), state.deps)).toEqual({ status: "blocked", reason: "connection_unavailable" });
+    expect(state.deps.messages.findMaterialSource).not.toHaveBeenCalled();
+    state.noAcquisition();
+  });
+
+  it.each([
+    ["wrong owner", row({ userId: 8 })],
+    ["wrong conversation", row({ conversationId: 6 })],
+    ["wrong event", row({ externalMessageId: "different-event" })],
+    ["altered raw", row({ text: "120 g de pera " })],
+    ["unexpected media association", row({ mediaStorageKey: "opaque-media" })],
+    ["expired", row({ retentionExpiresAt: now })],
+    ["purged", row({ rawTextStored: false, text: null })],
+    ["unknown privacy policy", row({ privacyPolicyVersion: null })],
+    ["future persistence", row({ createdAt: new Date(now.getTime() + 1000) })],
+    ["timestamp mismatch", row({ occurredAt: now })],
+    ["already processed", row({ processedAt: now })],
+  ] as const)("rejects %s persisted current turn without extraction", async (_name, current) => {
+    const state = setup();
+    state.deps.messages.findMaterialSource = vi.fn(async () => ({ message: current, conversation }));
+    expect((await acquireInactiveWhatsAppText(signed(payload()), state.deps)).status).toBe("blocked");
+    state.noAcquisition();
+  });
+
+  it.each([
+    ["closed conversation", { ...conversation, status: "closed" as const, endedAt: now }],
+    ["other phone", { ...conversation, phoneNumber: "5511999999999" }],
+    ["other connection", { ...conversation, whatsappConnectionId: 3 }],
+    ["lost connection", { ...conversation, whatsappConnectionId: null }],
+    ["conversation started after persisted current row", { ...conversation, startedAt: now }],
+    ["conversation created after persisted current row", { ...conversation, createdAt: now }],
+    ["foreign conversation owner", { ...conversation, userId: 8 }],
+  ] as const)("rejects %s even with current row and valid signature", async (_name, candidate) => {
+    const state = setup();
+    state.deps.messages.findMaterialSource = vi.fn(async () => ({ message: row(), conversation: candidate }));
+    expect(await acquireInactiveWhatsAppText(signed(payload()), state.deps)).toEqual({ status: "blocked", reason: "turn_conflict" });
+    state.noAcquisition();
+  });
+  it("fails closed if connection is revoked while prior/current reads were in progress", async () => {
+    const state = setup();
+    state.deps.connections.findMaterialActiveConnections = vi.fn()
+      .mockResolvedValueOnce([connection]).mockResolvedValueOnce([connection]).mockResolvedValueOnce([]);
+    const result = await acquireInactiveWhatsAppText(signed(payload()), state.deps);
+    expect(result).toEqual({ status: "blocked", reason: "acquisition_unavailable" });
+    expect(state.deps.messages.findMaterialPreviousMessages).toHaveBeenCalledTimes(1);
+    expect(state.deps.contextReader.readSource).not.toHaveBeenCalled();
+    expect(state.deps.lexicon.load).not.toHaveBeenCalled();
+    expect(state.transport.observedRequests()).toHaveLength(0);
+    expect(state.deps.knowledge.readLocal).not.toHaveBeenCalled();
+  });
+
+  it("fails closed if current row changes during prior read", async () => {
+    const state = setup();
+    state.deps.messages.findMaterialSource = vi.fn()
+      .mockResolvedValueOnce({ message: row(), conversation })
+      .mockResolvedValueOnce({ message: row(), conversation })
+      .mockResolvedValueOnce({ message: row({ processedAt: now }), conversation });
+    expect(await acquireInactiveWhatsAppText(signed(payload()), state.deps)).toEqual({ status: "blocked", reason: "acquisition_unavailable" });
+    expect(state.deps.messages.findMaterialPreviousMessages).toHaveBeenCalledTimes(1);
+    expect(state.deps.contextReader.readSource).not.toHaveBeenCalled();
+    expect(state.transport.observedRequests()).toHaveLength(0);
+    expect(state.deps.knowledge.readLocal).not.toHaveBeenCalled();
+  });
+
+  it.each(["revoked", "processed"] as const)("prepared port revalidates %s authority before any context or execution", async mode => {
+    const state = setup();
+    const originalConnectionRead = state.deps.connections.findMaterialActiveConnections;
+    const originalSourceRead = state.deps.messages.findMaterialSource;
+    let stale = false;
+    state.deps.connections.findMaterialActiveConnections = vi.fn(async value =>
+      stale && mode === "revoked" ? [] : originalConnectionRead(value));
+    state.deps.messages.findMaterialSource = vi.fn(async value =>
+      stale && mode === "processed" ? { message: row({ processedAt: now }), conversation } : originalSourceRead(value));
+    const admission = await prepareInactiveWhatsAppText(signed(payload()), state.deps);
+    expect(admission.status).toBe("admitted");
+    if (admission.status !== "admitted") throw Error("not admitted");
+    expect(state.deps.messages.findMaterialPreviousMessages).not.toHaveBeenCalled();
+    const scope = { ownerUserId: 7, traceId: admission.original.operation.traceId,
+      conversationRef: admission.original.operation.conversationRef!, turnRef: admission.original.operation.turnRef! };
+    expect(await admission.contextReader.readSource("previousMessage", scope, admission.now, occurredAt)).toEqual({ entries: null });
+    stale = true;
+    await expect(consumePrepared(admission, state)).rejects.toThrow("Material original source");
+    state.noAcquisition();
+  });
+
+  it("prepared port permits only one scoped consumption, even with a fresh fixture", async () => {
+    const state = setup();
+    const admission = await prepareInactiveWhatsAppText(signed(payload()), state.deps);
+    if (admission.status !== "admitted") throw Error("not admitted");
+    expect((await consumePrepared(admission, state)).decisions[0].nutrition.consumed?.calories).toBe(60);
+    const second = setup();
+    await expect(consumePrepared(admission, second)).rejects.toThrow("Material original source");
+    second.noAcquisition();
+    const fresh = setup();
+    const freshAdmission = await prepareInactiveWhatsAppText(signed(payload()), fresh.deps);
+    if (freshAdmission.status !== "admitted") throw Error("not admitted");
+    expect((await consumePrepared(freshAdmission, fresh)).decisions[0].nutrition.consumed?.calories).toBe(60);
+  });
+
+  it("does not accept a caller-mutated clock and returns a fresh Date per access", async () => {
+    const state = setup();
+    const admission = await prepareInactiveWhatsAppText(signed(payload()), state.deps);
+    if (admission.status !== "admitted") throw Error("not admitted");
+    const changedClock = admission.now;
+    changedClock.setTime(now.getTime() + 60_000);
+    expect(admission.now.getTime()).toBe(now.getTime());
+    await expect(consumePrepared(admission, state, changedClock)).rejects.toThrow("Material original source");
+    state.noAcquisition();
+  });
+
+  it("advances retention with elapsed monotonic time between preparation and consumption", async () => {
+    const state = setup();
+    state.deps.messages.findMaterialSource = vi.fn(async () => ({
+      conversation, message: row({ retentionExpiresAt: new Date(now.getTime() + 2) }),
+    }));
+    const admission = await prepareInactiveWhatsAppText(signed(payload()), state.deps);
+    if (admission.status !== "admitted") throw Error("not admitted");
+    await new Promise(resolve => setTimeout(resolve, 20));
+    await expect(consumePrepared(admission, state)).rejects.toThrow("Material original source");
+    state.noAcquisition();
+  });
+
+  it("does not use trimmed or rewritten source to establish original authority", async () => {
+    const state = setup();
+    expect(await acquireInactiveWhatsAppText(signed(payload([message({ text: { body: " " + bodyText } })])), state.deps))
+      .toEqual({ status: "blocked", reason: "turn_conflict" });
+    state.noAcquisition();
+  });
+});

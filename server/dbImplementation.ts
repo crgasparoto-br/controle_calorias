@@ -733,6 +733,7 @@ export const createUserWaterLog = waterService.createWaterLog;
 export const removeUserWaterLog = waterService.removeWaterLog;
 const whatsappRepository = createDrizzleWhatsAppRepository({
   getDb,
+  phoneVariants: getWhatsAppPhoneNumberVariants,
   onWarning: logPersistenceWarning,
 });
 const gamificationRepository = createDrizzleGamificationRepository({

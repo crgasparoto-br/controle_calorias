@@ -101,3 +101,14 @@ A fronteira `providerBoundary` deve remover `raw`, `usage.raw` e mensagens/causa
 - Cross-provider pode ser identificado por metadados de política, sem registrar o conteúdo reenviado.
 - O sink usa `logInferenceEvent` e deve falhar isoladamente. Erro do sink não pode alterar retry, fallback ou retorno funcional.
 - Testes de PR permanecem herméticos e sem credenciais. Nenhum workflow ou aprovação manual foi adicionado por #926.
+
+A preparação inativa de admissão textual WhatsApp em
+`materialAcquisitionWhatsApp.ts` exige HMAC SHA-256 dos bytes originais,
+canal, conexão ativa unívoca e correspondência literal com turno inbound
+retido, antes de enviar qualquer contexto à aquisição V2. A chave é fornecida
+apenas ao ensaio sintético; a rota ativa não é modificada nem recebe novos
+consumidores. Falta ou divergência de autoridade interrompe a cadeia, não usa
+a V1. A leitura de turnos anteriores é limitada ao dono/conversa e ao corte
+anterior, sem consulta global do dono ou gravação. A ligação futura da
+autenticação/controle de replay produtivos e da autoridade de áudio/imagem
+permanece pendente e não é substituída por hash ou fixture.
