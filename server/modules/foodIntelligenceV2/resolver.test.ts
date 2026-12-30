@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { comprehendFoodLanguage } from "./linguisticComprehension";
+import { comprehendFoodLanguage, type GovernedLexiconEntry } from "./linguisticComprehension";
 import { FOOD_CONTRACT_LIMITS } from "./contracts";
 import { buildFoodObservationFixture } from "./fixtures";
 import {
@@ -244,6 +244,92 @@ describe("#1305 Food Intelligence V2 — núcleo", () => {
       item.field === "quantity.portionId")).toBe(false);
     expect(parseFoodResolutionDecision(decision).ok).toBe(true);
   });
+
+  it.each(["text", "audio_transcript"] as const)(
+    "#1313 separa nome observado de porção vaga somente com papel nominal governado (%s)",
+    async modality => {
+      const entry: GovernedLexiconEntry = {
+        id: 810, term: "meu arroz", normalizedTerm: "meu arroz",
+        kind: "alias_surface", targetType: "food_variant", targetRef: "102",
+        locale: "pt-BR", scope: "user", userId: context.userId,
+        source: "user_confirmed", status: "active", confidence: 0.95,
+        requiresClarification: false, current: true, validFrom: null, validTo: null,
+      };
+      const cases: Array<{ rows: GovernedLexiconEntry[]; eligible: boolean }> = [
+        { rows: [entry], eligible: true },
+        { rows: [{ ...entry, scope: "global", userId: null, source: null, status: "verified" }], eligible: true },
+        { rows: [{ ...entry, userId: 999 }], eligible: false },
+        { rows: [{ ...entry, scope: "global", userId: null, source: null, status: "pending_review" }], eligible: false },
+        { rows: [], eligible: false },
+        { rows: [{ ...entry, targetType: "canonical_term", targetRef: "arroz integral" }], eligible: false },
+      ];
+      for (const { rows, eligible } of cases) {
+        const sourceRef = `synthetic:1313:regional:${modality}`;
+        const parse = (rawText: string) => comprehendFoodLanguage({
+          rawText, modality, sourceRef, ownerUserId: context.userId,
+          lexiconRevision: "test:1313:regional",
+        }, { load: async () => rows });
+        for (const rawText of ["pratao de meu arroz", "um pratão de meu arroz", "um tiquinho de meu arroz"]) {
+          const parsed = await parse(rawText);
+          expect(parsed).toHaveLength(1);
+          const [observed] = parsed;
+          expect(observed).toMatchObject({
+            rawInput: rawText, modality,
+            surfaceSpan: { sourceRef, span: { start: 0, end: rawText.length } },
+            quantityHints: { value: null, unit: null },
+          });
+          expect(observed.evidence.some(item => item.field === "quantity.value")).toBe(false);
+          expect(observed.normalizationPath.some(step => step.lexiconEntryId === entry.id)).toBe(eligible);
+          if (eligible) {
+            expect(observed.identityHints.foodName).toBe("meu arroz");
+            const literal = observed.evidence.find(item =>
+              item.field === "identity.foodName" && item.origin !== "catalog");
+            const span = literal?.anchor.span;
+            expect(literal?.anchor.sourceRef).toBe(sourceRef);
+            expect(span && rawText.slice(span.start, span.end)).toBe("meu arroz");
+            expect(observed.alternatives[0]?.identityHints.variant).toBe("102");
+          }
+          for (const knowledge of [
+            fakeStore({ kind: "miss", reason: "not_found" }),
+            fakeStore({ ...match, variantName: "Arroz", portions: [] }),
+          ]) {
+            const result = await resolveFoodObservation(observed, context, knowledge);
+            expect(result).toMatchObject({
+              nextAction: "clarify",
+              quantity: { grams: null, milliliters: null },
+              nutrition: { consumed: null, verified: false },
+            });
+            expect(knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+            expect(parseFoodResolutionDecision(result).ok).toBe(true);
+          }
+        }
+        // Preserve the legacy measured sibling parse without extending the
+        // new nominal association to a multi-part turn with unproven scope.
+        const siblings = await parse("pratao de meu arroz e 2 g de feijao");
+        expect(siblings).toHaveLength(2);
+        expect(siblings[0].quantityHints.value).toBeNull();
+        expect(siblings[0].normalizationPath.some(step => step.lexiconEntryId === entry.id)).toBe(false);
+        expect(siblings[1]).toMatchObject({
+          identityHints: { foodName: "feijao" },
+          quantityHints: { value: 2, unit: "g" },
+        });
+        const [explicit] = await parse("5 g de meu arroz");
+        expect(explicit.quantityHints).toMatchObject({ value: 5, unit: "g" });
+        for (const rawText of [
+          "não pratão de meu arroz", "pratão de meu arroz ou feijão",
+          "2 a 3 g de meu arroz", "pratão de meu arroz sem leite",
+          "pratao meu arroz", "pratão de meu arroz integral",
+          "pratão de meu arroz, sem leite", "pratão de meu arroz e sem leite",
+          "não comi feijão e um pratão de meu arroz", "não comi um pratão de meu arroz",
+          "não comi, um pratão de meu arroz",
+        ]) {
+          const parsed = await parse(rawText);
+          expect(parsed.some(item =>
+            item.normalizationPath.some(step => step.lexiconEntryId === entry.id)), rawText).toBe(false);
+        }
+      }
+    },
+  );
 
   it.each(["text", "audio_transcript"] as const)(
     "não mede o 'tiquinho' histórico, mas mantém gramas explícitas na mesma via (%s)",

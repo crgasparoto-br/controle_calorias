@@ -285,7 +285,7 @@ function stagePendingIncrement(
 
 function buildObservation(
   request: LinguisticRequest, segment: Segment, index: number, governedUnits: readonly GovernedUnitAlias[] = [],
-  preciseSourceEvidence = false, expectedConflictingUnitName?: Span,
+  preciseSourceEvidence = false, expectedConflictingUnitName?: Span, expectedUncertainServingName?: Span,
 ): FoodObservation {
   const locale = request.locale === undefined || request.locale === null
     ? { requested: null, effective: DEFAULT_FOOD_LOCALE, status: "defaulted" as const }
@@ -294,13 +294,19 @@ function buildObservation(
       : { requested: request.locale, effective: null, status: "unsupported" as const };
   const supported = locale.status !== "unsupported";
   const foodSegment = foodOnlySpan(request.rawText, segment);
-  const sourceSpans: FoodQuantitySourceSpans | undefined = preciseSourceEvidence ? {} : undefined;
+  const sourceSpans: FoodQuantitySourceSpans | undefined = preciseSourceEvidence || expectedUncertainServingName ? {} : undefined;
   const quantity = supported ? readQuantity(foodSegment.text, governedUnits, false, sourceSpans) : null;
   const candidateName = sourceSpans?.nameAfterConflictingUnit;
   const conflictingName = expectedConflictingUnitName && candidateName &&
     foodSegment.start + candidateName.start === expectedConflictingUnitName.start &&
     foodSegment.start + candidateName.end === expectedConflictingUnitName.end ? candidateName : undefined;
-  const name = conflictingName ? foodSegment.text.slice(conflictingName.start, conflictingName.end) :
+  const candidateServingName = sourceSpans?.nameAfterUncertainServing;
+  const servingName = expectedUncertainServingName && candidateServingName &&
+    foodSegment.start + candidateServingName.start === expectedUncertainServingName.start &&
+    foodSegment.start + candidateServingName.end === expectedUncertainServingName.end
+    ? candidateServingName : undefined;
+  const literalName = conflictingName ?? servingName;
+  const name = literalName ? foodSegment.text.slice(literalName.start, literalName.end) :
     supported ? (quantity?.name ?? foodSegment.text).trim() : "";
   const observed = emptyIdentity();
   // A-019: commas coalesced with a qualifier are surface punctuation,
@@ -344,7 +350,7 @@ function buildObservation(
   if (name && !qualifierOnly) evidence.push({
     evidenceId: "ev-name-" + index, field: "identity.foodName",
     origin, value: name, unit: null, confidence: sourceConfidence, verified: false,
-    anchor: lexicalAnchor(conflictingName ?? sourceSpans?.name), sourceId: null,
+    anchor: lexicalAnchor(literalName ?? sourceSpans?.name), sourceId: null,
   });
   if (qualifierOnly) {
     // Anchor every asserted attribute to its own UTF-16 bytes. Do not emit a
@@ -677,9 +683,34 @@ export async function comprehendFoodLanguage(
     let observation = buildObservation(request, part, i, units, material !== undefined);
     // Governed exact aliases (including personal confirmed aliases) take
     // precedence over a lossy morphological interpretation of their surface.
-    const exactChoice = selectLexicon(
+    let exactChoice = selectLexicon(
       entries, observation.identityHints.foodName ?? "", request.ownerUserId, now,
     );
+    // Ordinary language observations only. Do not extend the R3/R4
+    // material grammar or weaken an exact whole-surface lexical assertion.
+    // A syntactic serving boundary is not proof of a food role. Require the
+    // same existing, owner-valid unique nominal-role proof for the raw suffix.
+    // The ordinary splitter does not establish cross-part negation or
+    // qualifier ownership. Until that proof exists, the new association is
+    // eligible only for one complete trimmed turn, not a fragment extracted
+    // from a multi-part turn or from command/meal framing.
+    if (!material && parsedParts.length === 1 &&
+        !exactChoice.selected && !exactChoice.competing.length &&
+        observation.quantityHints.value === null && observation.quantityHints.unit === null) {
+      const food = foodOnlySpan(request.rawText, part);
+      const completeTurn = food.start === request.rawText.length - request.rawText.trimStart().length &&
+        food.end === request.rawText.trimEnd().length &&
+        food.text === request.rawText.slice(food.start, food.end);
+      const spans: FoodQuantitySourceSpans = {};
+      if (completeTurn) readQuantity(food.text, units, false, spans);
+      const candidate = spans.nameAfterUncertainServing;
+      if (candidate && hasGovernedNominalRole(entries,
+        food.text.slice(candidate.start, candidate.end), request.ownerUserId, now)) {
+        const expected = { start: food.start + candidate.start, end: food.start + candidate.end };
+        observation = buildObservation(request, part, i, units, false, undefined, expected);
+        exactChoice = selectLexicon(entries, observation.identityHints.foodName ?? "", request.ownerUserId, now);
+      }
+    }
     let conflictingUnitPending = false;
     if (material && segmentSyntax) {
       const previous = results.at(-1);
