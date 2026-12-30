@@ -1558,7 +1558,7 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
       JSON.stringify({ status: result.status, reason: result.reason ?? null, probe });
     const eventBase = Math.floor(Date.now() / 1000) * 1000 - 4000;
     const body = "120 g de pera";
-    const dispatches: unknown[][] = [];
+    const dispatches: unknown[][] = [], audioDispatches: unknown[][] = [];
     const legacyBefore = controls.processMealInput.mock.calls.length;
     const makePayload = (phone: string, id: string, text: string, occurredAtMs: number) => {
       const rawBody = Buffer.from(JSON.stringify({
@@ -1569,7 +1569,8 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
       return { rawBody, signature: "sha256=" + createHmac("sha256", key).update(rawBody).digest("hex"), messageId: id };
     };
     const run = async (input: ReturnType<typeof makePayload>, token: string, beforeExecution?: () => Promise<void>,
-      throughHttp = false) => {
+      throughHttp = false, syntheticAudio?: import("./modules/whatsapp/verifiedTextIngress").SyntheticAudioAsset,
+      transcript: string = body) => {
       const service = createMessageLifecycleService({ conversationRepository: messages, processingClaimRepository: nativeClaims,
         processingHeartbeatTimeoutMs: 30_000, processingHeartbeatIntervalMs: 120_000, ownerTokenFactory: () => token });
       const deps = {
@@ -1582,11 +1583,14 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
         record("acquisition", "entered");
         if (beforeExecution) await beforeExecution();
         const ref = "acq:" + createHash("sha256").update(JSON.stringify([
-          admitted.authenticatedOwnerUserId, admitted.original.operation.traceId, "text",
+          admitted.authenticatedOwnerUserId, admitted.original.operation.traceId,
+          admitted.original.audio ? `transcript:${admitted.original.audio.sourceRef}` : "text",
         ])).digest("hex");
         const transport = createMaterialSyntheticTransport({
-          selectors: { AI_MEAL_TEXT_PROVIDER: "openai", AI_MEAL_TEXT_MODEL: "gpt-4.1-mini" },
-          reports: [JSON.stringify({ textualOccurrences: [{ sourceRef: ref, span: { start: 0, end: body.length } }],
+          selectors: { AI_MEAL_TEXT_PROVIDER: "openai", AI_MEAL_TEXT_MODEL: "gpt-4.1-mini",
+            ...(syntheticAudio ? { AI_TRANSCRIPTION_PROVIDER: "openai" as const, AI_TRANSCRIPTION_MODEL: "whisper-1" } : {}) },
+          ...(syntheticAudio ? { transcripts: [transcript] } : {}),
+          reports: [JSON.stringify({ textualOccurrences: [{ sourceRef: ref, span: { start: 0, end: transcript.length } }],
             ocrBlocks: [], visualObservations: [] })],
         });
         try {
@@ -1606,7 +1610,7 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
         } catch (error) {
           record("acquisition", failureCode(error));
           throw error;
-        } finally { dispatches.push(transport.observedRequests()); }
+        } finally { dispatches.push(transport.observedRequests()); audioDispatches.push(transport.observedAudioRequests()); }
       };
       const direct = () => withMessageLifecycleService(service, () => withInactiveVerifiedWhatsAppText(input, deps, lifecycle, consume));
       if (!throughHttp) return direct();
@@ -1620,7 +1624,7 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
         inactiveVerifiedIngress: ingress,
         async handle(req, res) {
           outcomes.push(await withMessageLifecycleService(service, () =>
-            withInactiveVerifiedWhatsAppPost({ ingress, request: req }, deps, lifecycle, consume)));
+            withInactiveVerifiedWhatsAppPost({ ingress, request: req, ...(syntheticAudio ? { syntheticAudio } : {}) }, deps, lifecycle, consume)));
           res.status(204).end();
         },
       });
@@ -1735,6 +1739,88 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
       expect((await read(secondId))[0].sanitizedText).toBe(body);
       const [legacyRows] = await sql.execute<RowDataPacket[]>("SELECT whatsappConnectionId FROM whatsappConversations WHERE id=?", [legacyConversation!.id]);
       expect(legacyRows[0].whatsappConnectionId).toBeNull();
+      expect(controls.processMealInput.mock.calls.length).toBe(legacyBefore);
+
+      // Actual signed POST -> existing native writer/claim -> R5 audio decode
+      // -> real TRANSCRIPTION and MEAL_TEXT executors with local data-only
+      // transports. These opaque fixture bytes prove byte transport, not an
+      // audio container, acoustic validity or ASR recognition accuracy.
+      const audioOwner = await seed();
+      const bytes = Buffer.from("public synthetic audio bytes");
+      const asset = { mediaId: "synthetic-fixture-media", mimeType: "audio/ogg; codecs=opus", bytes };
+      const signedAudio = (id: string, descriptor: Record<string, unknown>, phone = audioOwner.phoneNumber,
+        time = eventBase) => {
+        const rawBody = Buffer.from(JSON.stringify({ object: "whatsapp_business_account",
+          entry: [{ changes: [{ field: "messages", value: { metadata: { phone_number_id: channel },
+            messages: [{ id, from: phone, timestamp: String(time / 1000), type: "audio", audio: descriptor }] } }] }] }));
+        return { rawBody, signature: "sha256=" + createHmac("sha256", key).update(rawBody).digest("hex"), messageId: id };
+      };
+      const descriptor = { id: asset.mediaId, mime_type: asset.mimeType,
+        sha256: createHash("sha256").update(bytes).digest("base64"), voice: true };
+      const audioId = audioOwner.messageId + ".r5-audio";
+      const valid = signedAudio(audioId, descriptor);
+      const invalidCases = [
+        { payload: signedAudio(audioId, { ...descriptor, sha256: createHash("sha256").update(bytes).digest("hex") }), asset },
+        { payload: signedAudio(audioId, { ...descriptor, sha256: undefined }), asset },
+        { payload: valid, asset: { ...asset, bytes: Buffer.from("changed synthetic bytes") } },
+        { payload: valid, asset: { ...asset, mediaId: "different-media" } },
+        { payload: valid, asset: { ...asset, mimeType: "audio/mpeg" } },
+        { payload: signedAudio(audioId, descriptor, audioOwner.phoneNumber, eventBase - 8 * 86400_000), asset },
+      ];
+      for (const [index, invalid] of invalidCases.entries()) {
+        expect((await run(invalid.payload, `audio-invalid-${index}`, undefined, true, invalid.asset)).status).toBe("blocked");
+        expect(await read(audioId)).toHaveLength(0);
+        expect(audioDispatches.flat()).toHaveLength(0);
+        expect(dispatches.flat()).toHaveLength(3);
+      }
+      const audioResult = await run(valid, "audio-native", undefined, true, asset);
+      expect(audioResult.status, diagnosticMessage(audioResult)).toBe("diagnostic");
+      if (audioResult.status !== "diagnostic") throw Error("audio source unavailable");
+      expect(audioResult.result.transcription).toMatchObject({ status: "transcribed", attempted: true,
+        bytesSha256: createHash("sha256").update(bytes).digest("hex"),
+        transcriptSha256: createHash("sha256").update(body).digest("hex") });
+      expect(audioResult.result.decisions).toHaveLength(1);
+      expect(audioResult.result.decisions[0].nutrition.consumed?.calories).toBe(60);
+      expect(audioDispatches.flat()).toEqual([{ provider: "openai", model: "whisper-1",
+        mimeType: "audio/ogg", size: bytes.length, sha256: createHash("sha256").update(bytes).digest("hex") }]);
+      expect(dispatches.flat()).toHaveLength(4);
+      const audioRows = await read(audioId);
+      expect(audioRows).toHaveLength(1);
+      expect(audioRows[0]).toMatchObject({ userId: audioOwner.userId, contentType: "audio",
+        rawTextStored: 0, text: null, sanitizedText: null, transcript: null, sanitizedTranscript: null,
+        captionText: null, mediaStorageKey: null, mediaMimeType: asset.mimeType, processedAt: null });
+      expect(new Date(audioRows[0].retentionExpiresAt).getTime()).toBe(eventBase + 7 * 86400_000);
+      // No durable media descriptor exists: all redeliveries (including a
+      // newly constructed lifecycle) and conflicting account are refused.
+      expect((await run(valid, "audio-retry", undefined, true, asset)).status).toBe("blocked");
+      expect((await run(signedAudio(audioId, descriptor, foreign.phoneNumber), "audio-foreign", undefined, true, asset)).status).toBe("blocked");
+      expect(await read(audioId)).toEqual(audioRows);
+      expect(audioDispatches.flat()).toHaveLength(1);
+      expect(dispatches.flat()).toHaveLength(4);
+      const failureId = audioOwner.messageId + ".r5-audio-unavailable";
+      const failed = await run(signedAudio(failureId, descriptor), "audio-failed", undefined, true, asset, "");
+      expect(failed.status, diagnosticMessage(failed)).toBe("diagnostic");
+      if (failed.status !== "diagnostic") throw Error("missing unavailable audio result");
+      expect(failed.result.status).toBe("source_unavailable");
+      expect(failed.result.decisions).toHaveLength(0);
+      expect(audioDispatches.flat()).toHaveLength(2);
+      expect(dispatches.flat()).toHaveLength(4);
+      expect((await read(failureId))[0]).toMatchObject({ text: null, transcript: null, sanitizedTranscript: null,
+        mediaStorageKey: null, processedAt: null });
+      const [audioClaims] = await sql.execute<RowDataPacket[]>(
+        "SELECT messageId FROM whatsappMessageProcessingClaims WHERE messageId IN (?,?)",
+        [audioRows[0].id, (await read(failureId))[0].id]);
+      expect(audioClaims).toHaveLength(0);
+      const lostId = audioOwner.messageId + ".r5-audio-lost";
+      const lost = await run(signedAudio(lostId, descriptor), "audio-owner-lost", async () => {
+        const row = (await read(lostId))[0];
+        await sql.execute("UPDATE whatsappMessageProcessingClaims SET ownerToken=? WHERE messageId=?",
+          ["synthetic-new-owner", row.id]);
+      }, true, asset);
+      expect(lost.status).toBe("blocked");
+      expect(audioDispatches.flat()).toHaveLength(2);
+      expect(dispatches.flat()).toHaveLength(4);
+      expect((await read(lostId))[0].processedAt).toBeNull();
       expect(controls.processMealInput.mock.calls.length).toBe(legacyBefore);
     } finally {
       transactionSpy.mockRestore();

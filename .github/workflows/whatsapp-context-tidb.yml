@@ -142,10 +142,34 @@ jobs:
       - name: Run registration details restart regression
         run: pnpm exec tsx scripts/test-whatsapp-registration-details-restart-tidb.ts
 
+      # Original reports from the two existing Vitest invocations, for
+      # independent native read-only review. Not a certified handoff or a
+      # replacement for the existing gate/its exit status.
+      - name: Prepare native Vitest evidence directory
+        id: vitest_evidence
+        run: |
+          directory="$(mktemp -d "$RUNNER_TEMP/whatsapp-vitest-original.XXXXXX")"
+          printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
+
       - name: Run webhook processing-owner crash/restart regression
+        id: vitest_ownership
         env:
           WHATSAPP_RESTART_TIDB_REGRESSION: "1"
-        run: pnpm exec vitest run server/whatsappPersistentContextWebhook.restartOwnership.tidb.test.ts --reporter=verbose
+          VITEST_EVIDENCE_DIR: ${{ steps.vitest_evidence.outputs.directory }}
+        run: |
+          set -euo pipefail
+          directory="$VITEST_EVIDENCE_DIR/ownership"
+          mkdir "$directory"
+          set +e
+          pnpm exec vitest run server/whatsappPersistentContextWebhook.restartOwnership.tidb.test.ts \
+            --reporter=verbose --reporter=junit --reporter=json \
+            --outputFile.junit="$directory/junit.xml" --outputFile.json="$directory/runner.json" \
+            2>&1 | tee "$directory/vitest.log"
+          statuses=("${PIPESTATUS[@]}")
+          set -e
+          printf 'runner_exit=%s\ntee_exit=%s\n' "${statuses[0]}" "${statuses[1]}" > "$directory/exit.txt"
+          if (( statuses[0] != 0 )); then exit "${statuses[0]}"; fi
+          exit "${statuses[1]}"
 
       - name: Run quick edit meal update regression
         id: quick_edit_regression
@@ -167,9 +191,15 @@ jobs:
           exit 1
 
       - name: Run persistent context regression
+        id: vitest_context
         env:
           DATABASE_URL: ""
+          VITEST_EVIDENCE_DIR: ${{ steps.vitest_evidence.outputs.directory }}
         run: |
+          set -euo pipefail
+          directory="$VITEST_EVIDENCE_DIR/context"
+          mkdir "$directory"
+          set +e
           pnpm exec vitest run \
             server/whatsappPersistentContextWebhook.test.ts \
             server/whatsappImageIdempotencyWebhook.failure.test.ts \
@@ -184,7 +214,105 @@ jobs:
             server/modules/whatsapp/messageLifecycle.processingClaim.test.ts \
             server/modules/whatsapp/messageDeduplicationCache.test.ts \
             server/modules/whatsapp/webhookMediaPipeline.test.ts \
-            server/repositories/whatsappConversationMessageEnrichmentRepository.test.ts
+            server/repositories/whatsappConversationMessageEnrichmentRepository.test.ts \
+            --reporter=verbose --reporter=junit --reporter=json \
+            --outputFile.junit="$directory/junit.xml" --outputFile.json="$directory/runner.json" \
+            2>&1 | tee "$directory/vitest.log"
+          statuses=("${PIPESTATUS[@]}")
+          set -e
+          printf 'runner_exit=%s\ntee_exit=%s\n' "${statuses[0]}" "${statuses[1]}" > "$directory/exit.txt"
+          if (( statuses[0] != 0 )); then exit "${statuses[0]}"; fi
+          exit "${statuses[1]}"
+
+      - name: Record original Vitest evidence inventory
+        id: vitest_inventory
+        if: always() && steps.vitest_evidence.outcome == 'success'
+        env:
+          VITEST_EVIDENCE_DIR: ${{ steps.vitest_evidence.outputs.directory }}
+          PR_NUMBER: ${{ github.event.pull_request.number || '' }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha || '' }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          OWNERSHIP_OUTCOME: ${{ steps.vitest_ownership.outcome }}
+          CONTEXT_OUTCOME: ${{ steps.vitest_context.outcome }}
+        run: |
+          node --input-type=module <<'NODE'
+          import { createHash } from "node:crypto";
+          import { execFileSync } from "node:child_process";
+          import { appendFileSync, lstatSync, readFileSync, writeFileSync } from "node:fs";
+          import { join } from "node:path";
+
+          const env = process.env;
+          const git = (...args) => execFileSync("git", args, { encoding: "utf8" }).trim();
+          const digest = bytes => createHash("sha256").update(bytes).digest("hex");
+          const root = env.VITEST_EVIDENCE_DIR;
+          if (!lstatSync(root).isDirectory()) throw new Error("Invalid evidence directory");
+          let safeUpload = true;
+          const inspect = path => {
+            try { return lstatSync(path); }
+            catch (error) { if (error.code === "ENOENT") return null; throw error; }
+          };
+          const checkout = git("rev-parse", "HEAD");
+          const stages = [
+            { directory: "ownership", step: "Run webhook processing-owner crash/restart regression", outcome: env.OWNERSHIP_OUTCOME },
+            { directory: "context", step: "Run persistent context regression", outcome: env.CONTEXT_OUTCOME },
+          ].map(stage => {
+            const files = {};
+            const directory = inspect(join(root, stage.directory));
+            if (directory && !directory.isDirectory()) safeUpload = false;
+            for (const name of ["junit.xml", "runner.json", "vitest.log", "exit.txt"]) {
+              const path = join(root, stage.directory, name);
+              const entry = directory?.isDirectory() ? inspect(path) : null;
+              if (entry && (!entry.isFile() || entry.nlink !== 1)) safeUpload = false;
+              if (!entry?.isFile() || entry.nlink !== 1) { files[name] = null; continue; }
+              const bytes = readFileSync(path);
+              files[name] = { bytes: bytes.length, sha256: digest(bytes) };
+            }
+            const exits = files["exit.txt"] ? readFileSync(join(root, stage.directory, "exit.txt"), "utf8") : "";
+            const match = /^runner_exit=(\d+)\ntee_exit=(\d+)\n$/.exec(exits);
+            return { ...stage, runnerExit: match ? Number(match[1]) : null,
+              teeExit: match ? Number(match[2]) : null, files };
+          });
+          const complete = safeUpload && checkout === env.PR_HEAD_SHA && stages.every(stage =>
+            stage.outcome === "success" && stage.runnerExit === 0 && stage.teeExit === 0 &&
+              Object.values(stage.files).every(file => file && file.bytes > 0));
+          const manifest = {
+            purpose: "native-original-vitest-evidence-not-certification",
+            repository: env.GITHUB_REPOSITORY, pullRequest: env.PR_NUMBER || null,
+            base: env.PR_BASE_SHA || null, head: env.PR_HEAD_SHA, checkout,
+            tree: git("rev-parse", "HEAD^{tree}"),
+            checkoutParents: git("show", "-s", "--format=%P", "HEAD").split(" ").filter(Boolean),
+            event: env.GITHUB_EVENT_NAME, eventSha: env.GITHUB_SHA,
+            workflow: env.GITHUB_WORKFLOW, workflowRef: env.GITHUB_WORKFLOW_REF,
+            workflowSha: env.GITHUB_WORKFLOW_SHA, workflowBlob: git("rev-parse", "HEAD:.github/workflows/whatsapp-context-tidb.yml"),
+            run: env.GITHUB_RUN_ID, attempt: env.GITHUB_RUN_ATTEMPT, job: env.GITHUB_JOB,
+            runnerRoot: process.cwd(), node: process.version,
+            vitest: execFileSync("node", ["-p", "require('vitest/package.json').version"], { encoding: "utf8" }).trim(),
+            stages, complete,
+          };
+          const bytes = Buffer.from(JSON.stringify(manifest, null, 2) + "\n");
+          writeFileSync(join(root, "collection.json"), bytes, { flag: "wx" });
+          console.log("Original Vitest evidence collection SHA-256: " + digest(bytes));
+          appendFileSync(env.GITHUB_OUTPUT, "safe_upload=" + safeUpload + "\n");
+          if (!complete) process.exitCode = 1;
+          NODE
+
+      - name: Upload original Vitest evidence
+        if: always() && steps.vitest_inventory.outputs.safe_upload == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: whatsapp-context-vitest-original-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.vitest_evidence.outputs.directory }}/collection.json
+            ${{ steps.vitest_evidence.outputs.directory }}/ownership/junit.xml
+            ${{ steps.vitest_evidence.outputs.directory }}/ownership/runner.json
+            ${{ steps.vitest_evidence.outputs.directory }}/ownership/vitest.log
+            ${{ steps.vitest_evidence.outputs.directory }}/ownership/exit.txt
+            ${{ steps.vitest_evidence.outputs.directory }}/context/junit.xml
+            ${{ steps.vitest_evidence.outputs.directory }}/context/runner.json
+            ${{ steps.vitest_evidence.outputs.directory }}/context/vitest.log
+            ${{ steps.vitest_evidence.outputs.directory }}/context/exit.txt
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Show TiDB logs on failure
         if: failure()

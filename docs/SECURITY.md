@@ -137,6 +137,13 @@ hierarquia ou autoridade incompatíveis não chegam ao repositório/extrator.
 O handler padrão não usa a captura, não é um novo endpoint e não ativa Meta/V2.
 A composição prova somente o recorte técnico H06, sem unicidade durável após
 liberação de claim, continuidade de operação ou aceite A3.
+No experimento de áudio do mesmo POST, o SHA-256 Base64 documentado pela Meta
+vincula o descritor assinado aos bytes sintéticos locais, sem URL ou download.
+O grant/claim nativo exige conexão, dono, turno e retenção; persiste apenas
+uma linha nova com metadados mínimos e expiração de media_reference, sem áudio,
+texto, transcrição, ID de mídia, digest ou chave de armazenamento. Reentrega
+ou restart não pode reconstituir a prova efêmera, sendo recusado. A propriedade
+é revalidada no executor e não autoriza provider real, telemetria ou efeitos.
 
 A preparação Web de texto, áudio, imagem inline ou conjuntos autorizados (#1308) reutiliza a própria procedure protegida
 `nutrition.meals.processDraft` em composição isolada, sem registrar um endpoint

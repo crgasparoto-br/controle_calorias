@@ -1,4 +1,4 @@
-/** Inactive WhatsApp textual admission. No public route, secret/config lookup,
+/** Inactive WhatsApp material admission. No public route, secret/config lookup,
  * V1 or media retrieval. Exact signed bytes are required before
  * repository reads, which establish current owner and persisted turn scope.
  * Supplies only the original-source and context ports; execution remains in
@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import { bindVerifiedSourceReader, consumeVerifiedSourceBinding, invalidateVerifiedInboundOrigin,
   verifySignedWhatsAppText, verifyCapturedWhatsAppText, type SignedTextIngressInput,
-  type InactiveVerifiedHttpIngress } from "../whatsapp/verifiedTextIngress";
+  type InactiveVerifiedHttpIngress, type SyntheticAudioAsset } from "../whatsapp/verifiedTextIngress";
 import type { WhatsAppMaterialConnectionRepository } from "../../repositories/whatsappRepository";
 import type { WhatsAppMaterialSourceRepository, WhatsAppVerifiedMaterialSourceRepository, WhatsAppConversationMessageRecord } from "../../repositories/whatsappConversationRepository";
 import { digestOriginalMaterialTurn, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
@@ -27,7 +27,9 @@ type Dependencies = {
   policy: Policy;
 };
 type Input = SignedTextIngressInput;
-type HttpInput = { ingress: InactiveVerifiedHttpIngress; request: IncomingMessage };
+type HttpInput = { ingress: InactiveVerifiedHttpIngress; request: IncomingMessage;
+  /** Bounded local fixture bytes only, never a media downloader or URL. */
+  syntheticAudio?: SyntheticAudioAsset };
 type NativeIngress = { mode: "direct"; input: Input } | { mode: "http"; input: HttpInput };
 type Blocked = { status: "blocked"; reason: "invalid_ingress" | "media_authority_unavailable" | "connection_unavailable" |
     "turn_unavailable" | "turn_conflict" | "already_processed" | "claim_unavailable" | "claim_inflight" };
@@ -85,7 +87,7 @@ async function verifyInactiveWhatsAppIngress(incoming: NativeIngress, deps: Depe
     maximumTextLength: FOOD_CONTRACT_LIMITS.rawText, findConnections,
   };
   const verified = incoming.mode === "direct" ? await verifySignedWhatsAppText(incoming.input, verification) :
-    await verifyCapturedWhatsAppText(incoming.input.ingress, incoming.input.request, verification);
+    await verifyCapturedWhatsAppText(incoming.input.ingress, incoming.input.request, verification, incoming.input.syntheticAudio);
   if (verified.status === "blocked") return verified;
   return { status: "verified" as const, snapshot: Object.freeze({ ...verified.snapshot,
     effectiveTimeZone, revisions, findConnections, findOriginal, findPrevious, readContext }) };
@@ -98,13 +100,20 @@ type ClaimedOrigin = {
 };
 
 async function prepareVerifiedWhatsAppText(verified: VerifiedIngress, at: number, claim?: ClaimedOrigin): Promise<Result> {
-  const { currentAt, channel, messageId, phone, occurredAt, text, active, ownerUserId, connectionId,
+  const { currentAt, channel, messageId, phone, occurredAt, text, audio, active, ownerUserId, connectionId,
     effectiveTimeZone, revisions, findConnections, readContext } = verified;
   const findOriginal = claim?.findOriginal ?? verified.findOriginal;
   const findPrevious = claim?.findPrevious ?? verified.findPrevious;
   // The new lane holds the original only in the signed in-memory authority.
   // Its durable readback is a sanitized projection, never reconstructed raw.
-  const retained = claim ? retainedSanitizedProjection : retainedText;
+  const audioRow = (row: WhatsAppConversationMessageRecord) => Boolean(audio && claim &&
+    row.direction === "inbound" && row.channel === "whatsapp" && row.contentType === "audio" &&
+    row.mediaMimeType === audio.inline.mimeType && row.mediaStorageKey === null &&
+    row.rawTextStored === false && row.text === null && row.sanitizedText === null &&
+    row.transcript === null && row.sanitizedTranscript === null && row.captionText === null);
+  const retained = audio ? (row: WhatsAppConversationMessageRecord, now: number) => audioRow(row) &&
+    safeId(row.privacyPolicyVersion, 32) && row.retentionExpiresAt instanceof Date && row.retentionExpiresAt.getTime() > now :
+    claim ? retainedSanitizedProjection : retainedText;
   let record: Awaited<ReturnType<WhatsAppMaterialSourceRepository["findMaterialSource"]>>;
   try { record = structuredClone(await findOriginal({ ownerUserId, externalMessageId: messageId, phoneNumber: phone, at: new Date(at) })); }
   catch { return fail("turn_unavailable"); }
@@ -117,12 +126,12 @@ async function prepareVerifiedWhatsAppText(verified: VerifiedIngress, at: number
       current.userId !== ownerUserId || !positive(conversation.id) || !positive(current.id) ||
       current.conversationId !== conversation.id || current.externalMessageId !== messageId ||
       current.idempotencyKey !== `whatsapp:inbound:${messageId}` ||
-      !textOnlyRow(current) || !exactTime(current, occurredAt) || !validAt(current.createdAt, at) ||
+      !(audio ? audioRow(current) : textOnlyRow(current)) || !exactTime(current, occurredAt) || !validAt(current.createdAt, at) ||
       !validAt(conversation.startedAt, current.createdAt.getTime()) || !validAt(conversation.createdAt, current.createdAt.getTime()) ||
       !validAt(conversation.lastActivityAt, at) || current.createdAt.getTime() < occurredAt) return fail("turn_conflict");
   if (current.processedAt !== null) return fail("already_processed");
   if (!retained(current, at)) return fail("turn_unavailable");
-  if ((claim ? current.sanitizedText : current.text) !== text) return fail("turn_conflict");
+  if (!audio && (claim ? current.sanitizedText : current.text) !== text) return fail("turn_conflict");
 
   // Provider event time and persistence time are different clocks. A first
   // provider message can precede creation of the conversation row.
@@ -152,7 +161,8 @@ async function prepareVerifiedWhatsAppText(verified: VerifiedIngress, at: number
     conversationRef, turnRef, effectiveTimeZone, revisions, mealOperation: null,
   });
   if (!operation.success) return fail("turn_unavailable");
-  const original = { operation: operation.data, occurredAtUtc: new Date(occurredAt).toISOString(), text };
+  const original = { operation: operation.data, occurredAtUtc: new Date(occurredAt).toISOString(),
+    ...(audio ? { audio: { ...audio, transcript: null } } : { text: text! }) };
   const digest = digestOriginalMaterialTurn(original);
   const expectedScope = Object.freeze({ ownerUserId, conversationRef, turnRef, traceId: operation.data.traceId });
   const sameScope = (scope: typeof expectedScope) => scope.ownerUserId === expectedScope.ownerUserId &&
@@ -219,7 +229,7 @@ export async function prepareInactiveWhatsAppText(input: Input, deps: Dependenci
   return prepareVerifiedWhatsAppText(verified.snapshot, verified.snapshot.at);
 }
 
-/** Inactive native lifecycle composition. A signed, verified text event may
+/** Inactive native lifecycle composition. A signed, verified event may
  * create its source row through the existing lifecycle, acquire the existing
  * persistent ownership fence and release the dry-run claim. The caller invokes
  * the canonical acquireMaterialTurn inside that scope; this module does not
@@ -259,7 +269,7 @@ async function withVerifiedNativeIngress<T>(
     let handle: Awaited<ReturnType<NativeLifecycle["beginVerifiedInboundMessage"]>>;
     try { handle = await begin(source.grant); }
     catch { return fail("turn_unavailable"); }
-    if (!handle || !positive(handle.messageId) || !positive(handle.conversationId)) return fail("turn_unavailable");
+    if (!handle || !positive(handle.messageId) || !positive(handle.conversationId) || source.audio && !handle.wasNewInsert) return fail("turn_unavailable");
     let decision: Awaited<ReturnType<NativeLifecycle["claimVerifiedMessageForProcessingState"]>>;
     try { decision = await claim(handle, new Date(source.currentAt())); }
     catch { return fail("claim_unavailable"); }
@@ -272,7 +282,7 @@ async function withVerifiedNativeIngress<T>(
       messageId: handle.messageId, conversationId: handle.conversationId, ensure: () => ensure(handle),
       findOriginal: (query: Parameters<ClaimedOrigin["findOriginal"]>[0]) =>
         verifiedRead({ ...query, messageId: handle!.messageId, connectionId: source.connectionId,
-          signedText: source.text, occurredAtMs: source.occurredAt }),
+          signedText: source.text, ...(source.audio ? { audioMimeType: source.audio.inline.mimeType } : {}), occurredAtMs: source.occurredAt }),
       findPrevious: (query: Parameters<ClaimedOrigin["findPrevious"]>[0]) =>
         verifiedPrevious({ ...query, connectionId: source.connectionId, phoneNumber: source.phone }),
     });
