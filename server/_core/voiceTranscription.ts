@@ -140,7 +140,7 @@ function extractBase64Payload(value: string): ExtractedBase64Payload {
   };
 }
 
-function decodeBase64Strict(rawPayload: string): Buffer | null {
+export function decodeBase64Strict(rawPayload: string): Buffer | null {
   if (rawPayload === "") return Buffer.alloc(0);
   if (/\s/u.test(rawPayload) || !/^[A-Za-z0-9+/]*={0,2}$/u.test(rawPayload)) {
     return null;

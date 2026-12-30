@@ -13,6 +13,7 @@ type NativeWebBinding = Readonly<{
   contextReader: MaterialContextReader;
   /** Derived from the original admitted source, not the public marker on a grant. */
   admitsInlineAudio: boolean;
+  admitsInlineImage: boolean;
 }>;
 const nativeReaders = new WeakMap<object, NativeWebBinding>();
 export function nativeWebBindingForReader(reader: object) {
@@ -34,8 +35,12 @@ export function prepareInactiveNativeWebAudio(grant: NativeWebDraftGrant, deps: 
   return prepareInactiveNativeWebSource(grant, deps, "audio");
 }
 
+export function prepareInactiveNativeWebImage(grant: NativeWebDraftGrant, deps: NativeWebDependencies): AdmittedMaterialTurn {
+  return prepareInactiveNativeWebSource(grant, deps, "image");
+}
+
 function prepareInactiveNativeWebSource(grant: NativeWebDraftGrant, deps: NativeWebDependencies,
-  modality: "text" | "audio"): AdmittedMaterialTurn {
+  modality: "text" | "audio" | "image"): AdmittedMaterialTurn {
   const native = readNativeWebDraftGrant(grant);
   if (!native || native.modality !== modality) throw new TypeError("Native Web draft source unavailable");
   const { ownerUserId, requestRef, receivedAtMs, timeZone } = native;
@@ -49,8 +54,9 @@ function prepareInactiveNativeWebSource(grant: NativeWebDraftGrant, deps: Native
     revisions: structuredClone(deps.revisions), mealOperation: null,
   });
   const original = sourceTurnSchema.parse({ operation, occurredAtUtc: at,
-    ...(native.modality === "text" ? { text: native.text } :
-      { audio: { sourceRef: `${traceId}:audio`, transcript: null, inline: native.audio } }),
+    ...(native.modality === "text" ? { text: native.text } : native.modality === "audio" ?
+      { audio: { sourceRef: `${traceId}:audio`, transcript: null, inline: native.audio } } :
+      { image: { sourceRef: `${traceId}:image`, inline: native.image } }),
   });
   const sha256 = digestOriginalMaterialTurn(original);
   const sameScope = (offered: MaterialContextScope) =>
@@ -88,7 +94,8 @@ function prepareInactiveNativeWebSource(grant: NativeWebDraftGrant, deps: Native
   });
   assertActive();
   nativeReaders.set(sourceReader, Object.freeze({ grant, contextReader,
-    admitsInlineAudio: original.audio?.inline !== undefined }));
+    admitsInlineAudio: original.audio?.inline !== undefined,
+    admitsInlineImage: original.image?.inline !== undefined }));
   return Object.freeze({ status: "admitted", original: structuredClone(original),
     authenticatedOwnerUserId: ownerUserId, sourceReader, contextReader,
     get now() { return new Date(receivedAtMs); } });

@@ -1,4 +1,5 @@
 import sharp from "sharp";
+import { z } from "zod";
 import { detectCgroupMemoryLimitBytes } from "../../_core/runtimeResourceDiagnostics";
 
 const MIB = 1024 * 1024;
@@ -25,11 +26,14 @@ if (sharpRuntimeBudget) {
 // Typical WhatsApp phone photos (including 12 MP captures) remain supported;
 // oversized uploads fail closed and are answered by the webhook fallback.
 const MAX_INPUT_PIXELS = 16_000_000;
-const NORMALIZABLE_MIME_TYPES = new Set([
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-]);
+// Media-format authority is the technical codec's actual output format,
+// not a separate membership list and encoding decision.
+const imageAnalysisFormatSchema = z.enum(["jpeg", "png", "webp"]);
+function imageAnalysisFormat(mimeType: string) {
+  const parsed = imageAnalysisFormatSchema.safeParse(
+    mimeType.startsWith("image/") ? mimeType.slice("image/".length) : null);
+  return parsed.success ? parsed.data : null;
+}
 
 type NormalizedImageForAnalysis = {
   buffer: Buffer;
@@ -49,7 +53,7 @@ export async function assertImageWithinAnalysisBudget(
   mimeType: string
 ): Promise<void> {
   const normalizedMimeType = normalizeMimeType(mimeType);
-  if (!NORMALIZABLE_MIME_TYPES.has(normalizedMimeType)) return;
+  if (!imageAnalysisFormat(normalizedMimeType)) return;
 
   try {
     await sharp(buffer, {
@@ -73,7 +77,8 @@ export async function normalizeImageForAnalysis(
   mimeType: string
 ): Promise<NormalizedImageForAnalysis> {
   const normalizedMimeType = normalizeMimeType(mimeType);
-  if (!NORMALIZABLE_MIME_TYPES.has(normalizedMimeType)) {
+  const format = imageAnalysisFormat(normalizedMimeType);
+  if (format === null) {
     return { buffer, mimeType, normalized: false };
   }
 
@@ -83,13 +88,7 @@ export async function normalizeImageForAnalysis(
       limitInputPixels: MAX_INPUT_PIXELS,
     })
       .rotate()
-      .toFormat(
-        normalizedMimeType === "image/png"
-          ? "png"
-          : normalizedMimeType === "image/webp"
-            ? "webp"
-            : "jpeg"
-      )
+      .toFormat(format)
       .toBuffer({ resolveWithObject: true });
 
     return {
@@ -109,3 +108,59 @@ export async function normalizeImageForAnalysis(
 }
 
 export type { NormalizedImageForAnalysis };
+
+/** APNG animation is not reliably exposed as pages by sharp's PNG
+ * metadata. Walk the bounded PNG container before decoding; the actual
+ * pixel/CRC/codec validation still belongs to sharp. */
+function isStaticPngContainer(buffer: Buffer): boolean {
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  if (buffer.length < signature.length || !buffer.subarray(0, 8).equals(signature)) return false;
+  let offset = 8, chunks = 0, seenHeader = false, seenPalette = false, seenData = false, dataEnded = false;
+  while (offset < buffer.length) {
+    // Each chunk has length, four-byte type, data and CRC. Bound the work
+    // even for an input with thousands of zero-length auxiliary chunks.
+    if (++chunks > 10_000 || buffer.length - offset < 12) return false;
+    const length = buffer.readUInt32BE(offset);
+    if (length > buffer.length - offset - 12) return false;
+    const type = buffer.toString("ascii", offset + 4, offset + 8);
+    if (!/^[A-Za-z]{4}$/u.test(type) ||
+        buffer.subarray(offset + 4, offset + 8).some(byte => byte > 127)) return false;
+    const next = offset + 12 + length;
+    if (!seenHeader) {
+      if (type !== "IHDR" || length !== 13) return false;
+      seenHeader = true;
+    } else if (type === "IHDR" || type === "acTL" || type === "fcTL" || type === "fdAT") {
+      return false;
+    } else if (type === "PLTE") {
+      if (seenPalette || seenData) return false;
+      seenPalette = true;
+    } else if (type === "IDAT") {
+      if (dataEnded) return false;
+      seenData = true;
+    } else if (type === "IEND") {
+      return seenData && length === 0 && next === buffer.length;
+    } else if (seenData) {
+      dataEnded = true;
+    }
+    offset = next;
+  }
+  return false;
+}
+
+/** Strict, inactive native admission: a decoded image must actually match
+ * the declared MIME and fit the same bounded analysis codec. The existing
+ * lenient WhatsApp fallback is not admissible in this lane. */
+export async function normalizeVerifiedInlineImage(buffer: Buffer, mimeType: string): Promise<NormalizedImageForAnalysis> {
+  const format = imageAnalysisFormat(mimeType);
+  if (format === null || buffer.length === 0 ||
+      format === "png" && !isStaticPngContainer(buffer))
+    throw new Error("invalid_inline_image");
+  const metadata = await sharp(buffer, { failOn: "error", limitInputPixels: MAX_INPUT_PIXELS }).metadata();
+  if (metadata.format !== format ||
+      !metadata.width || !metadata.height || (metadata.pages ?? 1) !== 1)
+    throw new Error("invalid_inline_image");
+  const normalized = await normalizeImageForAnalysis(buffer, mimeType);
+  if (!normalized.normalized || normalized.mimeType !== mimeType)
+    throw new Error("invalid_inline_image");
+  return normalized;
+}

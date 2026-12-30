@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import express from "express";
+import sharp from "sharp";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { COOKIE_NAME } from "@shared/const";
@@ -14,10 +15,12 @@ import { createProcessDraftProcedure } from "../../nutritionRouter";
 import { createMemoryLocalUser, purgeMemoryLocalUser } from "../../repositories/localAuthMemoryStore";
 import { createProcessMealDraftHandler, type NativeWebDraftGrant } from "../meals/processDraftHandler";
 import { acquireMaterialTurn } from "./materialAcquisition";
-import { nativeWebBindingForReader, prepareInactiveNativeWebAudio, prepareInactiveNativeWebText } from "./materialAcquisitionWeb";
+import { nativeWebBindingForReader, prepareInactiveNativeWebAudio, prepareInactiveNativeWebImage, prepareInactiveNativeWebText } from "./materialAcquisitionWeb";
 import { createMaterialSyntheticTransport } from "./materialAcquisitionSyntheticTransport";
 import { digestOriginalMaterialTurn, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
 import type { FoodKnowledgeStore } from "./knowledgeRead";
+import { parseFoodMultisourceMaterialObservationBatch } from "./schemas";
+import { normalizeImageForAnalysis } from "../whatsapp/imageAnalysisNormalization";
 
 const sentinels = vi.hoisted(() => {
   const denied = () => { throw Error("Inactive native Web operation must not reach effects or V1"); };
@@ -74,6 +77,18 @@ function fixture() {
   function prepareAudio(grant: NativeWebDraftGrant) {
     return prepareInactiveNativeWebAudio(grant, { revisions, contextReader: context });
   }
+  function prepareImage(grant: NativeWebDraftGrant) {
+    return prepareInactiveNativeWebImage(grant, { revisions, contextReader: context });
+  }
+  function imageDependencies(admission: AdmittedMaterialTurn, report: unknown = empty) {
+    const transport = createMaterialSyntheticTransport({
+      selectors: { AI_MEAL_VISION_PROVIDER: "gemini", AI_MEAL_VISION_MODEL: "gemini-2.5-flash" },
+      provisionalMiss: true, reports: [JSON.stringify(report)],
+    });
+    transports.push(transport);
+    return { sourceReader: admission.sourceReader, contextReader: admission.contextReader,
+      now: admission.now, lexicon: lexical, knowledge, syntheticTransport: transport.handle };
+  }
   function dependencies(admission: AdmittedMaterialTurn, report: "exact" | "empty" = "exact",
     transcript?: string, enableTranscription = true, provisionalMiss = false) {
     // Independent test input: the current utterance's single declared whole
@@ -106,7 +121,8 @@ function fixture() {
     expect(transports.flatMap(value => value.observedRequests())).toHaveLength(0);
     expect(transports.flatMap(value => value.observedAudioRequests())).toHaveLength(0);
   }
-  return { context, lexical, knowledge, prepare, prepareAudio, dependencies, transports, noAcquisition };
+  return { context, lexical, knowledge, prepare, prepareAudio, prepareImage, imageDependencies,
+    dependencies, transports, noAcquisition };
 }
 
 async function withNativeRoute<T, R>(consume: (grant: NativeWebDraftGrant) => Promise<T>, run: (
@@ -629,3 +645,242 @@ describe("inactive native Web inline audio through authenticated boundary and R5
   });
 });
 
+
+// A small, locally drawn public icon, decoded through the real image
+// codec. The external visual report is a fixture, not recognition accuracy.
+async function syntheticPng() {
+  const icon = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="white"/><path d="M32 14 C18 14 23 28 13 38 C3 59 61 59 51 38 C41 28 46 14 32 14" fill="green"/><path d="M32 15 L38 6" stroke="brown" stroke-width="3"/></svg>');
+  return sharp(icon).png().toBuffer();
+}
+// Construct actual two-frame public image containers, with independently
+// authored pixel frames and valid chunk CRCs; the real codec reads them.
+function fixturePngChunk(type: string, data: Buffer) {
+  const body = Buffer.concat([Buffer.from(type, "ascii"), data]);
+  let crc = 0xffffffff;
+  for (const byte of body) {
+    crc ^= byte;
+    for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xedb88320 : 0);
+  }
+  const length = Buffer.alloc(4), checksum = Buffer.alloc(4);
+  length.writeUInt32BE(data.length);
+  checksum.writeUInt32BE((crc ^ 0xffffffff) >>> 0);
+  return Buffer.concat([length, body, checksum]);
+}
+function fixturePngChunks(png: Buffer) {
+  const chunks: Array<{ type: string; data: Buffer }> = [];
+  for (let offset = 8; offset < png.length;) {
+    const n = png.readUInt32BE(offset);
+    chunks.push({ type: png.toString("ascii", offset + 4, offset + 8), data: png.subarray(offset + 8, offset + 8 + n) });
+    offset += 12 + n;
+  }
+  return chunks;
+}
+async function syntheticApng() {
+  const makeFrame = (background: string) => sharp({ create: { width: 2, height: 2, channels: 3, background } }).png().toBuffer();
+  const a = await makeFrame("black"), b = await makeFrame("white");
+  const first = fixturePngChunks(a), second = fixturePngChunks(b);
+  const control = Buffer.alloc(8); control.writeUInt32BE(2);
+  const frameControl = (sequence: number) => {
+    const bytes = Buffer.alloc(26);
+    bytes.writeUInt32BE(sequence); bytes.writeUInt32BE(2, 4); bytes.writeUInt32BE(2, 8);
+    bytes.writeUInt16BE(1, 20); bytes.writeUInt16BE(10, 22);
+    return fixturePngChunk("fcTL", bytes);
+  };
+  const seq = Buffer.alloc(4); seq.writeUInt32BE(2);
+  return Buffer.concat([a.subarray(0, 8),
+    fixturePngChunk("IHDR", first[0].data), fixturePngChunk("acTL", control), frameControl(0),
+    ...first.filter(item => item.type === "IDAT").map(item => fixturePngChunk("IDAT", item.data)),
+    frameControl(1), fixturePngChunk("fdAT", Buffer.concat([seq, ...second.filter(item => item.type === "IDAT").map(item => item.data)])),
+    fixturePngChunk("IEND", Buffer.alloc(0))]);
+}
+async function syntheticAnimatedWebp() {
+  // GIF89a, 1x1 global black/white palette, two distinct one-pixel frames.
+  const gif = Buffer.from([71,73,70,56,57,97,1,0,1,0,128,0,0,0,0,0,255,255,255,
+    33,249,4,0,10,0,0,0,44,0,0,0,0,1,0,1,0,0,2,2,68,1,0,
+    33,249,4,0,10,0,0,0,44,0,0,0,0,1,0,1,0,0,2,2,76,1,0,59]);
+  expect((await sharp(gif, { animated: true }).metadata()).pages).toBe(2);
+  const webp = await sharp(gif, { animated: true }).webp({ lossless: true }).toBuffer();
+  expect((await sharp(webp, { animated: true }).metadata()).pages).toBe(2);
+  return webp;
+}
+async function syntheticCorruptPixelPng() {
+  const valid = await syntheticPng(), chunks = fixturePngChunks(valid);
+  // Structurally valid PNG envelope/CRC, invalid compressed pixel stream.
+  const corrupted = Buffer.concat([valid.subarray(0, 8),
+    fixturePngChunk("IHDR", chunks[0].data),
+    fixturePngChunk("IDAT", Buffer.from([0])),
+    fixturePngChunk("IEND", Buffer.alloc(0))]);
+  expect(await sharp(corrupted).metadata()).toMatchObject({ format: "png" });
+  expect((await normalizeImageForAnalysis(corrupted, "image/png")).normalized).toBe(false);
+  return corrupted;
+}
+const imageRegion = { x: 0.1, y: 0.1, width: 0.8, height: 0.8 };
+async function imageFixture() {
+  const bytes = await syntheticPng();
+  return { bytes, input: { base64: bytes.toString("base64"), mimeType: "image/png", fileName: "synthetic.png" } };
+}
+describe("inactive native Web image-only acquisition, actual H03 extraction boundary", () => {
+  it.each([false, true])("valid authenticated PNG reaches MEAL_VISION once; report visual=%s", async visual => {
+    const account = await syntheticUser("image-report-" + visual), state = fixture();
+    const { bytes, input } = await imageFixture();
+    if (visual) input.base64 = "data:image/png;base64," + input.base64;
+    const report = visual ? { ...empty, visualObservations: [{ name: "pera", region: imageRegion, count: null }] } : empty;
+    await withNativeRoute(async grant => {
+      const admitted = state.prepareImage(grant);
+      expect(admitted.original.image?.inline).toEqual(input);
+      expect(admitted.original.image?.analysisDataUrl).toBeUndefined();
+      const result = await acquireMaterialTurn(admitted.original, account.user.id, state.imageDependencies(admitted, report));
+      expect(result.acquisition).toEqual({ capability: "MEAL_VISION", attempted: true });
+      expect(result.imagePreparation).toMatchObject({ status: "normalized",
+        originalSha256: digestOriginalMaterialTurn(admitted.original),
+        bytesSha256: createHash("sha256").update(bytes).digest("hex"), mimeType: input.mimeType });
+      expect(result.transcription).toBeUndefined();
+      const source = result.sourceContext.sources[0];
+      expect(result.sourceContext.sources).toHaveLength(1);
+      expect(source).toMatchObject({ origin: "vision", rawText: null, status: visual ? "available" : "unavailable" });
+      expect(result.imagePreparation?.sourceRef).toBe(source.sourceRef);
+      expect(result.observations).toHaveLength(1);
+      const row = result.observations[0];
+      expect(row.surfaceSpan).toEqual({ sourceRef: source.sourceRef, span: null, region: visual ? imageRegion : null });
+      expect(row.quantityHints.value).toBeNull();
+      expect(row.materialClaims).toEqual([]);
+      expect(parseFoodMultisourceMaterialObservationBatch(result.observations, result.sourceContext).ok).toBe(true);
+      if (visual) {
+        expect(result.status).toBe("prepared");
+        expect(row.identityHints.foodName).toBe("pera");
+        expect(row.evidence).toHaveLength(1);
+        expect(row.evidence[0]).toMatchObject({ field: "identity.foodName", value: "pera",
+          origin: "vision", verified: false, sourceId: null, anchor: row.surfaceSpan });
+        expect(result.decisions).toHaveLength(1);
+        expect(result.decisions[0]).toMatchObject({ materialState: "held", observationIds: [row.observationId],
+          nutrition: { consumed: null }, quantity: { grams: null } });
+      } else {
+        expect(result.status).toBe("empty_acquisition");
+        expect(row.identityHints.foodName).toBeNull();
+        expect(result.decisions).toEqual([]);
+      }
+      const calls = state.transports[0].observedRequests();
+      expect(calls).toHaveLength(1);
+      const content = (calls[0].request.input as { content: { type: string; image_url?: string; text?: string }[] }[])[0].content;
+      const images = content.filter(part => part.type === "input_image");
+      expect(images).toHaveLength(1);
+      const url = images[0].image_url;
+      expect(url?.startsWith("data:image/png;base64,")).toBe(true);
+      const normalized = Buffer.from(url!.slice("data:image/png;base64,".length), "base64");
+      expect(result.imagePreparation?.normalizedSha256).toBe(createHash("sha256").update(normalized).digest("hex"));
+      expect(await sharp(normalized).metadata()).toMatchObject({ width: 64, height: 64, format: "png" });
+      expect(content[0].text).not.toContain(input.base64);
+      await expect(acquireMaterialTurn(admitted.original, account.user.id, state.imageDependencies(admitted, report))).rejects.toThrow();
+      return { status: result.status };
+    }, async request => {
+      const response = await request({ image: input }, account.token);
+      expect(response.status).toBe(200);
+      expect(response.body.result.data.json.status).toBe(visual ? "prepared" : "empty_acquisition");
+    });
+    expect(state.transports.flatMap(value => value.observedRequests())).toHaveLength(1);
+    expect(state.transports.flatMap(value => value.observedAudioRequests())).toHaveLength(0);
+    expect(state.transports[0].observedProvisionalCalls()).toBe(0);
+    expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+    expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+    expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+  });
+
+  it.each(["invalid-base64", "mime-mismatch", "unsupported-mime", "malformed-image", "pixel-limit",
+    "animated-png", "animated-webp", "png-trailing", "normalization-fallback"] as const)(
+    "rejects %s before MEAL_VISION without fallback", async mode => {
+      const account = await syntheticUser("image-invalid-" + mode), state = fixture();
+      const { input } = await imageFixture();
+      const invalid = { ...input };
+      if (mode === "invalid-base64") invalid.base64 = "%%";
+      if (mode === "mime-mismatch") invalid.mimeType = "image/jpeg";
+      if (mode === "unsupported-mime") invalid.mimeType = "image/gif";
+      if (mode === "malformed-image") invalid.base64 = Buffer.from("not an image").toString("base64");
+      if (mode === "pixel-limit") invalid.base64 = (await sharp({ create: { width: 4001, height: 4000,
+        channels: 3, background: "black" } }).png({ compressionLevel: 9 }).toBuffer()).toString("base64");
+      if (mode === "animated-png") {
+        const apng = await syntheticApng();
+        // A real image decoder can still treat the APNG as an ordinary PNG.
+        expect(await sharp(apng).metadata()).toMatchObject({ format: "png", width: 2, height: 2 });
+        invalid.base64 = apng.toString("base64");
+      }
+      if (mode === "animated-webp") {
+        invalid.mimeType = "image/webp";
+        invalid.base64 = (await syntheticAnimatedWebp()).toString("base64");
+      }
+      if (mode === "png-trailing") invalid.base64 = Buffer.concat([Buffer.from(input.base64, "base64"),
+        Buffer.from([0])]).toString("base64");
+      if (mode === "normalization-fallback") invalid.base64 = (await syntheticCorruptPixelPng()).toString("base64");
+      // The real fixture crosses the protected HTTP/JSON boundary before
+      // the pixel-limit check; avoid a false-positive body-size rejection.
+      expect(invalid.base64.length).toBeLessThan(95_000);
+      await withNativeRoute(async grant => {
+        const admission = state.prepareImage(grant);
+        const result = await acquireMaterialTurn(admission.original, account.user.id, state.imageDependencies(admission));
+        expect(result.status).toBe("invalid_acquisition");
+        expect(result.imagePreparation).toMatchObject({ status: "invalid_input", normalizedSha256: null });
+        expect(result.acquisition).toEqual({ capability: null, attempted: false });
+        expect(result.sourceContext.sources[0]).toMatchObject({ origin: "vision", status: "unavailable", rawText: null });
+        expect(result.decisions).toEqual([]);
+        return { status: result.status };
+      }, async request => {
+        const response = await request({ image: invalid }, account.token);
+        expect(response.status).toBe(200);
+        expect(response.body.result.data.json.status).toBe("invalid_acquisition");
+      });
+      expect(state.transports[0].observedRequests()).toHaveLength(0);
+      expect(state.lexical.load).not.toHaveBeenCalled();
+      expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+      expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["bytes", "mime", "filename", "event-time", "caller-normalization", "wrapped-reader", "other-owner", "scope"] as const)(
+    "rejects changed %s before context and extraction", async mode => {
+      const account = await syntheticUser("image-bind-" + mode), state = fixture();
+      const { input } = await imageFixture();
+      await withNativeRoute(async grant => {
+        const admission = state.prepareImage(grant);
+        const deps = state.imageDependencies(admission);
+        const original = structuredClone(admission.original);
+        if (!original.image?.inline) throw Error("missing original image");
+        if (mode === "bytes") original.image.inline.base64 = Buffer.from("other bytes").toString("base64");
+        if (mode === "mime") original.image.inline.mimeType = "image/jpeg";
+        if (mode === "filename") original.image.inline.fileName = "changed.png";
+        if (mode === "event-time") original.occurredAtUtc = new Date(Date.parse(original.occurredAtUtc) - 1000).toISOString();
+        if (mode === "caller-normalization") original.image.analysisDataUrl = "data:image/png;base64," + input.base64;
+        if (mode === "wrapped-reader") deps.sourceReader = { readOriginalTurn: admission.sourceReader.readOriginalTurn };
+        if (mode === "scope") original.operation.turnRef = "other-turn";
+        const owner = mode === "other-owner" ? account.user.id + 1000 : account.user.id;
+        await expect(acquireMaterialTurn(original, owner, deps)).rejects.toThrow();
+        return { status: "blocked" };
+      }, async request => {
+        expect((await request({ image: input }, account.token)).body.result.data.json.status).toBe("blocked");
+      });
+      state.noAcquisition();
+    },
+  );
+
+  it("refuses unsigned/mixed images and post-scope or forged original authority", async () => {
+    const account = await syntheticUser("image-scope"), state = fixture();
+    const { input } = await imageFixture();
+    const retained: AdmittedMaterialTurn[] = [];
+    await withNativeRoute(async grant => {
+      retained.push(state.prepareImage(grant));
+      return { status: "admitted" };
+    }, async request => {
+      expect((await request({ image: input })).status).toBeGreaterThanOrEqual(400);
+      expect((await request({ image: input, text }, account.token)).status).toBeGreaterThanOrEqual(400);
+      expect((await request({ image: input, audio }, account.token)).status).toBeGreaterThanOrEqual(400);
+      expect((await request({ image: input }, account.token)).status).toBe(200);
+    });
+    expect(retained).toHaveLength(1);
+    const admission = retained[0];
+    const original = admission.original;
+    const forged = { ...state.imageDependencies(admission), sourceReader: { readOriginalTurn: vi.fn(async () =>
+      ({ original, sha256: digestOriginalMaterialTurn(original) })) } };
+    await expect(acquireMaterialTurn(original, account.user.id, forged)).rejects.toThrow();
+    expect(forged.sourceReader.readOriginalTurn).not.toHaveBeenCalled();
+    await expect(acquireMaterialTurn(original, account.user.id, state.imageDependencies(admission))).rejects.toThrow();
+    state.noAcquisition();
+  });
+});

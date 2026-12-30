@@ -29,8 +29,12 @@ export const sourceTurnSchema = z.strictObject({
     // Previous authenticated media admission supplies a normalized inline image;
     // no upload, external URL retrieval, or byte-level OCR is done here.
     analysisDataUrl: z.string().max(12_000_000)
-      .regex(/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/u),
-  }).optional(),
+      .regex(/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/u).optional(),
+    // The native image grant instead carries the exact original submission.
+    // The analysis copy is derived after the independently bound readback.
+    inline: z.strictObject({ base64: z.string().min(1).max(12_000_000),
+      mimeType: z.string().min(1), fileName: z.string().optional() }).optional(),
+  }).refine(image => (image.analysisDataUrl !== undefined) !== (image.inline !== undefined)).optional(),
 });
 export type SourceTurn = z.infer<typeof sourceTurnSchema>;
 /** This reader is the external authenticated source boundary: it reads the

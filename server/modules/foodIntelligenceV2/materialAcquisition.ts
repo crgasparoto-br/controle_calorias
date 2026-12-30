@@ -15,7 +15,8 @@ import { resolveCapabilityConfig } from "../../_core/ai/configResolver";
 import { executeResolvedCapability, observeUnavailableResolvedCapability } from "../../_core/ai/capabilityExecutor";
 import { createDomainTextResponse } from "../../_core/ai/domainTextResponse";
 import { createDomainAudioTranscription, isUsefulTranscriptionText } from "../../_core/ai/domainAudioTranscription";
-import { prepareInlineAudioFile } from "../../_core/voiceTranscription";
+import { decodeBase64Strict, prepareInlineAudioFile } from "../../_core/voiceTranscription";
+import { normalizeVerifiedInlineImage } from "../whatsapp/imageAnalysisNormalization";
 import { AiOperationalError, parseJsonOutput } from "../../_core/ai/policyExecutor";
 import { getAiUsageGate } from "../../_core/ai/usageGate";
 import { getCurrentAiUsageScope } from "../../_core/ai/usageContext";
@@ -55,6 +56,13 @@ type NativeTranscriptionResult =
   | { text: string; evidence: NativeTranscriptionEvidence & { status: "transcribed" } }
   | { text: null; failureStatus: "invalid_acquisition"; evidence: NativeTranscriptionEvidence & { status: "invalid_input" } }
   | { text: null; failureStatus: "source_unavailable"; evidence: NativeTranscriptionEvidence & { status: "unavailable" } };
+type NativeImagePreparationEvidence = Readonly<{
+  sourceRef: string; originalSha256: string; bytesSha256: string | null;
+  normalizedSha256: string | null; mimeType: string | null; status: "invalid_input" | "normalized";
+}>;
+type NativeImagePreparationResult =
+  | { analysisDataUrl: string; evidence: NativeImagePreparationEvidence & { status: "normalized" } }
+  | { analysisDataUrl: null; evidence: NativeImagePreparationEvidence & { status: "invalid_input" } };
 export type MaterialAcquisitionResult = {
   status: AcquisitionStatus;
   envelope: FoodOperationEnvelope;
@@ -64,6 +72,8 @@ export type MaterialAcquisitionResult = {
   acquisition: { capability: "MEAL_TEXT" | "MEAL_VISION" | null; attempted: boolean };
   /** Only the native inline audio path supplies this stage evidence. */
   transcription?: NativeTranscriptionEvidence;
+  /** Only the native image grant provides this pre-extraction byte lineage. */
+  imagePreparation?: NativeImagePreparationEvidence;
 };
 
 /** Transport DTO only. A model reports locations, raw OCR and visual
@@ -243,6 +253,38 @@ async function acquireReport(capability: Capability, input: AiProviderTextReques
   }
 }
 
+/** An authenticated original image is decoded and normalized by the existing
+ * analysis codec. This stage supplies bytes, never semantic observations. */
+async function prepareNativeImage(
+  inline: NonNullable<NonNullable<SourceTurn["image"]>["inline"]>,
+  sourceRef: string, originalSha256: string, webGrant: NativeWebDraftGrant, ownerUserId: number,
+): Promise<NativeImagePreparationResult> {
+  const assertActive = () => {
+    if (!isNativeWebDraftGrantActive(webGrant, ownerUserId) || getAiUsageGate())
+      throw new TypeError("Native Web image authority lost");
+  };
+  assertActive();
+  const invalid = { sourceRef, originalSha256, bytesSha256: null, normalizedSha256: null,
+    mimeType: null, status: "invalid_input" } as const;
+  const prefix = `data:${inline.mimeType};base64,`;
+  const payload = inline.base64.startsWith(prefix) ? inline.base64.slice(prefix.length) : inline.base64;
+  const bytes = decodeBase64Strict(payload);
+  if (!bytes?.length) return { analysisDataUrl: null, evidence: invalid };
+  const inspected = { ...invalid, bytesSha256: createHash("sha256").update(bytes).digest("hex") };
+  try {
+    const normalized = await normalizeVerifiedInlineImage(bytes, inline.mimeType);
+    assertActive();
+    const analysisDataUrl = `data:${normalized.mimeType};base64,${normalized.buffer.toString("base64")}`;
+    if (analysisDataUrl.length > 12_000_000)
+      return { analysisDataUrl: null, evidence: inspected };
+    return { analysisDataUrl, evidence: { ...inspected, mimeType: normalized.mimeType,
+      normalizedSha256: createHash("sha256").update(normalized.buffer).digest("hex"), status: "normalized" } };
+  } catch {
+    assertActive();
+    return { analysisDataUrl: null, evidence: inspected };
+  }
+}
+
 /** Native inline audio is a separate governed capability from R5 extraction.
  * The data-only handle owns all factories; no provider URL or live sink. */
 async function acquireNativeInlineTranscript(
@@ -325,10 +367,16 @@ export async function acquireMaterialTurn(
   if (!webGrant && isNativeWebDraftScopeActive()) throw new TypeError("Native Web draft source reader required");
   const nativeInline = turn.audio?.inline;
   const nativeAudioAdmitted = webBinding?.admitsInlineAudio === true;
+  const nativeImage = turn.image?.inline;
+  const nativeImageAdmitted = webBinding?.admitsInlineImage === true;
   if (nativeInline && (!webGrant || !nativeAudioAdmitted))
     throw new TypeError("Native Web audio source required");
-  if (webGrant && (verifiedGrant || turn.image || webBinding?.contextReader !== deps.contextReader ||
-      (nativeAudioAdmitted ? !nativeInline || turn.text : !turn.text || turn.audio)))
+  if (nativeImage && (!webGrant || !nativeImageAdmitted))
+    throw new TypeError("Native Web image source required");
+  if (webGrant && (verifiedGrant || webBinding?.contextReader !== deps.contextReader ||
+      (nativeAudioAdmitted ? !nativeInline || turn.text || turn.image :
+        nativeImageAdmitted ? !nativeImage || turn.text || turn.audio :
+          !turn.text || turn.audio || turn.image)))
     throw new TypeError("Native Web draft source conflict");
   const assertWeb = () => {
     if (webGrant && !isNativeWebDraftGrantActive(webGrant, authenticatedOwnerUserId))
@@ -396,10 +444,13 @@ export async function acquireMaterialTurn(
   };
   const imageRef = turn.image ? ref(turn, `image:${turn.image.sourceRef}`) : null;
   let transcription: NativeTranscriptionEvidence | undefined;
+  let imagePreparation: NativeImagePreparationEvidence | undefined;
+  let analysisDataUrl = turn.image?.analysisDataUrl;
   const disposition = (status: AcquisitionStatus, capability: Capability | null, attempted: boolean,
     decisions: FoodMaterialResolutionDecision[] = []): MaterialAcquisitionResult => ({
     status, envelope, sourceContext, observations: rows, decisions, acquisition: { capability, attempted },
     ...(transcription ? { transcription } : {}),
+    ...(imagePreparation ? { imagePreparation } : {}),
   });
   const missingImage = () => {
     if (!imageRef) return;
@@ -426,6 +477,16 @@ export async function acquireMaterialTurn(
     { sourceRef: ref(turn, `transcript:${turn.audio.sourceRef}`), origin: "transcription", status: availableSourceStatus.value,
       rawText: turn.audio.transcript, ...(turn.audio.confidence !== undefined ? { transcriptionConfidence: turn.audio.confidence } : {}) } :
     { sourceRef: ref(turn, `transcript:${turn.audio.sourceRef}`), origin: "transcription", status: unavailableSourceStatus.value, rawText: null });
+  if (nativeImage && webGrant && imageRef) {
+    const prepared = await prepareNativeImage(nativeImage, imageRef, originalDigest, webGrant, authenticatedOwnerUserId);
+    assertWeb();
+    imagePreparation = prepared.evidence;
+    if (prepared.analysisDataUrl === null) {
+      missingImage();
+      return disposition("invalid_acquisition", null, false);
+    }
+    analysisDataUrl = prepared.analysisDataUrl;
+  }
   let entries: Awaited<ReturnType<LinguisticLexiconStore["load"]>>;
   try {
     entries = structuredClone(await lexicalRead({ locale: DEFAULT_FOOD_LOCALE, ownerUserId: authenticatedOwnerUserId,
@@ -516,7 +577,7 @@ export async function acquireMaterialTurn(
       suggestedMealLabel: envelope.mealOperation?.targetMeal ?? inferMealLabelByTime(occurredAt, envelope.effectiveTimeZone),
       mealOperation: envelope.mealOperation,
     }),
-  }, ...(turn.image ? [{ type: "input_image" as const, image_url: turn.image.analysisDataUrl, detail: "high" as const }] : [])];
+  }, ...(analysisDataUrl !== undefined ? [{ type: "input_image" as const, image_url: analysisDataUrl, detail: "high" as const }] : [])];
   if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
   assertWeb();
   const acquired = await acquireReport(capability, [{ role: "user", content }], dispatch.factories, dispatch.configuration,
