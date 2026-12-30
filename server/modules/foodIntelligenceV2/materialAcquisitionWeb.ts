@@ -12,6 +12,7 @@ type NativeWebBinding = Readonly<{
   grant: NativeWebDraftGrant;
   contextReader: MaterialContextReader;
   /** Derived from the original admitted source, not the public marker on a grant. */
+  admitsText: boolean;
   admitsInlineAudio: boolean;
   admitsInlineImage: boolean;
 }>;
@@ -39,10 +40,15 @@ export function prepareInactiveNativeWebImage(grant: NativeWebDraftGrant, deps: 
   return prepareInactiveNativeWebSource(grant, deps, "image");
 }
 
+export function prepareInactiveNativeWebMixed(grant: NativeWebDraftGrant, deps: NativeWebDependencies): AdmittedMaterialTurn {
+  return prepareInactiveNativeWebSource(grant, deps, "mixed");
+}
+
 function prepareInactiveNativeWebSource(grant: NativeWebDraftGrant, deps: NativeWebDependencies,
-  modality: "text" | "audio" | "image"): AdmittedMaterialTurn {
+  modality: "text" | "audio" | "image" | "mixed"): AdmittedMaterialTurn {
   const native = readNativeWebDraftGrant(grant);
-  if (!native || native.modality !== modality) throw new TypeError("Native Web draft source unavailable");
+  if (!native || (modality === "mixed" ? native.modality !== "caption" && native.modality !== "multimodal" :
+      native.modality !== modality)) throw new TypeError("Native Web draft source unavailable");
   const { ownerUserId, requestRef, receivedAtMs, timeZone } = native;
   const at = new Date(receivedAtMs).toISOString();
   const traceId = `web-material:${requestRef}`;
@@ -54,9 +60,9 @@ function prepareInactiveNativeWebSource(grant: NativeWebDraftGrant, deps: Native
     revisions: structuredClone(deps.revisions), mealOperation: null,
   });
   const original = sourceTurnSchema.parse({ operation, occurredAtUtc: at,
-    ...(native.modality === "text" ? { text: native.text } : native.modality === "audio" ?
-      { audio: { sourceRef: `${traceId}:audio`, transcript: null, inline: native.audio } } :
-      { image: { sourceRef: `${traceId}:image`, inline: native.image } }),
+    ...("text" in native ? { text: native.text } : {}),
+    ...("audio" in native ? { audio: { sourceRef: `${traceId}:audio`, transcript: null, inline: native.audio } } : {}),
+    ...("image" in native ? { image: { sourceRef: `${traceId}:image`, inline: native.image } } : {}),
   });
   const sha256 = digestOriginalMaterialTurn(original);
   const sameScope = (offered: MaterialContextScope) =>
@@ -94,6 +100,7 @@ function prepareInactiveNativeWebSource(grant: NativeWebDraftGrant, deps: Native
   });
   assertActive();
   nativeReaders.set(sourceReader, Object.freeze({ grant, contextReader,
+    admitsText: original.text !== undefined,
     admitsInlineAudio: original.audio?.inline !== undefined,
     admitsInlineImage: original.image?.inline !== undefined }));
   return Object.freeze({ status: "admitted", original: structuredClone(original),

@@ -1,5 +1,5 @@
 /** Native processDraft handoff. The registered handler remains unchanged;
- * only the isolated composition may admit a one-shot Web text, audio or image source.
+ * only the isolated composition may admit a one-shot Web original sources.
  * No caller input chooses the inactive composition or an account/turn. */
 import { randomUUID } from "node:crypto";
 import { TRPCError } from "@trpc/server";
@@ -11,14 +11,18 @@ import type { ProcessMealDraftInput } from "./schemas";
 
 type AuthenticatedContext = TrpcContext & { user: NonNullable<TrpcContext["user"]> };
 type NativeScope = NonNullable<ReturnType<typeof getCurrentAiUsageScope>>;
-export type NativeWebDraftGrant = Readonly<{ kind: "native-web-draft-text" | "native-web-draft-audio" | "native-web-draft-image" }>;
+export type NativeWebDraftGrant = Readonly<{ kind: "native-web-draft-text" | "native-web-draft-audio" | "native-web-draft-image" | "native-web-draft-caption" | "native-web-draft-multimodal" }>;
 type OriginalWebDraft = Readonly<{
   ownerUserId: number;
   requestRef: string;
   timeZone: string;
   receivedAtMs: number;
 }> & (Readonly<{ modality: "text"; text: string }> | Readonly<{ modality: "audio"; audio: Readonly<NonNullable<ProcessMealDraftInput["audio"]>> }>
-  | Readonly<{ modality: "image"; image: Readonly<NonNullable<ProcessMealDraftInput["image"]>> }>);
+  | Readonly<{ modality: "image"; image: Readonly<NonNullable<ProcessMealDraftInput["image"]>> }>
+  | Readonly<{ modality: "caption"; text: string; image: Readonly<NonNullable<ProcessMealDraftInput["image"]>> }>
+  | Readonly<{ modality: "multimodal"; text: string;
+      audio: Readonly<NonNullable<ProcessMealDraftInput["audio"]>>;
+      image: Readonly<NonNullable<ProcessMealDraftInput["image"]>> }>);
 type ActiveSource = {
   original: OriginalWebDraft;
   scope: NativeScope;
@@ -86,7 +90,7 @@ export function createProcessMealDraftHandler<Legacy, Inactive = never>(deps: {
     const ownerUserId = ctx.user.id;
     const scope = getCurrentAiUsageScope();
     // The context and scope are owned by the real protected procedure, not
-    // by a body field. Copy the exact single source before the first suspension.
+    // by a body field. Copy the exact allowed source set before the first suspension.
     const text = input.text;
     const audio = input.audio === undefined ? undefined : Object.freeze({
       base64: input.audio.base64, mimeType: input.audio.mimeType,
@@ -96,9 +100,11 @@ export function createProcessMealDraftHandler<Legacy, Inactive = never>(deps: {
       base64: input.image.base64, mimeType: input.image.mimeType,
       ...(input.image.fileName !== undefined ? { fileName: input.image.fileName } : {}),
     });
-    const source = typeof text === "string" && !!text.trim() &&
-        Buffer.from(text, "utf8").toString("utf8") === text && audio === undefined && image === undefined
-      ? { modality: "text" as const, text }
+    const source = typeof text === "string" && !!text.trim() && Buffer.from(text, "utf8").toString("utf8") === text
+      ? image !== undefined ? (audio !== undefined
+        ? { modality: "multimodal" as const, text, audio, image }
+        : { modality: "caption" as const, text, image })
+        : audio === undefined ? { modality: "text" as const, text } : null
       : text === undefined && audio !== undefined && image === undefined
         ? { modality: "audio" as const, audio }
         : text === undefined && audio === undefined && image !== undefined
@@ -123,7 +129,9 @@ export function createProcessMealDraftHandler<Legacy, Inactive = never>(deps: {
       scope === getCurrentAiUsageScope() && scope.userId === ownerUserId && scope.conversationId === null;
     if (!contextProven() || currentByScope.has(scope)) deny();
     const grant: NativeWebDraftGrant = Object.freeze({ kind: source.modality === "audio" ? "native-web-draft-audio" :
-      source.modality === "image" ? "native-web-draft-image" : "native-web-draft-text" });
+      source.modality === "image" ? "native-web-draft-image" :
+        source.modality === "caption" ? "native-web-draft-caption" :
+          source.modality === "multimodal" ? "native-web-draft-multimodal" : "native-web-draft-text" });
     const original: OriginalWebDraft = Object.freeze({ ownerUserId, requestRef, ...source, timeZone, receivedAtMs });
     sources.set(grant, { original, scope, contextProven, consumed: false, lost: false });
     currentByScope.set(scope, grant);
