@@ -14,6 +14,8 @@ import type { AiProviderFactoryMap } from "../../_core/ai/providerResolver";
 import { resolveCapabilityConfig } from "../../_core/ai/configResolver";
 import { executeResolvedCapability, observeUnavailableResolvedCapability } from "../../_core/ai/capabilityExecutor";
 import { createDomainTextResponse } from "../../_core/ai/domainTextResponse";
+import { createDomainAudioTranscription, isUsefulTranscriptionText } from "../../_core/ai/domainAudioTranscription";
+import { prepareInlineAudioFile } from "../../_core/voiceTranscription";
 import { AiOperationalError, parseJsonOutput } from "../../_core/ai/policyExecutor";
 import { getAiUsageGate } from "../../_core/ai/usageGate";
 import { getCurrentAiUsageScope } from "../../_core/ai/usageContext";
@@ -43,6 +45,16 @@ type Row = FoodMultisourceMaterialObservation;
 type Source = FoodMaterialSourceContext["sources"][number];
 type AcquisitionStatus = "prepared" | "quantity_clarification" | "source_unavailable" |
   "source_conflict" | "provider_unavailable" | "empty_acquisition" | "invalid_acquisition";
+type NativeTranscriptionEvidence = Readonly<{
+  sourceRef: string; originalSha256: string; bytesSha256: string | null; mimeType: string | null;
+  transcriptSha256: string | null; attempted: boolean; status: "invalid_input" | "unavailable" | "transcribed";
+}>;
+/** The transcription stage owns the disposition of its decoder/capability
+ * failures. Diagnostic evidence is not a downstream admission decision. */
+type NativeTranscriptionResult =
+  | { text: string; evidence: NativeTranscriptionEvidence & { status: "transcribed" } }
+  | { text: null; failureStatus: "invalid_acquisition"; evidence: NativeTranscriptionEvidence & { status: "invalid_input" } }
+  | { text: null; failureStatus: "source_unavailable"; evidence: NativeTranscriptionEvidence & { status: "unavailable" } };
 export type MaterialAcquisitionResult = {
   status: AcquisitionStatus;
   envelope: FoodOperationEnvelope;
@@ -50,6 +62,8 @@ export type MaterialAcquisitionResult = {
   observations: Row[];
   decisions: FoodMaterialResolutionDecision[];
   acquisition: { capability: "MEAL_TEXT" | "MEAL_VISION" | null; attempted: boolean };
+  /** Only the native inline audio path supplies this stage evidence. */
+  transcription?: NativeTranscriptionEvidence;
 };
 
 /** Transport DTO only. A model reports locations, raw OCR and visual
@@ -217,6 +231,53 @@ async function acquireReport(capability: Capability, input: AiProviderTextReques
   }
 }
 
+/** Native inline audio is a separate governed capability from R5 extraction.
+ * The data-only handle owns all factories; no provider URL or live sink. */
+async function acquireNativeInlineTranscript(
+  inline: NonNullable<NonNullable<SourceTurn["audio"]>["inline"]>,
+  sourceRef: string, originalSha256: string, webGrant: NativeWebDraftGrant, ownerUserId: number,
+  factories: AiProviderFactoryMap, env: NodeJS.ProcessEnv,
+): Promise<NativeTranscriptionResult> {
+  const assertActive = () => {
+    if (!isNativeWebDraftGrantActive(webGrant, ownerUserId) || getAiUsageGate())
+      throw new TypeError("Native Web audio authority lost");
+  };
+  assertActive();
+  const file = prepareInlineAudioFile({ audioBase64: inline.base64, mimeType: inline.mimeType });
+  const initial = { sourceRef, originalSha256, bytesSha256: null, mimeType: null,
+    transcriptSha256: null, attempted: false } as const;
+  if ("error" in file) return { text: null, failureStatus: "invalid_acquisition", evidence: { ...initial, status: "invalid_input" } };
+  const bytesSha256 = createHash("sha256").update(new Uint8Array(await file.arrayBuffer())).digest("hex");
+  assertActive();
+  const decoded = { ...initial, bytesSha256, mimeType: file.type };
+  const config = resolveCapabilityConfig("TRANSCRIPTION", env);
+  if (config.state !== "ready" && config.state !== "degraded")
+    return { text: null, failureStatus: "source_unavailable", evidence: { ...decoded, status: "unavailable" } };
+  let attempted = false;
+  try {
+    const result = await executeResolvedCapability(config, async attempt => {
+      assertActive();
+      attempted = true;
+      const response = await createDomainAudioTranscription(attempt.provider,
+        { file, model: attempt.model, language: "pt" }, { signal: attempt.signal });
+      assertActive();
+      return response;
+    }, { providerFactories: factories, observability: { origin: "system", flow: "voice_transcription" },
+      observabilitySink: null, validateResult: value => {
+        if (!isUsefulTranscriptionText(value.text) || value.text.length > FOOD_CONTRACT_LIMITS.rawText ||
+            Buffer.from(value.text, "utf8").toString("utf8") !== value.text)
+          throw new AiOperationalError("Invalid transcription for material source", undefined, "invalid_payload");
+      } });
+    assertActive();
+    const text = result.value.text;
+    return { text, evidence: { ...decoded, attempted, status: "transcribed",
+      transcriptSha256: createHash("sha256").update(text).digest("hex") } };
+  } catch {
+    assertActive();
+    return { text: null, failureStatus: "source_unavailable", evidence: { ...decoded, attempted, status: "unavailable" } };
+  }
+}
+
 /** Actual inactive product capability. All source and context reads are
  * adapter-owned and read-only; no code short-circuits to V1. The return is
  * a provisional R5 batch and domain decisions, never an accepted meal.
@@ -250,8 +311,13 @@ export async function acquireMaterialTurn(
   const webBinding = nativeWebBindingForReader(deps.sourceReader);
   const webGrant = webBinding?.grant ?? null;
   if (!webGrant && isNativeWebDraftScopeActive()) throw new TypeError("Native Web draft source reader required");
-  if (webGrant && (verifiedGrant || !turn.text || turn.audio || turn.image ||
-      webBinding?.contextReader !== deps.contextReader)) throw new TypeError("Native Web draft source conflict");
+  const nativeInline = turn.audio?.inline;
+  const nativeAudioAdmitted = webBinding?.admitsInlineAudio === true;
+  if (nativeInline && (!webGrant || !nativeAudioAdmitted))
+    throw new TypeError("Native Web audio source required");
+  if (webGrant && (verifiedGrant || turn.image || webBinding?.contextReader !== deps.contextReader ||
+      (nativeAudioAdmitted ? !nativeInline || turn.text : !turn.text || turn.audio)))
+    throw new TypeError("Native Web draft source conflict");
   const assertWeb = () => {
     if (webGrant && !isNativeWebDraftGrantActive(webGrant, authenticatedOwnerUserId))
       throw new TypeError("Native Web draft authority lost");
@@ -317,9 +383,11 @@ export async function acquireMaterialTurn(
     traceId: envelope.traceId, ownerUserId: authenticatedOwnerUserId, sources, associations: [], independence: [],
   };
   const imageRef = turn.image ? ref(turn, `image:${turn.image.sourceRef}`) : null;
+  let transcription: NativeTranscriptionEvidence | undefined;
   const disposition = (status: AcquisitionStatus, capability: Capability | null, attempted: boolean,
     decisions: FoodMaterialResolutionDecision[] = []): MaterialAcquisitionResult => ({
     status, envelope, sourceContext, observations: rows, decisions, acquisition: { capability, attempted },
+    ...(transcription ? { transcription } : {}),
   });
   const missingImage = () => {
     if (!imageRef) return;
@@ -328,7 +396,21 @@ export async function acquireMaterialTurn(
     rows.push(unavailableRow(source, "image", envelope.revisions.lexicon));
   };
   if (turn.text) sources.push({ sourceRef: ref(turn, "text"), origin: "text", status: availableSourceStatus.value, rawText: turn.text });
-  if (turn.audio) sources.push(turn.audio.transcript?.trim() ?
+  if (nativeInline && webGrant && turn.audio) {
+    const sourceRef = ref(turn, `transcript:${turn.audio.sourceRef}`);
+    const acquired = await acquireNativeInlineTranscript(nativeInline, sourceRef, originalDigest, webGrant,
+      authenticatedOwnerUserId, dispatch.factories, dispatch.configuration);
+    assertWeb();
+    transcription = acquired.evidence;
+    const source: Source = acquired.text === null
+      ? { sourceRef, origin: "transcription", status: unavailableSourceStatus.value, rawText: null }
+      : { sourceRef, origin: "transcription", status: availableSourceStatus.value, rawText: acquired.text };
+    sources.push(source);
+    if (acquired.text === null) {
+      rows.push(unavailableRow(source, "audio_transcript", envelope.revisions.lexicon));
+      return disposition(acquired.failureStatus, null, false);
+    }
+  } else if (turn.audio) sources.push(turn.audio.transcript?.trim() ?
     { sourceRef: ref(turn, `transcript:${turn.audio.sourceRef}`), origin: "transcription", status: availableSourceStatus.value,
       rawText: turn.audio.transcript, ...(turn.audio.confidence !== undefined ? { transcriptionConfidence: turn.audio.confidence } : {}) } :
     { sourceRef: ref(turn, `transcript:${turn.audio.sourceRef}`), origin: "transcription", status: unavailableSourceStatus.value, rawText: null });

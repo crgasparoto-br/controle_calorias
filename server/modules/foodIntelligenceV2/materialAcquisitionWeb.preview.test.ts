@@ -14,9 +14,9 @@ import { createProcessDraftProcedure } from "../../nutritionRouter";
 import { createMemoryLocalUser, purgeMemoryLocalUser } from "../../repositories/localAuthMemoryStore";
 import { createProcessMealDraftHandler, type NativeWebDraftGrant } from "../meals/processDraftHandler";
 import { acquireMaterialTurn } from "./materialAcquisition";
-import { prepareInactiveNativeWebText } from "./materialAcquisitionWeb";
+import { nativeWebBindingForReader, prepareInactiveNativeWebAudio, prepareInactiveNativeWebText } from "./materialAcquisitionWeb";
 import { createMaterialSyntheticTransport } from "./materialAcquisitionSyntheticTransport";
-import type { AdmittedMaterialTurn } from "./materialAcquisitionSource";
+import { digestOriginalMaterialTurn, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
 import type { FoodKnowledgeStore } from "./knowledgeRead";
 
 const sentinels = vi.hoisted(() => {
@@ -71,15 +71,23 @@ function fixture() {
   function prepare(grant: NativeWebDraftGrant) {
     return prepareInactiveNativeWebText(grant, { revisions, contextReader: context });
   }
-  function dependencies(admission: AdmittedMaterialTurn, report: "exact" | "empty" = "exact") {
+  function prepareAudio(grant: NativeWebDraftGrant) {
+    return prepareInactiveNativeWebAudio(grant, { revisions, contextReader: context });
+  }
+  function dependencies(admission: AdmittedMaterialTurn, report: "exact" | "empty" = "exact",
+    transcript?: string, enableTranscription = true, provisionalMiss = false) {
     // Independent test input: the current utterance's single declared whole
     // occurrence, not a parser-derived expected answer. The source ID is
     // determined by the canonical server-owned trace of this actual request.
     const sourceRef = "acq:" + createHash("sha256").update(JSON.stringify([
-      admission.authenticatedOwnerUserId, admission.original.operation.traceId, "text",
+      admission.authenticatedOwnerUserId, admission.original.operation.traceId,
+      admission.original.audio ? `transcript:${admission.original.audio.sourceRef}` : "text",
     ])).digest("hex");
     const transport = createMaterialSyntheticTransport({
-      selectors: { AI_MEAL_TEXT_PROVIDER: "openai", AI_MEAL_TEXT_MODEL: "gpt-4.1-mini" },
+      selectors: { AI_MEAL_TEXT_PROVIDER: "openai", AI_MEAL_TEXT_MODEL: "gpt-4.1-mini",
+        AI_TRANSCRIPTION_PROVIDER: "openai", AI_TRANSCRIPTION_MODEL: "whisper-1" },
+      ...(transcript !== undefined ? { transcripts: [transcript], enableTranscription } : {}),
+      ...(provisionalMiss ? { provisionalMiss: true } : {}),
       reports: [JSON.stringify(report === "exact" ? {
         ...empty, textualOccurrences: [{ sourceRef, span: { start: 0, end: text.length } }],
       } : empty)],
@@ -96,8 +104,9 @@ function fixture() {
     expect(knowledge.readLocal).not.toHaveBeenCalled();
     expect(knowledge.readPendingEvidence).not.toHaveBeenCalled();
     expect(transports.flatMap(value => value.observedRequests())).toHaveLength(0);
+    expect(transports.flatMap(value => value.observedAudioRequests())).toHaveLength(0);
   }
-  return { context, lexical, knowledge, prepare, dependencies, transports, noAcquisition };
+  return { context, lexical, knowledge, prepare, prepareAudio, dependencies, transports, noAcquisition };
 }
 
 async function withNativeRoute<T, R>(consume: (grant: NativeWebDraftGrant) => Promise<T>, run: (
@@ -359,3 +368,264 @@ describe("inactive native authenticated Web text, actual processDraft protected 
     fresh.noAcquisition();
   });
 });
+
+// A tiny locally authored PCM WAV (two zero samples). The provider response
+// is a synthetic transport fixture, not an assertion of real ASR accuracy.
+const wav = Buffer.alloc(48);
+wav.write("RIFF", 0); wav.writeUInt32LE(40, 4); wav.write("WAVEfmt ", 8);
+wav.writeUInt32LE(16, 16); wav.writeUInt16LE(1, 20); wav.writeUInt16LE(1, 22);
+wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(16000, 28);
+wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write("data", 36); wav.writeUInt32LE(4, 40);
+const audio = { base64: wav.toString("base64"), mimeType: "audio/wav", fileName: "synthetic.wav" };
+const audioDigest = createHash("sha256").update(wav).digest("hex");
+
+describe("inactive native Web inline audio through authenticated boundary and R5", () => {
+  it("binds admitted exact bytes to real transcription capability and the same material result as text", async () => {
+    const account = await syntheticUser("audio-positive"), state = fixture(), textState = fixture();
+    const outcomes: Awaited<ReturnType<typeof acquireMaterialTurn>>[] = [];
+    await withNativeRoute(async grant => {
+      const scope = getCurrentAiUsageScope();
+      expect(scope?.userId).toBe(account.user.id);
+      if (grant.kind === "native-web-draft-text") {
+        const admitted = textState.prepare(grant);
+        const binding = nativeWebBindingForReader(admitted.sourceReader);
+        expect(binding?.grant).toBe(grant);
+        expect(binding?.contextReader).toBe(admitted.contextReader);
+        expect(binding?.admitsInlineAudio).toBe(false);
+        expect(Object.isFrozen(binding)).toBe(true);
+        const result = await acquireMaterialTurn(admitted.original, account.user.id,
+          textState.dependencies(admitted, "exact", undefined, true, true));
+        outcomes.push(result);
+        expect(getCurrentAiUsageScope()).toBe(scope);
+        return { status: result.status };
+      }
+      const admitted = state.prepareAudio(grant);
+      const binding = nativeWebBindingForReader(admitted.sourceReader);
+      expect(binding?.grant).toBe(grant);
+      expect(binding?.contextReader).toBe(admitted.contextReader);
+      expect(binding?.admitsInlineAudio).toBe(true);
+      expect(Object.isFrozen(binding)).toBe(true);
+      expect(admitted.original.audio).toMatchObject({ transcript: null, inline: audio });
+      const originalSha256 = digestOriginalMaterialTurn(admitted.original);
+      const dependencies = state.dependencies(admitted, "exact", text, true, true);
+      const result = await acquireMaterialTurn(admitted.original, account.user.id, dependencies);
+      outcomes.push(result);
+      expect(result.transcription).toEqual({
+        originalSha256, bytesSha256: audioDigest, mimeType: "audio/wav",
+        sourceRef: result.sourceContext.sources[0].sourceRef, attempted: true, status: "transcribed",
+        transcriptSha256: createHash("sha256").update(text).digest("hex"),
+      });
+      expect(getCurrentAiUsageScope()).toBe(scope);
+      // A new synthetic transport does not revive a consumed source grant.
+      await expect(acquireMaterialTurn(admitted.original, account.user.id,
+        state.dependencies(admitted, "exact", text))).rejects.toThrow();
+      return { status: result.status };
+    }, async request => {
+      for (const input of [{ source: "web", audio }, { source: "web", text }]) {
+        const response = await request(input, account.token);
+        expect(response.status).toBe(200);
+        expect(response.body.result.data.json.status).toBe("prepared");
+      }
+    });
+    expect(outcomes).toHaveLength(2);
+    const [result, direct] = outcomes;
+    // Independent material oracle: exact written quantity, lexical literal
+    // and UTF-16 spans from the public utterance, not outputs of the producer.
+    // The synthetic governed match is 50 kcal/100 g; 120 g is exactly 60 kcal.
+    for (const [observed, modality, origin] of [
+      [result, "audio_transcript", "transcription"], [direct, "text", "text"],
+    ] as const) {
+      expect(observed.sourceContext.sources).toHaveLength(1);
+      const source = observed.sourceContext.sources[0];
+      expect(source).toMatchObject({ origin, rawText: text, status: "available" });
+      expect(source).not.toHaveProperty("transcriptionConfidence");
+      expect(observed.observations).toHaveLength(1);
+      const row = observed.observations[0];
+      expect(row).toMatchObject({ modality, rawInput: text,
+        identityHints: { foodName: "pera" }, quantityHints: { value: 120, unit: "g" },
+        surfaceSpan: { sourceRef: source.sourceRef, span: { start: 0, end: 13 }, region: null } });
+      const names = row.evidence.filter(e => e.field === "identity.foodName");
+      const quantities = row.evidence.filter(e => e.field === "quantity.value");
+      expect(names).toEqual([expect.objectContaining({ value: "pera", unit: null, origin,
+        confidence: null, anchor: { sourceRef: source.sourceRef, span: { start: 9, end: 13 }, region: null } })]);
+      expect(quantities).toEqual([expect.objectContaining({ value: 120, unit: "g", origin,
+        confidence: null, anchor: { sourceRef: source.sourceRef, span: { start: 0, end: 5 }, region: null } })]);
+      const raw = row.rawInput, nameSpan = names[0].anchor.span, quantitySpan = quantities[0].anchor.span;
+      if (typeof raw !== "string" || !nameSpan || !quantitySpan) throw Error("missing material anchors");
+      expect(raw.slice(nameSpan.start, nameSpan.end)).toBe("pera");
+      expect(raw.slice(quantitySpan.start, quantitySpan.end)).toBe("120 g");
+      expect(observed.acquisition).toEqual({ capability: "MEAL_TEXT", attempted: true });
+      expect(observed.decisions).toHaveLength(1);
+      expect(observed.decisions[0]).toMatchObject({ materialState: "independent",
+        identity: { variantId: 102 }, quantity: { grams: 120 },
+        nutrition: { consumed: { calories: 60 } }, scalarProof: { profile: "r4-source-exact" } });
+    }
+    expect(result.transcription?.sourceRef).toBe(result.sourceContext.sources[0].sourceRef);
+    expect(direct).not.toHaveProperty("transcription");
+    // Both local reads actually reached the same governed fixture; no
+    // persistence or provisional lookup despite a configured miss callback.
+    for (const fixtureState of [state, textState]) {
+      expect(fixtureState.knowledge.readLocal).toHaveBeenCalledTimes(1);
+      expect(fixtureState.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+      expect(fixtureState.transports[0].observedProvisionalCalls()).toBe(0);
+      expect(fixtureState.transports[0].observedRequests()).toHaveLength(1);
+    }
+    expect(state.transports[0].observedAudioRequests()).toEqual([{ provider: "openai", model: "whisper-1",
+      mimeType: audio.mimeType, size: wav.length, sha256: audioDigest }]);
+    expect(textState.transports[0].observedAudioRequests()).toHaveLength(0);
+    const request = state.transports[0].observedRequests()[0].request;
+    const content = (request.input as { content: { type: string; text: string }[] }[])[0].content;
+    const offered = JSON.parse(content[0].text);
+    expect(offered.sources).toEqual([{ sourceRef: result.transcription?.sourceRef, origin: "transcription",
+      status: "available", rawText: text }]);
+    expect(content[0].text).not.toContain(audio.base64);
+    expect(state.transports[1].observedAudioRequests()).toHaveLength(0);
+    expect(state.transports[1].observedRequests()).toHaveLength(0);
+  });
+
+  it.each([
+    { label: "invalid-base64", submitted: { ...audio, base64: "%%" }, response: text, enabled: true, attempted: false, status: "invalid_acquisition" },
+    { label: "unsupported-mime", submitted: { ...audio, mimeType: "image/png" }, response: text, enabled: true, attempted: false, status: "invalid_acquisition" },
+    { label: "url-only", submitted: { ...audio, base64: "https://example.invalid/audio.wav" }, response: text, enabled: true, attempted: false, status: "invalid_acquisition" },
+    { label: "disabled", submitted: audio, response: text, enabled: false, attempted: false, status: "source_unavailable" },
+    { label: "empty-transcript", submitted: audio, response: "", enabled: true, attempted: true, status: "source_unavailable" },
+    { label: "non-speech", submitted: audio, response: "silêncio", enabled: true, attempted: true, status: "source_unavailable" },
+    { label: "isolated-surrogate", submitted: audio, response: text + "\ud800", enabled: true, attempted: true, status: "source_unavailable" },
+  ])("H02 preparation: $label stops before meal extraction, no invented text", async scenario => {
+    const account = await syntheticUser("audio-" + scenario.label), state = fixture();
+    await withNativeRoute(async grant => {
+      const admitted = state.prepareAudio(grant);
+      const result = await acquireMaterialTurn(admitted.original, account.user.id,
+        state.dependencies(admitted, "empty", scenario.response, scenario.enabled));
+      expect(result.status).toBe(scenario.status);
+      expect(result.transcription?.status).toBe(scenario.status === "invalid_acquisition" ? "invalid_input" : "unavailable");
+      expect(result.transcription?.attempted).toBe(scenario.attempted);
+      expect(result.transcription?.transcriptSha256).toBeNull();
+      expect(result.sourceContext.sources[0]).toMatchObject({ origin: "transcription", rawText: null, status: "unavailable" });
+      expect(result.observations[0].identityHints.foodName).toBeNull();
+      expect(result.decisions).toEqual([]);
+      expect(result.acquisition).toEqual({ capability: null, attempted: false });
+      return { status: result.status };
+    }, async request => {
+      const response = await request({ audio: scenario.submitted }, account.token);
+      expect(response.status).toBe(200);
+      expect(response.body.result.data.json.status).toBe(scenario.status);
+    });
+    expect(state.transports[0].observedAudioRequests()).toHaveLength(scenario.attempted ? 1 : 0);
+    expect(state.transports[0].observedRequests()).toHaveLength(0);
+    expect(state.lexical.load).not.toHaveBeenCalled();
+    expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+    expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+  });
+
+  it("distinguishes a valid literal U+FFFD from a rejected isolated surrogate", async () => {
+    const account = await syntheticUser("audio-valid-replacement"), state = fixture();
+    const literal = text + "\ufffd";
+    await withNativeRoute(async grant => {
+      const admitted = state.prepareAudio(grant);
+      const result = await acquireMaterialTurn(admitted.original, account.user.id,
+        state.dependencies(admitted, "empty", literal));
+      expect(result.transcription).toMatchObject({ status: "transcribed", attempted: true,
+        transcriptSha256: createHash("sha256").update(literal).digest("hex") });
+      expect(result.sourceContext.sources[0].rawText).toBe(literal);
+      expect(result.decisions).toEqual([]);
+      return { status: result.status };
+    }, async request => {
+      expect((await request({ audio }, account.token)).status).toBe(200);
+    });
+    expect(state.transports[0].observedAudioRequests()).toHaveLength(1);
+    expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+  });
+
+  it("does not invent meal evidence when a derived transcript reaches an empty R5 report", async () => {
+    const account = await syntheticUser("audio-empty-r5"), state = fixture();
+    await withNativeRoute(async grant => {
+      const admitted = state.prepareAudio(grant);
+      const result = await acquireMaterialTurn(admitted.original, account.user.id,
+        state.dependencies(admitted, "empty", text));
+      expect(result.transcription?.status).toBe("transcribed");
+      expect(result.acquisition).toEqual({ capability: "MEAL_TEXT", attempted: true });
+      expect(result.status).toBe("empty_acquisition");
+      expect(result.decisions).toEqual([]);
+      return { status: result.status };
+    }, async request => {
+      const response = await request({ audio }, account.token);
+      expect(response.status).toBe(200);
+      expect(response.body.result.data.json.status).toBe("empty_acquisition");
+    });
+    expect(state.transports[0].observedAudioRequests()).toHaveLength(1);
+    expect(state.transports[0].observedRequests()).toHaveLength(1);
+    expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+    expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+  });
+
+  it("denies a usage gate introduced during native context read without executing that gate", async () => {
+    const account = await syntheticUser("audio-gate"), state = fixture();
+    const gate = vi.fn(async () => { throw Error("live gate may not run"); });
+    state.context.readSource.mockImplementation(async () => { setAiUsageGate(gate); return { entries: [] }; });
+    await withNativeRoute(async grant => {
+      const admitted = state.prepareAudio(grant);
+      try {
+        await expect(acquireMaterialTurn(admitted.original, account.user.id,
+          state.dependencies(admitted, "exact", text))).rejects.toThrow();
+        return { status: "blocked" };
+      } finally { if (getAiUsageGate() === gate) setAiUsageGate(null); }
+    }, async request => {
+      expect((await request({ audio }, account.token)).status).toBeGreaterThanOrEqual(400);
+    });
+    expect(gate).not.toHaveBeenCalled();
+    expect(state.transports[0].observedAudioRequests()).toHaveLength(0);
+    expect(state.transports[0].observedRequests()).toHaveLength(0);
+  });
+
+  it.each(["bytes", "mime", "filename", "event-time", "caller-transcript", "wrapped-reader", "other-owner"] as const)(
+    "refuses changed %s before context, transcription or R5", async mode => {
+      const account = await syntheticUser("audio-bind-" + mode), state = fixture();
+      await withNativeRoute(async grant => {
+        const admitted = state.prepareAudio(grant);
+        const deps = state.dependencies(admitted, "exact", text);
+        const original = structuredClone(admitted.original);
+        if (!original.audio?.inline) throw Error("missing original audio");
+        if (mode === "bytes") original.audio.inline.base64 = Buffer.from("other bytes").toString("base64");
+        if (mode === "mime") original.audio.inline.mimeType = "audio/mpeg";
+        if (mode === "filename") original.audio.inline.fileName = "different.wav";
+        if (mode === "event-time") original.occurredAtUtc = new Date(Date.parse(original.occurredAtUtc) - 1000).toISOString();
+        if (mode === "caller-transcript") original.audio.transcript = text;
+        if (mode === "wrapped-reader") deps.sourceReader = { readOriginalTurn: admitted.sourceReader.readOriginalTurn };
+        const owner = mode === "other-owner" ? account.user.id + 1000 : account.user.id;
+        await expect(acquireMaterialTurn(original, owner, deps)).rejects.toThrow();
+        return { status: "blocked" };
+      }, async request => {
+        expect((await request({ audio }, account.token)).body.result.data.json.status).toBe("blocked");
+      });
+      state.noAcquisition();
+    },
+  );
+
+  it("refuses unsigned audio and a forged inline reader outside native grant", async () => {
+    const account = await syntheticUser("audio-forged"), state = fixture();
+    const retainedSources: AdmittedMaterialTurn[] = [];
+    await withNativeRoute(async grant => {
+      retainedSources.push(state.prepareAudio(grant));
+      return { status: "admitted" };
+    }, async request => {
+      expect((await request({ audio })).status).toBeGreaterThanOrEqual(400);
+      expect((await request({ audio, image: { base64: "ZmFrZQ==", mimeType: "image/png" } }, account.token)).status).toBeGreaterThanOrEqual(400);
+      expect((await request({ audio, text }, account.token)).status).toBeGreaterThanOrEqual(400);
+      expect((await request({ audio }, account.token)).status).toBe(200);
+    });
+    expect(retainedSources).toHaveLength(1);
+    const retained = retainedSources[0];
+    if (!retained) throw Error("expected native source");
+    const deps = state.dependencies(retained, "exact", text);
+    const original = retained.original;
+    const forged = { ...deps, sourceReader: { readOriginalTurn: vi.fn(async () =>
+      ({ original, sha256: digestOriginalMaterialTurn(original) })) } };
+    expect(nativeWebBindingForReader(forged.sourceReader)).toBeNull();
+    await expect(acquireMaterialTurn(original, account.user.id, forged)).rejects.toThrow();
+    expect(forged.sourceReader.readOriginalTurn).not.toHaveBeenCalled();
+    await expect(acquireMaterialTurn(original, account.user.id, state.dependencies(retained, "exact", text))).rejects.toThrow();
+    state.noAcquisition();
+  });
+});
+

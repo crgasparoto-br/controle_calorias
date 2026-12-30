@@ -1,4 +1,4 @@
-/** Read-only, one-shot native Web text source admission. Canonical R5
+/** Read-only, one-shot native Web source admission. Canonical R5
  * materialAcquisition owns all execution; no upload, draft, history inference,
  * user-supplied identity or alternate resolver. */
 import { readNativeWebDraftGrant, isNativeWebDraftGrantActive,
@@ -8,20 +8,37 @@ import { foodOperationEnvelopeSchema, type FoodOperationEnvelope } from "./schem
 import { digestOriginalMaterialTurn, sourceTurnSchema, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
 import type { MaterialContextReader, MaterialContextScope } from "./materialAcquisitionContext";
 
-const nativeReaders = new WeakMap<object, { grant: NativeWebDraftGrant; contextReader: MaterialContextReader }>();
+type NativeWebBinding = Readonly<{
+  grant: NativeWebDraftGrant;
+  contextReader: MaterialContextReader;
+  /** Derived from the original admitted source, not the public marker on a grant. */
+  admitsInlineAudio: boolean;
+}>;
+const nativeReaders = new WeakMap<object, NativeWebBinding>();
 export function nativeWebBindingForReader(reader: object) {
   // Retain the marker on a retained reader after native lifetime ends.
   // It cannot downgrade into the general inactive path.
   return nativeReaders.get(reader) ?? null;
 }
 
-export function prepareInactiveNativeWebText(grant: NativeWebDraftGrant, deps: {
+type NativeWebDependencies = {
   revisions: FoodOperationEnvelope["revisions"];
   contextReader: MaterialContextReader;
-}): AdmittedMaterialTurn {
+};
+
+export function prepareInactiveNativeWebText(grant: NativeWebDraftGrant, deps: NativeWebDependencies): AdmittedMaterialTurn {
+  return prepareInactiveNativeWebSource(grant, deps, "text");
+}
+
+export function prepareInactiveNativeWebAudio(grant: NativeWebDraftGrant, deps: NativeWebDependencies): AdmittedMaterialTurn {
+  return prepareInactiveNativeWebSource(grant, deps, "audio");
+}
+
+function prepareInactiveNativeWebSource(grant: NativeWebDraftGrant, deps: NativeWebDependencies,
+  modality: "text" | "audio"): AdmittedMaterialTurn {
   const native = readNativeWebDraftGrant(grant);
-  if (!native) throw new TypeError("Native Web draft source unavailable");
-  const { ownerUserId, requestRef, receivedAtMs, timeZone, text } = native;
+  if (!native || native.modality !== modality) throw new TypeError("Native Web draft source unavailable");
+  const { ownerUserId, requestRef, receivedAtMs, timeZone } = native;
   const at = new Date(receivedAtMs).toISOString();
   const traceId = `web-material:${requestRef}`;
   const scope = Object.freeze({ ownerUserId, traceId,
@@ -31,7 +48,10 @@ export function prepareInactiveNativeWebText(grant: NativeWebDraftGrant, deps: {
     idempotencyKey: traceId, effectiveTimeZone: timeZone,
     revisions: structuredClone(deps.revisions), mealOperation: null,
   });
-  const original = sourceTurnSchema.parse({ operation, occurredAtUtc: at, text });
+  const original = sourceTurnSchema.parse({ operation, occurredAtUtc: at,
+    ...(native.modality === "text" ? { text: native.text } :
+      { audio: { sourceRef: `${traceId}:audio`, transcript: null, inline: native.audio } }),
+  });
   const sha256 = digestOriginalMaterialTurn(original);
   const sameScope = (offered: MaterialContextScope) =>
     offered.ownerUserId === scope.ownerUserId && offered.traceId === scope.traceId &&
@@ -67,7 +87,8 @@ export function prepareInactiveNativeWebText(grant: NativeWebDraftGrant, deps: {
     },
   });
   assertActive();
-  nativeReaders.set(sourceReader, Object.freeze({ grant, contextReader }));
+  nativeReaders.set(sourceReader, Object.freeze({ grant, contextReader,
+    admitsInlineAudio: original.audio?.inline !== undefined }));
   return Object.freeze({ status: "admitted", original: structuredClone(original),
     authenticatedOwnerUserId: ownerUserId, sourceReader, contextReader,
     get now() { return new Date(receivedAtMs); } });

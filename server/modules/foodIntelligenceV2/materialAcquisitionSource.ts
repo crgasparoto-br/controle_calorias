@@ -19,7 +19,11 @@ export const sourceTurnSchema = z.strictObject({
     sourceRef: ownerSourceRef,
     transcript: textInput.nullable(),
     confidence: z.number().finite().min(0).max(1).nullable().optional(),
-  }).refine(audio => audio.transcript !== null || audio.confidence == null).optional(),
+    // Inline bytes are admitted only by the native Web audio grant; derived
+    // transcription must not be supplied by its caller.
+    inline: z.strictObject({ base64: z.string().min(1), mimeType: z.string().min(1), fileName: z.string().optional() }).optional(),
+  }).refine(audio => (audio.transcript !== null || audio.confidence == null) &&
+      (!audio.inline || audio.transcript === null && audio.confidence === undefined)).optional(),
   image: z.strictObject({
     sourceRef: ownerSourceRef,
     // Previous authenticated media admission supplies a normalized inline image;
@@ -41,7 +45,7 @@ export function digestOriginalMaterialTurn(original: unknown): string {
   const checked = sourceTurnSchema.parse(original);
   // Shape-normalized property order only; no source-string rewrite, inferred
   // value, media re-encoding or confidence omission. Includes all turn IDs,
-  // original source refs, raw text/transcript, inline image and confidence.
+  // original source refs, raw text/transcript, inline audio/image and confidence.
   return createHash("sha256").update(JSON.stringify(checked)).digest("hex");
 }
 /** Verified channel adapters provide these existing acquisition ports; the
