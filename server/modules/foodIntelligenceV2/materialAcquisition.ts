@@ -28,7 +28,7 @@ import { foodOperationEnvelopeSchema, parseFoodMultisourceMaterialObservationBat
 } from "./schemas";
 import { availableSourceStatus, unavailableSourceStatus } from "./materialMultisourceSchemas";
 import { diagnoseFoodMaterialClarificationEvidence, createPinnedLinguisticReader, type LinguisticLexiconStore } from "./linguisticComprehension";
-import { isUnqualifiedSpoonUnit, readWrittenMetricPhrase } from "./linguisticSurface";
+import { isUnqualifiedSpoonUnit, readWrittenMetricPhrase, readQuantity, type FoodQuantitySourceSpans } from "./linguisticSurface";
 import { resolveFoodObservations } from "./resolver";
 import type { FoodKnowledgeStore } from "./knowledgeRead";
 import { ensureCurrentVerifiedSourceAllowed, isCurrentVerifiedSourceScopeActive } from "../../_core/effectFenceContext";
@@ -117,6 +117,18 @@ function literalAt(rawText: string, span: NonNullable<FoodAnchor["span"]>) {
   // Shared schema subsequently rejects split UTF-16 boundaries. No rematching,
   // case-fold location recovery, or scanning to find a plausible substring.
   return span.end <= rawText.length && span.start < span.end ? rawText.slice(span.start, span.end) : null;
+}
+function withheldBareSpoon(row: Row): boolean {
+  // Only the canonical producer's exact withheld source scope is examined.
+  // Its quantity grammar may justify abstention, never a new quantity/owner.
+  const span = row.surfaceSpan.span;
+  if (row.rawInput === null || !span) return false;
+  const literal = literalAt(row.rawInput, span);
+  if (literal === null) return false;
+  const evidence: FoodQuantitySourceSpans = {};
+  const quantity = readQuantity(literal, [], true, evidence);
+  return isUnqualifiedSpoonUnit(quantity.unit) && quantity.value !== null &&
+    evidence.quantity !== undefined && literalAt(literal, evidence.quantity) !== null;
 }
 function reportEvidence(row: Row, field: string, value: string | number, unit: string | null,
   origin: "vision" | "ocr", anchor: FoodAnchor) {
@@ -434,6 +446,7 @@ export async function acquireMaterialTurn(
     ownerUserId: authenticatedOwnerUserId, revision: envelope.revisions.lexicon, lexicalAtUtc,
   });
   let textualUnproven = false, textualUnavailable = false;
+  const withheldRows: Row[] = [];
   for (const source of sources) {
     if (source.origin !== "text" && source.origin !== "transcription") continue;
     const modality = source.origin === "text" ? "text" : "audio_transcript";
@@ -455,20 +468,41 @@ export async function acquireMaterialTurn(
       continue;
     }
     assertWeb();
-    const proven = produced.ok ? produced.observations : "affected" in produced ?
-      [...produced.observations, ...produced.affected.flatMap(item => item.pendingObservation ? [item.pendingObservation] : [])] : [];
+    const affected = "affected" in produced ? produced.affected : [];
+    const proven = produced.ok ? produced.observations : "observations" in produced ?
+      [...produced.observations, ...affected.flatMap(item => item.pendingObservation ? [item.pendingObservation] : [])] : [];
     if (!produced.ok) textualUnproven = true;
-    rows.push(...proven.map((row): Row => ({ ...row, schemaVersion: FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION,
-      sourceScopes: [row.surfaceSpan], associationId: null })));
-    if (!proven.length) rows.push(baseRow(source, textAnchor(source.sourceRef, source.rawText), modality, envelope.revisions.lexicon));
+    const projected = proven.map((row): Row => ({ ...row, schemaVersion: FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION,
+      sourceScopes: [row.surfaceSpan], associationId: null }));
+    // R4 may withhold a literal scope without a full pending observation
+    // (e.g. an unmeasured constituent). Keep that exact disposition even
+    // when an independent sibling is proven. Never invent a material fact.
+    const withheld = affected.filter(item => !item.pendingObservation).map((item): Row => ({
+      ...baseRow(source, item.surfaceSpan, modality, envelope.revisions.lexicon),
+      observationId: item.observationId,
+    }));
+    withheldRows.push(...withheld);
+    if (withheld.length) {
+      projected.push(...withheld);
+      projected.sort((left, right) => (left.surfaceSpan.span?.start ?? -1) - (right.surfaceSpan.span?.start ?? -1));
+    }
+    rows.push(...projected);
+    if (!projected.length) rows.push(baseRow(source, textAnchor(source.sourceRef, source.rawText), modality, envelope.revisions.lexicon));
   }
   if (textualUnavailable) {
     missingImage();
     return disposition("source_unavailable", null, false);
   }
+  // Validate the withheld scopes against the existing R5 contract before
+  // using any as an admission blocker. No permissive fallback on invalid wire.
+  if (withheldRows.length && !parseFoodMultisourceMaterialObservationBatch(rows, sourceContext).ok) {
+    missingImage();
+    return disposition("invalid_acquisition", null, false);
+  }
   // Unqualified spoon has no safe size: stop BEFORE MEAL_TEXT/MEAL_VISION,
-  // including when a valid image is present. Preserve all original fields.
-  if (rows.some(row => isUnqualifiedSpoonUnit(row.quantityHints.unit))) {
+  // including when a valid image is present. A withheld scope may have lost
+  // its quantity assertion; use the same literal grammar solely to abstain.
+  if (rows.some(row => isUnqualifiedSpoonUnit(row.quantityHints.unit)) || withheldRows.some(withheldBareSpoon)) {
     missingImage();
     return disposition("quantity_clarification", null, false);
   }

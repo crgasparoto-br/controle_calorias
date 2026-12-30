@@ -1,6 +1,9 @@
 import { describe, it, vi } from "vitest";
 import assert from "node:assert/strict";
 import { acquireMaterialTurn, digestOriginalMaterialTurn } from "./materialAcquisition";
+import { diagnoseFoodMaterialClarificationEvidence, createPinnedLinguisticReader } from "./linguisticComprehension";
+import { pairs, roles } from "./linguisticLocalIngredientPolarity.preview.fixture";
+import { readQuantity, isUnqualifiedSpoonUnit, type FoodQuantitySourceSpans } from "./linguisticSurface";
 import { createMaterialContextReader } from "./materialAcquisitionContext";
 import { recordConversationTurn, clearConversationHistory } from "../whatsapp/conversationHistory";
 import type { AiProviderTextRequest } from "../../_core/aiProvider";
@@ -365,6 +368,177 @@ describe("inactive actual R5 acquisition and canonical resolution", () => {
     assert.equal(state.calls.length, 1);
     assert(positive.decisions.every(row => row.materialState === "held"));
     assert(state.reads.length === 0);
+  });
+
+  it("preserves a canonical withheld constituent scope alongside its independent sibling in both modalities", async () => {
+    // Independent public fixture supplies the exact literal scopes. The
+    // provider answers only those authored spans, not parser-derived labels.
+    const expected = pairs[0];
+    const raw = expected.positive;
+    const withheldSpan = { start: expected.owner[0], end: expected.ingredient[1] };
+    const siblingSpan = { start: expected.sibling[0], end: expected.sibling[1] };
+    // Only the lexical roles for the affected constituent are required here.
+    // A food_variant alias for the literal sibling changes the independent
+    // hypothesis/evidence contract; exercise that same input separately below.
+    const affectedRoles = roles.filter(entry => entry.term === "Café" || entry.term === "açúcar");
+    for (const modality of ["text", "audio_transcript"] as const) {
+      const answer = (request: AiProviderTextRequest) => ({
+        ...empty(),
+        textualOccurrences: [withheldSpan, siblingSpan].map(span => ({
+          sourceRef: requestData(request).sources[0].sourceRef, span,
+        })),
+      });
+      const originalTurn = { operation, occurredAtUtc, ...(modality === "text" ? { text: raw } :
+        { audio: { sourceRef: "public-affected-audio", transcript: raw, confidence: 0.61 } }) };
+      const state = setup(answer);
+      state.deps.lexicon = { async load() { return affectedRoles; } };
+      state.enableProvisional();
+      const result = await state.run(originalTurn);
+      assert.equal(result.status, "quantity_clarification");
+      assert.deepEqual(result.acquisition, { capability: "MEAL_TEXT", attempted: true });
+      assert.equal(state.calls.length, 1);
+      assert.deepEqual(state.reads, []);
+      assert.equal(state.provisionalCalls, 0);
+      assert.deepEqual(result.decisions, []);
+      const original = result.sourceContext.sources[0];
+      assert.equal(original.rawText, raw);
+      assert.equal(result.observations.length, 2);
+      const [withheld, sibling] = result.observations;
+      const canonical = await diagnoseFoodMaterialClarificationEvidence({
+        rawText: raw, sourceRef: original.sourceRef, modality, ownerUserId: 7,
+        lexiconRevision: "lex", now: new Date(occurredAtUtc),
+        ...(modality === "audio_transcript" ? { transcriptionConfidence: 0.61 } : {}),
+      }, createPinnedLinguisticReader(affectedRoles, { ownerUserId: 7, revision: "lex", lexicalAtUtc: occurredAtUtc }));
+      assert(!canonical.ok && "affected" in canonical);
+      assert.equal(canonical.affected.length, 1);
+      assert.equal(withheld.observationId, canonical.affected[0].observationId);
+      assert.deepEqual(withheld.surfaceSpan, { sourceRef: original.sourceRef, span: withheldSpan, region: null });
+      assert.deepEqual(withheld.sourceScopes, [withheld.surfaceSpan]);
+      assert.equal(withheld.rawInput, raw);
+      assert.equal(withheld.modality, modality);
+      assert.equal(withheld.unresolvedReason, "unknown_surface");
+      assert.equal(withheld.identityHints.foodName, null);
+      assert.deepEqual([withheld.quantityHints.value, withheld.quantityHints.unit], [null, null]);
+      assert.deepEqual(withheld.evidence, []);
+      assert.deepEqual(withheld.materialClaims, []);
+      assert.equal(sibling.rawInput, raw);
+      assert.deepEqual(sibling.surfaceSpan.span, siblingSpan);
+      assert.deepEqual([sibling.quantityHints.value, sibling.quantityHints.unit], [100, "ml"]);
+      assert.deepEqual(sibling.materialClaims, []);
+      accepted(result);
+
+      // Preserve the original full-role fixture as a discriminating negative.
+      // ADR R5 forbids a producer's catalog origin as original-source evidence
+      // and alternatives lacking their own evidence; R4's S2 food_variant
+      // hypothesis for "leite" remains intact rather than being laundered.
+      const conflicting = setup(answer);
+      conflicting.deps.lexicon = { async load() { return roles; } };
+      conflicting.enableProvisional();
+      const rejected = await conflicting.run(originalTurn);
+      assert.equal(rejected.status, "invalid_acquisition");
+      assert.deepEqual(rejected.acquisition, { capability: null, attempted: false });
+      assert.deepEqual(conflicting.calls, []);
+      assert.deepEqual(conflicting.reads, []);
+      assert.equal(conflicting.provisionalCalls, 0);
+      assert.deepEqual(rejected.decisions, []);
+      assert.deepEqual(rejected.observations.map(row => [row.observationId, row.surfaceSpan]),
+        result.observations.map(row => [row.observationId, row.surfaceSpan]));
+      const [retained, lexicalSibling] = rejected.observations;
+      assert.deepEqual(retained, withheld);
+      const originalWithFullRoles = await diagnoseFoodMaterialClarificationEvidence({
+        rawText: raw, sourceRef: original.sourceRef, modality, ownerUserId: 7,
+        lexiconRevision: "lex", now: new Date(occurredAtUtc),
+        ...(modality === "audio_transcript" ? { transcriptionConfidence: 0.61 } : {}),
+      }, createPinnedLinguisticReader(roles, { ownerUserId: 7, revision: "lex", lexicalAtUtc: occurredAtUtc }));
+      assert(!originalWithFullRoles.ok && "affected" in originalWithFullRoles);
+      const lexicalR4 = originalWithFullRoles.observations[0];
+      assert.equal(lexicalSibling.observationId, lexicalR4.observationId);
+      assert.deepEqual(lexicalSibling.evidence, lexicalR4.evidence);
+      assert.deepEqual(lexicalSibling.alternatives, lexicalR4.alternatives);
+      assert(lexicalSibling.evidence.some(item => item.origin === "catalog" && item.field === "identity.foodName"));
+      assert(lexicalSibling.alternatives.some(item => item.evidenceIds.length === 0));
+      assert.equal(parseFoodMultisourceMaterialObservationBatch(rejected.observations, rejected.sourceContext).ok, false);
+    }
+  });
+
+  it("H04: a literal bare spoon in a canonical withheld scope blocks before mixed-source extraction", async () => {
+    const raw = "uma colher de arroz com açúcar; 40 g de manga";
+    const affectedSpan = { start: 0, end: 30 };
+    const siblingSpan = { start: 32, end: 45 };
+    // This public fixture's material scope is intentionally unproved; the
+    // existing producer must actually expose that exact scope, not a mock.
+    assert.equal(raw.slice(affectedSpan.start, affectedSpan.end), "uma colher de arroz com açúcar");
+    assert.equal(raw.slice(siblingSpan.start, siblingSpan.end), "40 g de manga");
+    const r4 = await diagnoseFoodMaterialClarificationEvidence({
+      rawText: raw, sourceRef: "public-withheld-spoon-proof", modality: "text", ownerUserId: 7,
+      lexiconRevision: "lex", now: new Date(occurredAtUtc),
+    }, createPinnedLinguisticReader(roles, { ownerUserId: 7, revision: "lex", lexicalAtUtc: occurredAtUtc }));
+    assert(!r4.ok && "affected" in r4);
+    assert.deepEqual(r4.affected.map(row => row.surfaceSpan.span), [affectedSpan]);
+    assert.equal(r4.affected[0].pendingObservation, undefined);
+    assert.deepEqual(r4.observations.map(row => row.surfaceSpan.span), [siblingSpan]);
+    // The actual canonical quantity grammar sees a bare spoon in this
+    // literal source scope. No quantity value is claimed by the R5 row.
+    const slots: FoodQuantitySourceSpans = {};
+    const quantity = readQuantity(raw.slice(affectedSpan.start, affectedSpan.end), [], true, slots);
+    assert(isUnqualifiedSpoonUnit(quantity.unit));
+    assert(slots.quantity);
+
+    for (const modality of ["text", "audio_transcript"] as const) {
+      const state = setup(request => ({
+        ...empty(),
+        textualOccurrences: [affectedSpan, siblingSpan].map(span => ({
+          sourceRef: requestData(request).sources[0].sourceRef, span,
+        })),
+        visualObservations: [{ name: "manga", region, count: null }],
+      }));
+      state.deps.lexicon = { async load() { return roles; } };
+      state.enableProvisional();
+      const blocked = await state.run({ operation, occurredAtUtc, image, ...(modality === "text" ? { text: raw } :
+        { audio: { sourceRef: "public-spoon-audio", transcript: raw, confidence: 0.61 } }) });
+      assert.equal(blocked.status, "quantity_clarification");
+      assert.deepEqual(blocked.acquisition, { capability: null, attempted: false });
+      assert.deepEqual(state.calls, []);
+      assert.deepEqual(state.reads, []);
+      assert.equal(state.provisionalCalls, 0);
+      assert.deepEqual(blocked.decisions, []);
+      const source = blocked.sourceContext.sources.find(item => item.rawText === raw);
+      assert(source);
+      const scalar = blocked.observations.filter(row => row.surfaceSpan.sourceRef === source.sourceRef);
+      assert.equal(scalar.length, 2);
+      const [withheld, sibling] = scalar;
+      assert.deepEqual(withheld.surfaceSpan.span, affectedSpan);
+      assert.equal(withheld.unresolvedReason, "unknown_surface");
+      assert.equal(withheld.identityHints.foodName, null);
+      assert.deepEqual([withheld.quantityHints.value, withheld.quantityHints.unit], [null, null]);
+      assert.deepEqual(withheld.evidence, []);
+      assert.deepEqual(withheld.materialClaims, []);
+      assert.deepEqual(sibling.surfaceSpan.span, siblingSpan);
+      assert.deepEqual([sibling.quantityHints.value, sibling.quantityHints.unit], [40, "g"]);
+      assert(blocked.sourceContext.sources.some(item => item.origin === "vision" && item.status === "unavailable"));
+      accepted(blocked);
+    }
+    // Same actual capability executor remains reachable with an explicit
+    // measured source. No vacuous suppression of all mixed-source requests.
+    const positive = setup(request => ({ ...textReport(request), visualObservations: [{ name: "manga", region, count: null }] }));
+    const reached = await positive.run({ operation, occurredAtUtc, image, text: "40 g de manga" });
+    assert.equal(reached.status, "prepared");
+    assert.deepEqual(reached.acquisition, { capability: "MEAL_VISION", attempted: true });
+    assert.equal(positive.calls.length, 1);
+    assert.equal(reached.observations.length, 2);
+    const scalarSource = reached.sourceContext.sources.find(item => item.origin === "text");
+    const imageSource = reached.sourceContext.sources.find(item => item.origin === "vision");
+    assert(scalarSource && imageSource);
+    assert.deepEqual(reached.observations.map(row => row.surfaceSpan), [
+      { sourceRef: scalarSource.sourceRef, span: { start: 0, end: "40 g de manga".length }, region: null },
+      { sourceRef: imageSource.sourceRef, span: null, region },
+    ]);
+    assert.equal(reached.decisions.length, 2);
+    assert.deepEqual(reached.decisions.flatMap(row => row.observationIds).sort(),
+      reached.observations.map(row => row.observationId).sort());
+    assert(reached.decisions.every(row => row.materialState === "held"));
+    assert.deepEqual(positive.reads, []);
+    accepted(reached);
   });
 
   it("OCR and visual count are source-grounded unverified reports, never consumed quantity", async () => {
