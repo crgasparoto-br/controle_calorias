@@ -7,7 +7,7 @@ import {
   whatsappConversationSummaries,
   whatsappMessageDomainLinks,
 } from "../../drizzle/schema";
-import { AI_LEARNING_PRIVACY_POLICY_VERSION, sanitizeSampleForLearning } from "../modules/aiLearningPrivacy";
+import { AI_LEARNING_PRIVACY_POLICY_VERSION, sanitizeSampleForLearning, buildAiLearningPrivacyRecord } from "../modules/aiLearningPrivacy";
 import { isConversationActive } from "../modules/whatsapp/conversationPolicy";
 import { bindVerifiedInboundOrigin, consumeVerifiedInboundOrigin, invalidateVerifiedInboundOrigin, type VerifiedInboundOriginGrant } from "../modules/whatsapp/verifiedTextIngress";
 
@@ -112,14 +112,14 @@ export type WhatsAppMaterialSourceRepository = {
  */
 export type VerifiedWhatsAppInboundOrigin = Readonly<{
   userId: number; connectionId: number; phoneNumber: string; externalMessageId: string;
-  text: string; occurredAtMs: number; observedAtMs: number;
+  text: string | null; audioMimeType?: string; occurredAtMs: number; observedAtMs: number;
   connectionCreatedAtMs: number; connectionUpdatedAtMs: number;
 }>;
 /** Retained, policy-sanitized projection readback for the verified lifecycle
  * lane only. This is not a source of original raw bytes. */
 export type WhatsAppVerifiedMaterialSourceRepository = {
   findVerifiedMaterialSource(input: { ownerUserId: number; connectionId: number; messageId: number;
-    externalMessageId: string; phoneNumber: string; at: Date; signedText: string; occurredAtMs: number }):
+    externalMessageId: string; phoneNumber: string; at: Date; signedText: string | null; audioMimeType?: string; occurredAtMs: number }):
       Promise<{ message: WhatsAppConversationMessageRecord; conversation: WhatsAppConversationRecord } | null>;
   findVerifiedMaterialPreviousMessages(input: { ownerUserId: number; connectionId: number; phoneNumber: string;
     conversationId: number; beforeOccurredAt: Date; beforeId: number; at: Date; afterOccurredAt: Date; afterCreatedAt: Date }):
@@ -290,8 +290,8 @@ function originToken(value: string, limit: number) {
 function originValid(origin: VerifiedWhatsAppInboundOrigin) {
   return positive(origin.userId) && positive(origin.connectionId) && originToken(origin.externalMessageId, 128) &&
     typeof origin.phoneNumber === "string" && /^[1-9][0-9]{9,15}$/u.test(origin.phoneNumber) &&
-    typeof origin.text === "string" && origin.text.trim().length > 0 &&
-    Buffer.from(origin.text, "utf8").toString("utf8") === origin.text &&
+    (origin.audioMimeType ? origin.text === null : typeof origin.text === "string" && origin.text.trim().length > 0 &&
+      Buffer.from(origin.text, "utf8").toString("utf8") === origin.text) &&
     positive(origin.occurredAtMs) && positive(origin.observedAtMs) &&
     positive(origin.connectionCreatedAtMs) && positive(origin.connectionUpdatedAtMs) &&
     origin.connectionCreatedAtMs <= origin.occurredAtMs && origin.connectionUpdatedAtMs <= origin.occurredAtMs &&
@@ -301,14 +301,33 @@ function verifiedConversationScope(row: WhatsAppConversationRecord, origin: Veri
   return row.userId === origin.userId && row.whatsappConnectionId === origin.connectionId &&
     row.phoneNumber === origin.phoneNumber && row.status === "active" && row.endedAt === null;
 }
+/** The approved media-reference privacy policy provides expiry for the
+ * metadata-only lane. Raw bytes, descriptor id/hash, transcript and storage
+ * key are never durable. This is not a recoverable media projection. */
+function verifiedProjection(text: string | null, audioMimeType: string | undefined, occurredAtMs: number, at: number) {
+  const createdAt = new Date(occurredAtMs).toISOString();
+  const projection = buildTextFields({ text, allowRawContentStorage: true }, createdAt);
+  if (audioMimeType) {
+    if (text !== null) return null;
+    const policy = buildAiLearningPrivacyRecord({ kind: "media_reference", purpose: "operation",
+      origin: "whatsapp-conversation-repository", createdAt });
+    projection.privacyPolicyVersion = policy.policyVersion;
+    projection.retentionExpiresAt = policy.expiresAt;
+  }
+  return !projection.rawTextStored && projection.text === null && projection.transcript === null &&
+    projection.sanitizedText === text && projection.privacyPolicyVersion &&
+    projection.retentionExpiresAt && Date.parse(projection.retentionExpiresAt) > at ?
+    { ...projection, privacyPolicyVersion: projection.privacyPolicyVersion, retentionExpiresAt: projection.retentionExpiresAt } : null;
+}
 function verifiedTextReadback(row: WhatsAppConversationMessageRecord, origin: VerifiedWhatsAppInboundOrigin, conversationId: number, projection: ReturnType<typeof buildTextFields>) {
   return row.userId === origin.userId && row.conversationId === conversationId &&
-    row.direction === "inbound" && row.contentType === "text" && row.channel === "whatsapp" &&
+    row.direction === "inbound" && row.contentType === (origin.audioMimeType ? "audio" : "text") && row.channel === "whatsapp" &&
     row.externalMessageId === origin.externalMessageId &&
     row.idempotencyKey === `whatsapp:inbound:${origin.externalMessageId}` &&
     row.rawTextStored === false && row.text === null && row.sanitizedText === origin.text &&
     row.privacyPolicyVersion === projection.privacyPolicyVersion &&
-    row.captionText === null && row.transcript === null && row.mediaStorageKey === null && row.mediaMimeType === null &&
+    row.captionText === null && row.transcript === null && row.mediaStorageKey === null &&
+    row.mediaMimeType === (origin.audioMimeType ?? null) && (!origin.audioMimeType || row.sanitizedTranscript === null) &&
     row.processedAt === null && row.occurredAt instanceof Date && row.occurredAt.getTime() === origin.occurredAtMs &&
     row.createdAt instanceof Date && row.createdAt.getTime() >= origin.occurredAtMs &&
     row.retentionExpiresAt instanceof Date && row.retentionExpiresAt.getTime() === Date.parse(projection.retentionExpiresAt!) &&
@@ -354,6 +373,9 @@ async function readVerifiedDuplicate(tx: any, origin: VerifiedWhatsAppInboundOri
     .from(whatsappConversationMessages).where(eq(whatsappConversationMessages.idempotencyKey, key))
     .limit(2).for("update");
   if (!rows.length) return null;
+  // There is no durable signed media descriptor/digest. Even a same-owner
+  // duplicate cannot rebind this fresh in-memory audio authority.
+  if (origin.audioMimeType) throw new Error("verified-origin-duplicate-conflict");
   if (rows.length !== 1 || rows[0].userId !== origin.userId || rows[0].externalMessageId !== origin.externalMessageId)
     throw new Error("verified-origin-duplicate-conflict");
   const identity = rows[0];
@@ -414,7 +436,8 @@ async function persistVerifiedOrigin(tx: any, origin: VerifiedWhatsAppInboundOri
   const conversation = await verifiedActiveConversation(tx, origin);
   const input: AppendMessageInput = {
     conversationId: conversation.id, userId: origin.userId, direction: "inbound", externalMessageId: origin.externalMessageId,
-    contentType: "text", text: origin.text, occurredAt: new Date(origin.occurredAtMs), allowRawContentStorage: true,
+    contentType: origin.audioMimeType ? "audio" : "text", text: origin.text,
+    mediaMimeType: origin.audioMimeType ?? null, occurredAt: new Date(origin.occurredAtMs), allowRawContentStorage: true,
   };
   // Native append shares the existing insert and readback. A duplicate-key
   // conflict here throws and rolls back this transaction, no legacy fallback.
@@ -445,11 +468,8 @@ export function createDrizzleWhatsAppConversationRepository(deps: {
         // Only a signed text whose official sanitized projection is
         // byte-identical is eligible. Equality is not proof of anonymization.
         // Raw text/transcript stay null on disk.
-        const projection = buildTextFields({ text: origin.text, allowRawContentStorage: true }, new Date(origin.occurredAtMs).toISOString());
-        if (projection.rawTextStored || projection.text !== null || projection.transcript !== null ||
-            projection.sanitizedText !== origin.text || !projection.privacyPolicyVersion ||
-            !projection.retentionExpiresAt || Date.parse(projection.retentionExpiresAt) <= origin.observedAtMs)
-          return null;
+        const projection = verifiedProjection(origin.text, origin.audioMimeType, origin.occurredAtMs, origin.observedAtMs);
+        if (!projection) return null;
         const db = await deps.getDb();
         if (!db || typeof db.transaction !== "function") return null;
         const persisted = await db.transaction((tx: any) => persistVerifiedOrigin(tx, origin, phones, projection));
@@ -463,28 +483,30 @@ export function createDrizzleWhatsAppConversationRepository(deps: {
       }
     },
 
-    async findVerifiedMaterialSource({ ownerUserId, connectionId, messageId, externalMessageId, phoneNumber, at, signedText, occurredAtMs }) {
+    async findVerifiedMaterialSource({ ownerUserId, connectionId, messageId, externalMessageId, phoneNumber, at, signedText, audioMimeType, occurredAtMs }) {
       const db = await deps.getDb();
       if (!db) return null;
       try {
-        const projection = buildTextFields({ text: signedText, allowRawContentStorage: true }, new Date(occurredAtMs).toISOString());
-        if (projection.rawTextStored || projection.text !== null || projection.transcript !== null ||
-            projection.sanitizedText !== signedText || !projection.privacyPolicyVersion || !projection.retentionExpiresAt ||
-            Date.parse(projection.retentionExpiresAt) <= at.getTime()) return null;
+        const projection = verifiedProjection(signedText, audioMimeType, occurredAtMs, at.getTime());
+        if (!projection) return null;
         const rows = await db.select().from(whatsappConversationMessages).where(and(
           eq(whatsappConversationMessages.id, messageId),
           eq(whatsappConversationMessages.userId, ownerUserId),
           eq(whatsappConversationMessages.direction, "inbound"),
-          eq(whatsappConversationMessages.contentType, "text"),
+          eq(whatsappConversationMessages.contentType, audioMimeType ? "audio" : "text"),
           eq(whatsappConversationMessages.externalMessageId, externalMessageId),
           eq(whatsappConversationMessages.idempotencyKey, `whatsapp:inbound:${externalMessageId}`),
           eq(whatsappConversationMessages.rawTextStored, false),
-          isNull(whatsappConversationMessages.text), isNotNull(whatsappConversationMessages.sanitizedText),
+          isNull(whatsappConversationMessages.text), audioMimeType ? isNull(whatsappConversationMessages.sanitizedText) :
+            isNotNull(whatsappConversationMessages.sanitizedText),
           gt(whatsappConversationMessages.retentionExpiresAt, at),
         )).limit(2);
         if (rows.length !== 1) return null;
         const message = rows[0] as WhatsAppConversationMessageRecord;
-        if (message.sanitizedText !== signedText || message.privacyPolicyVersion !== projection.privacyPolicyVersion ||
+        if (message.sanitizedText !== signedText || message.mediaMimeType !== (audioMimeType ?? null) ||
+            audioMimeType && (message.captionText !== null || message.transcript !== null ||
+              message.sanitizedTranscript !== null || message.mediaStorageKey !== null) ||
+            message.privacyPolicyVersion !== projection.privacyPolicyVersion ||
             message.retentionExpiresAt?.getTime() !== Date.parse(projection.retentionExpiresAt) ||
             message.occurredAt?.getTime() !== occurredAtMs) return null;
         const conversations = await db.select().from(whatsappConversations).where(and(

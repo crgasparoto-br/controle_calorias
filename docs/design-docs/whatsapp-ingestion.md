@@ -404,8 +404,26 @@ de domínio. A propriedade evita execução concorrente enquanto o lease válido
 está ativo, não prova execução exatamente uma vez após liberação nem revogação
 atômica diante de ação externa já iniciada. O teste TiDB sintético pertence ao
 gate existente de restart ownership; nenhum teste local usa banco produtivo.
-A rota, a FK nula legada, flags e autoridade de áudio/imagem continuam
+A rota padrão, a FK nula legada, flags e autoridade produtiva de mídia continuam
 inalteradas. Não é backfill, homologação operacional nem aceite A3/H01/H06.
+
+No recorte exclusivamente sintético de POST, o mesmo grant admite uma nova
+mensagem de áudio quando o descritor canônico assinado vincula o identificador,
+o MIME `audio/ogg; codecs=opus` e o SHA-256 em Base64 canônico (32 bytes com
+padding) aos bytes locais de teste. A forma vem da
+[referência oficial Meta de áudio](https://developers.facebook.com/documentation/business-messaging/whatsapp/webhooks/reference/messages/audio).
+Ausência, formato alternativo, divergência de bytes/identificador/MIME,
+ambiguidade ou vínculo inválido são recusados; a URL não é consultada.
+O writer nativo registra apenas uma nova linha metadata-only com MIME e
+retenção da política de referência de mídia (sem conteúdo, transcrição,
+descritor, digest ou chave de armazenamento). Duplicatas e reinício não
+recuperam mídia: sem prova durável do descritor, são recusados antes de novo
+claim. Os bytes ficam no grant efêmero e no transporte sintético. A aquisição
+R5 reutiliza o codec e executor TRANSCRIPTION nativos, com a propriedade
+persistente revalidada antes e depois de awaits relevantes, e só segue para
+MEAL_TEXT/C2 com transcrição útil. O teste não mede reconhecimento acústico,
+não altera hooks/rotas produtivos, não chama provedor nem grava domínio.
+O resultado não prova continuidade, H01–H06 integrais ou aceite A3.
 
 A faixa de admissão somente leitura anterior usa conexões existentes: a política de variantes
 serve apenas para descobrir conflitos de identidade, não para substituir o
@@ -431,8 +449,7 @@ retenção; a instância de Date devolvida ao chamador não altera o relógio pi
 Nova aquisição requer nova preparação. Leituras separadas
 não provam snapshot atômico do banco ou revogação global; não mantêm transação
 no executor e não substituem a autorização/claim produtivos futuros. A aquisição/capacidade MEAL_TEXT e C2 existentes são executados
-com transporte sintético de dados, sem V1, efeitos de domínio ou provedor real. Áudio
-e imagem não são admitidos nesta etapa: o repositório atual não fixa revisão
-imutável de transcrição, confiança e bytes de mídia. Nenhuma suposição sobre
+com transporte sintético de dados, sem V1, efeitos de domínio ou provedor real. Áudio e imagem históricos não são admitidos nesta faixa somente leitura: o
+repositório não fixa revisão imutável de transcrição, confiança e bytes de mídia. Nenhuma suposição sobre
 autenticação do deploy ou proxy, efeitos operacionais, replay entre processos,
 consumo de reserva ou aceite H01/H06 integral é feita.

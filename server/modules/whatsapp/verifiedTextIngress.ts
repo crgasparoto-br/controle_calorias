@@ -1,8 +1,8 @@
-/** Existing exact signed text ingress proof, shared by the inactive reader
+/** Existing exact signed ingress proof, shared by the inactive reader
  * and native verified-origin persistence. Pure channel authority: no DB
  * defaults, credentials, resolver, provider dispatch, or active route.
  */
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import { TextDecoder } from "node:util";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
@@ -89,6 +89,9 @@ export function bindVerifiedInboundOrigin(grant: VerifiedInboundOriginGrant, per
   if (!positive(row.id) || !positive(row.conversationId) ||
       row.userId !== origin.userId || row.externalMessageId !== origin.externalMessageId ||
       row.rawTextStored !== false || row.text !== null || row.sanitizedText !== origin.text ||
+      (origin.audioMimeType ? !persisted.wasNewInsert || row.contentType !== "audio" ||
+        row.mediaMimeType !== origin.audioMimeType || row.mediaStorageKey !== null || row.transcript !== null ||
+        row.sanitizedTranscript !== null || row.captionText !== null : row.contentType !== "text") ||
       row.occurredAt?.getTime() !== origin.occurredAtMs) return false;
   state.binding = { messageId: row.id, conversationId: row.conversationId };
   state.phase = "written";
@@ -117,16 +120,45 @@ export function verifiedGrantForSourceReader(reader: object) {
   // not fall back to the unclaimed path after release or failure.
   return verifiedReaders.get(reader) ?? null;
 }
+/** The existing reader marker also carries the admitted source kind. No new grant is minted. */
+export function verifiedReaderAdmitsInlineAudio(reader: object): boolean {
+  const grant = verifiedReaders.get(reader);
+  const state = grant && verifiedOrigins.get(grant);
+  return Boolean(state?.phase === "reading" && state.read().audioMimeType);
+}
 export function invalidateVerifiedInboundOrigin(grant: VerifiedInboundOriginGrant) {
   verifiedOrigins.delete(grant);
 }
 
-// Deliberately narrow text-only wire shape: undeclared media, quote/context,
+// Deliberately narrow text wire shape: undeclared media, quote/context,
 // interactive operations or format changes may not be silently dropped.
 const plainTextMessage = z.strictObject({
   id: z.string(), from: z.string(), timestamp: z.string(), type: z.literal("text"),
   text: z.strictObject({ body: z.string() }),
 });
+// The current Cloud API audio reference documents canonical base64 SHA-256,
+// and a voice MIME of audio/ogg; codecs=opus. This bounded fixture lane accepts
+// only that exact format. A URL is never fetched or returned.
+const plainAudioMessage = z.strictObject({
+  id: z.string(), from: z.string(), timestamp: z.string(), type: z.literal("audio"),
+  audio: z.strictObject({ id: z.string(), mime_type: z.literal("audio/ogg; codecs=opus"),
+    sha256: z.string().regex(/^[A-Za-z0-9+/]{43}=$/u), voice: z.boolean().optional(), url: z.string().optional() }),
+});
+export type SyntheticAudioAsset = Readonly<{ mediaId: string; mimeType: string; bytes: Uint8Array }>;
+const MAX_FIXTURE_AUDIO_BYTES = 1_000_000;
+function admittedAudio(rawMessage: unknown, asset: SyntheticAudioAsset | undefined) {
+  const parsed = plainAudioMessage.safeParse(rawMessage);
+  if (!parsed.success || !asset || !(asset.bytes instanceof Uint8Array) ||
+      asset.bytes.byteLength < 1 || asset.bytes.byteLength > MAX_FIXTURE_AUDIO_BYTES) return null;
+  const media = parsed.data.audio;
+  if (!safeId(media.id) || asset.mediaId !== media.id || asset.mimeType !== media.mime_type) return null;
+  const bytes = Buffer.from(asset.bytes), digest = createHash("sha256").update(bytes).digest();
+  // Require the exact documented representation, including padding; no
+  // alternative digest encodings or self-selected hash from the fixture.
+  if (digest.toString("base64") !== media.sha256) return null;
+  return Object.freeze({ sourceRef: "wa-audio:" + createHash("sha256").update(media.id).digest("hex"),
+    inline: Object.freeze({ base64: bytes.toString("base64"), mimeType: media.mime_type }) });
+}
 function safeId(value: unknown, limit = 128): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= limit &&
     value.trim() === value && !/[\x00-\x1f\x7f]/u.test(value);
@@ -156,13 +188,13 @@ type MessageSelection = { mode: "explicit"; messageId: string } | { mode: "singl
 export async function verifySignedWhatsAppText(input: SignedTextIngressInput, deps: TextIngressDependencies) {
   return verifySignedText(input, deps, { mode: "explicit", messageId: input.messageId });
 }
-export async function verifyCapturedWhatsAppText(handle: InactiveVerifiedHttpIngress, request: IncomingMessage, deps: TextIngressDependencies) {
+export async function verifyCapturedWhatsAppText(handle: InactiveVerifiedHttpIngress, request: IncomingMessage, deps: TextIngressDependencies, syntheticAudio?: SyntheticAudioAsset) {
   const captured = consumeInactiveHttpIngress(handle, request);
   if (!captured) return fail("invalid_ingress");
-  return verifySignedText(captured, deps, { mode: "single_channel" });
+  return verifySignedText(captured, deps, { mode: "single_channel" }, syntheticAudio);
 }
 
-async function verifySignedText(input: SignedBody, deps: TextIngressDependencies, selection: MessageSelection) {
+async function verifySignedText(input: SignedBody, deps: TextIngressDependencies, selection: MessageSelection, syntheticAudio?: SyntheticAudioAsset) {
   const at = deps.now.getTime();
   if (!positive(deps.maximumTextLength) || deps.maximumTextLength > 1_000_000) return fail("invalid_ingress");
   const monotonicNow = performance.now.bind(performance);
@@ -198,10 +230,11 @@ async function verifySignedText(input: SignedBody, deps: TextIngressDependencies
   if (occurredAt > at) return fail("invalid_ingress");
   const rawMessage = change.value?.messages?.[message.messageIndex];
   const parsed = plainTextMessage.safeParse(rawMessage);
-  if (!parsed.success) return fail("media_authority_unavailable");
-  const text = parsed.data.text.body;
-  if (typeof text !== "string" || !text.trim() || text.length > deps.maximumTextLength ||
-      Buffer.from(text, "utf8").toString("utf8") !== text)
+  const audio = parsed.success ? null : admittedAudio(rawMessage, syntheticAudio);
+  if (!parsed.success && !audio || parsed.success && syntheticAudio) return fail("media_authority_unavailable");
+  const text = parsed.success ? parsed.data.text.body : null;
+  if (text !== null && (!text.trim() || text.length > deps.maximumTextLength ||
+      Buffer.from(text, "utf8").toString("utf8") !== text))
     return fail("invalid_ingress");
 
   const findConnections = deps.findConnections;
@@ -217,12 +250,12 @@ async function verifySignedText(input: SignedBody, deps: TextIngressDependencies
   const ownerUserId = active[0].userId, connectionId = active[0].id;
   const grant: VerifiedInboundOriginGrant = Object.freeze({ kind: "verified-wa-inbound-origin" });
   const origin = Object.freeze({ userId: ownerUserId, connectionId, phoneNumber: phone, externalMessageId: messageId,
-    text, occurredAtMs: occurredAt, connectionCreatedAtMs: active[0].createdAt.getTime(),
+    text, ...(audio ? { audioMimeType: audio.inline.mimeType } : {}), occurredAtMs: occurredAt, connectionCreatedAtMs: active[0].createdAt.getTime(),
     connectionUpdatedAtMs: active[0].updatedAt.getTime() });
   // Only the signed-byte verifier can issue this one-shot in-process handle.
   // Never use a caller's plaintext/ids as a substitute for this authority.
   verifiedOrigins.set(grant, { phase: "fresh", read: () => Object.freeze({ ...origin, observedAtMs: currentAt() }) });
   return { status: "verified" as const, snapshot: Object.freeze({
-    at, currentAt, channel, messageId, phone, occurredAt, text, active, ownerUserId, connectionId, grant,
+    at, currentAt, channel, messageId, phone, occurredAt, text, audio, active, ownerUserId, connectionId, grant,
   }) };
 }

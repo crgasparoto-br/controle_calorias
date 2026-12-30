@@ -33,7 +33,7 @@ import { isUnqualifiedSpoonUnit, readWrittenMetricPhrase, readQuantity, type Foo
 import { resolveFoodObservations } from "./resolver";
 import type { FoodKnowledgeStore } from "./knowledgeRead";
 import { ensureCurrentVerifiedSourceAllowed, isCurrentVerifiedSourceScopeActive } from "../../_core/effectFenceContext";
-import { verifiedGrantForSourceReader } from "../whatsapp/verifiedTextIngress";
+import { verifiedGrantForSourceReader, verifiedReaderAdmitsInlineAudio } from "../whatsapp/verifiedTextIngress";
 import { isNativeWebDraftGrantActive, isNativeWebDraftScopeActive, type NativeWebDraftGrant } from "../meals/processDraftHandler";
 import { nativeWebBindingForReader } from "./materialAcquisitionWeb";
 import { readMaterialContext, type MaterialContextReader } from "./materialAcquisitionContext";
@@ -213,7 +213,7 @@ function completeTextReports(rows: Row[], report: Report): boolean {
 }
 async function acquireReport(capability: Capability, input: AiProviderTextRequest["input"],
   providerFactories: AiProviderFactoryMap, env: NodeJS.ProcessEnv,
-  webGrant: NativeWebDraftGrant | null, ownerUserId: number): Promise<{ report: Report | null; attempted: boolean }> {
+  webGrant: NativeWebDraftGrant | null, ownerUserId: number, ensureVerified?: () => Promise<void>): Promise<{ report: Report | null; attempted: boolean }> {
   const config = resolveCapabilityConfig(capability, env);
   const observability = { origin: "system" as const,
     flow: capability === "MEAL_VISION" ? "meal_vision_extraction" as const : "meal_text_extraction" as const };
@@ -234,6 +234,7 @@ async function acquireReport(capability: Capability, input: AiProviderTextReques
     const result = await executeResolvedCapability(config, async attempt => {
       if (webGrant && !isNativeWebDraftGrantActive(webGrant, ownerUserId))
         throw new TypeError("Native Web draft authority lost");
+      if (ensureVerified) await ensureVerified();
       attempted = true;
       const response = await createDomainTextResponse(attempt.provider, {
         model: attempt.model,
@@ -243,6 +244,7 @@ async function acquireReport(capability: Capability, input: AiProviderTextReques
       }, { signal: attempt.signal });
       if (webGrant && !isNativeWebDraftGrantActive(webGrant, ownerUserId))
         throw new TypeError("Native Web draft authority lost");
+      if (ensureVerified) await ensureVerified();
       const parsed = reportSchema.safeParse(parseJsonOutput(response));
       if (!parsed.success) throw new AiOperationalError("Invalid material acquisition payload", undefined, "invalid_payload");
       return parsed.data;
@@ -289,20 +291,16 @@ async function prepareNativeImage(
  * The data-only handle owns all factories; no provider URL or live sink. */
 async function acquireNativeInlineTranscript(
   inline: NonNullable<NonNullable<SourceTurn["audio"]>["inline"]>,
-  sourceRef: string, originalSha256: string, webGrant: NativeWebDraftGrant, ownerUserId: number,
+  sourceRef: string, originalSha256: string, assertActive: () => void | Promise<void>,
   factories: AiProviderFactoryMap, env: NodeJS.ProcessEnv,
 ): Promise<NativeTranscriptionResult> {
-  const assertActive = () => {
-    if (!isNativeWebDraftGrantActive(webGrant, ownerUserId) || getAiUsageGate())
-      throw new TypeError("Native Web audio authority lost");
-  };
-  assertActive();
+  await assertActive();
   const file = prepareInlineAudioFile({ audioBase64: inline.base64, mimeType: inline.mimeType });
   const initial = { sourceRef, originalSha256, bytesSha256: null, mimeType: null,
     transcriptSha256: null, attempted: false } as const;
   if ("error" in file) return { text: null, failureStatus: "invalid_acquisition", evidence: { ...initial, status: "invalid_input" } };
   const bytesSha256 = createHash("sha256").update(new Uint8Array(await file.arrayBuffer())).digest("hex");
-  assertActive();
+  await assertActive();
   const decoded = { ...initial, bytesSha256, mimeType: file.type };
   const config = resolveCapabilityConfig("TRANSCRIPTION", env);
   if (config.state !== "ready" && config.state !== "degraded")
@@ -310,11 +308,11 @@ async function acquireNativeInlineTranscript(
   let attempted = false;
   try {
     const result = await executeResolvedCapability(config, async attempt => {
-      assertActive();
+      await assertActive();
       attempted = true;
       const response = await createDomainAudioTranscription(attempt.provider,
         { file, model: attempt.model, language: "pt" }, { signal: attempt.signal });
-      assertActive();
+      await assertActive();
       return response;
     }, { providerFactories: factories, observability: { origin: "system", flow: "voice_transcription" },
       observabilitySink: null, validateResult: value => {
@@ -322,12 +320,12 @@ async function acquireNativeInlineTranscript(
             Buffer.from(value.text, "utf8").toString("utf8") !== value.text)
           throw new AiOperationalError("Invalid transcription for material source", undefined, "invalid_payload");
       } });
-    assertActive();
+    await assertActive();
     const text = result.value.text;
     return { text, evidence: { ...decoded, attempted, status: "transcribed",
       transcriptSha256: createHash("sha256").update(text).digest("hex") } };
   } catch {
-    assertActive();
+    await assertActive();
     return { text: null, failureStatus: "source_unavailable", evidence: { ...decoded, attempted, status: "unavailable" } };
   }
 }
@@ -367,10 +365,13 @@ export async function acquireMaterialTurn(
   if (!webGrant && isNativeWebDraftScopeActive()) throw new TypeError("Native Web draft source reader required");
   const nativeInline = turn.audio?.inline;
   const nativeAudioAdmitted = webBinding?.admitsInlineAudio === true;
+  const verifiedAudioAdmitted = verifiedGrant !== null && verifiedReaderAdmitsInlineAudio(deps.sourceReader);
   const nativeImage = turn.image?.inline;
   const nativeImageAdmitted = webBinding?.admitsInlineImage === true;
-  if (nativeInline && (!webGrant || !nativeAudioAdmitted))
-    throw new TypeError("Native Web audio source required");
+  if (nativeInline && !(webGrant && nativeAudioAdmitted || verifiedAudioAdmitted))
+    throw new TypeError("Native audio source required");
+  if (verifiedAudioAdmitted && (!nativeInline || turn.text || turn.image || getAiUsageGate() || getCurrentAiUsageScope()))
+    throw new TypeError("Native WhatsApp audio source conflict");
   if (nativeImage && (!webGrant || !nativeImageAdmitted))
     throw new TypeError("Native Web image source required");
   if (webGrant && (verifiedGrant || webBinding?.contextReader !== deps.contextReader ||
@@ -475,11 +476,19 @@ export async function acquireMaterialTurn(
       "invalid_acquisition", null, false);
   };
   if (turn.text) sources.push({ sourceRef: ref(turn, "text"), origin: "text", status: availableSourceStatus.value, rawText: turn.text });
-  if (nativeInline && webGrant && turn.audio) {
+  if (nativeInline && (webGrant || verifiedAudioAdmitted) && turn.audio) {
     const sourceRef = ref(turn, `transcript:${turn.audio.sourceRef}`);
-    const acquired = await acquireNativeInlineTranscript(nativeInline, sourceRef, originalDigest, webGrant,
-      authenticatedOwnerUserId, dispatch.factories, dispatch.configuration);
-    assertWeb();
+    const assertAudio = async () => {
+      if (getAiUsageGate()) throw new TypeError("Native audio authority lost");
+      assertWeb();
+      if (verifiedGrant) {
+        if (getCurrentAiUsageScope()) throw new TypeError("Native WhatsApp audio scope conflict");
+        await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+      }
+    };
+    const acquired = await acquireNativeInlineTranscript(nativeInline, sourceRef, originalDigest, assertAudio,
+      dispatch.factories, dispatch.configuration);
+    await assertAudio();
     transcription = acquired.evidence;
     const source: Source = acquired.text === null
       ? { sourceRef, origin: "transcription", status: unavailableSourceStatus.value, rawText: null }
@@ -588,7 +597,8 @@ export async function acquireMaterialTurn(
   if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
   assertWeb();
   const acquired = await acquireReport(capability, [{ role: "user", content }], dispatch.factories, dispatch.configuration,
-    webGrant, authenticatedOwnerUserId);
+    webGrant, authenticatedOwnerUserId,
+    verifiedGrant ? () => ensureCurrentVerifiedSourceAllowed(verifiedGrant) : undefined);
   if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
   assertWeb();
   if (!acquired.report) { missingImage(); return disposition("provider_unavailable", capability, acquired.attempted); }

@@ -19,7 +19,7 @@ export const sourceTurnSchema = z.strictObject({
     sourceRef: ownerSourceRef,
     transcript: textInput.nullable(),
     confidence: z.number().finite().min(0).max(1).nullable().optional(),
-    // Inline bytes are admitted only by the native Web audio grant; derived
+    // Inline bytes are admitted only by a native Web or verified WhatsApp audio grant; derived
     // transcription must not be supplied by its caller.
     inline: z.strictObject({ base64: z.string().min(1), mimeType: z.string().min(1), fileName: z.string().optional() }).optional(),
   }).refine(audio => (audio.transcript !== null || audio.confidence == null) &&
