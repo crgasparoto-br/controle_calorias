@@ -6,7 +6,7 @@ import { readNativeWebDraftGrant, isNativeWebDraftGrantActive,
 import { FOOD_OPERATION_ENVELOPE_SCHEMA_VERSION } from "./contracts";
 import { foodOperationEnvelopeSchema, type FoodOperationEnvelope } from "./schemas";
 import { digestOriginalMaterialTurn, sourceTurnSchema, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
-import type { MaterialContextReader } from "./materialAcquisitionContext";
+import type { MaterialContextReader, MaterialContextScope } from "./materialAcquisitionContext";
 
 const nativeReaders = new WeakMap<object, { grant: NativeWebDraftGrant; contextReader: MaterialContextReader }>();
 export function nativeWebBindingForReader(reader: object) {
@@ -33,7 +33,7 @@ export function prepareInactiveNativeWebText(grant: NativeWebDraftGrant, deps: {
   });
   const original = sourceTurnSchema.parse({ operation, occurredAtUtc: at, text });
   const sha256 = digestOriginalMaterialTurn(original);
-  const sameScope = (offered: typeof scope) =>
+  const sameScope = (offered: MaterialContextScope) =>
     offered.ownerUserId === scope.ownerUserId && offered.traceId === scope.traceId &&
     offered.conversationRef === scope.conversationRef && offered.turnRef === scope.turnRef;
   const assertActive = () => {
