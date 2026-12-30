@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import React, { StrictMode, useState } from "react";
 import { flushSync } from "react-dom";
-import { cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RecentDiarySearchHandoffPreview } from "./RecentDiarySearchHandoffPreview";
@@ -22,11 +22,13 @@ describe("Inactive diary shortcut interaction", () => {
       <RecentDiarySearchHandoffPreview port={{ scope, kind: "exhausted", shortcuts: [], select }} />,
     );
     expect(screen.getByRole("status").textContent).toContain("Nenhum atalho encontrado");
-    rerender(<RecentDiarySearchHandoffPreview port={{ scope, kind: "partial", shortcuts: [], select }} />);
+    rerender(<RecentDiarySearchHandoffPreview port={{ scope, kind: "partial", shortcuts: [], select, loadingMore: false, loadMore: async () => false }} />);
     expect(screen.getByRole("status").textContent).toContain("ainda incompleta");
     rerender(<RecentDiarySearchHandoffPreview port={{ scope, kind: "scan-limit", shortcuts: [], select }} />);
     expect(screen.getByRole("status").textContent).toContain("limite de busca");
     expect(screen.queryByText(/Nenhum atalho encontrado/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Carregar mais" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Tentar novamente" })).toBeNull();
     expect(select).not.toHaveBeenCalled();
   });
 
@@ -37,7 +39,7 @@ describe("Inactive diary shortcut interaction", () => {
       const { rerender } = render(<RecentDiarySearchHandoffPreview port={previous} />);
       expect(screen.getByRole("button", { name: old.query })).toBeDefined();
       // A snapshot update can retain structurally valid extra fields.
-      const updated = { ...previous, kind };
+      const updated = { ...previous, kind, retry: async () => false };
       rerender(<RecentDiarySearchHandoffPreview port={updated} />);
       expect(screen.queryByRole("button", { name: old.query })).toBeNull();
       expect(searchSection()).toBeNull();
@@ -49,11 +51,11 @@ describe("Inactive diary shortcut interaction", () => {
     const scope = {};
     const select = vi.fn(() => old.query);
     const { rerender } = render(
-      <RecentDiarySearchHandoffPreview port={{ scope, kind: "partial", shortcuts: [old], select }} />,
+      <RecentDiarySearchHandoffPreview port={{ scope, kind: "partial", shortcuts: [old], select, loadingMore: false, loadMore: async () => false }} />,
     );
     expect(screen.getByRole("button", { name: old.query })).toBeDefined();
     expect(screen.getByRole("status").textContent).toContain("ainda incompleta");
-    rerender(<RecentDiarySearchHandoffPreview port={{ scope, kind: "unavailable" }} />);
+    rerender(<RecentDiarySearchHandoffPreview port={{ scope, kind: "unavailable", retry: async () => false }} />);
     expect(screen.getByRole("alert").textContent).toContain("Não foi possível consultar");
     expect(screen.queryByRole("button", { name: old.query })).toBeNull();
     rerender(<RecentDiarySearchHandoffPreview port={{ scope, kind: "loading" }} />);
@@ -147,4 +149,38 @@ describe("Inactive diary shortcut interaction", () => {
     await user.click(screen.getByRole("button", { name: "Busca" }));
     expect(searchInput().value).toBe("");
   });
+});
+
+function pause() {
+  let release!: () => void;
+  const promise = new Promise<void>(resolve => { release = resolve; });
+  return { promise, release };
+}
+const moreButton = () => screen.getByRole("button", { name: "Carregar mais" });
+
+it("a prior scope's completion cannot release or dispatch the current scope's operation", async () => {
+  const former = pause();
+  const current = pause();
+  const previousMore = vi.fn(async () => { await former.promise; return true; });
+  const currentMore = vi.fn(async () => { await current.promise; return true; });
+  const select = vi.fn(() => null);
+  const a = { scope: {}, kind: "partial" as const, shortcuts: [old], select, loadingMore: false, loadMore: previousMore };
+  const b = { scope: {}, kind: "partial" as const, shortcuts: [next], select, loadingMore: false, loadMore: currentMore };
+  const { rerender } = render(<RecentDiarySearchHandoffPreview port={a} />);
+  act(() => { moreButton().click(); });
+  try {
+    expect(previousMore).toHaveBeenCalledTimes(1);
+    rerender(<RecentDiarySearchHandoffPreview port={b} />);
+    expect(screen.queryByRole("button", { name: old.query })).toBeNull();
+    expect(moreButton().getAttribute("aria-disabled")).toBe("false");
+    act(() => { moreButton().click(); });
+    expect(currentMore).toHaveBeenCalledTimes(1);
+    await act(async () => { former.release(); await former.promise; });
+    expect(moreButton().getAttribute("aria-disabled")).toBe("true");
+    act(() => { moreButton().click(); screen.getByRole("button", { name: next.query }).click(); });
+    expect(currentMore).toHaveBeenCalledTimes(1);
+    expect(select).not.toHaveBeenCalled();
+  } finally {
+    await act(async () => { former.release(); current.release(); await current.promise; });
+  }
 });

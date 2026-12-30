@@ -4,24 +4,31 @@ type Shortcut = Readonly<{ query: string }>;
 type Panel = "recent" | "search";
 
 /** In-memory preview port. A trusted caller supplies the bound snapshot and
- * a distinct opaque scope for each session, not an account ID or a credential. */
-type AvailableShortcuts = Readonly<{
-  kind: "filled" | "exhausted" | "partial" | "scan-limit";
+ * a distinct opaque scope for each session, not an account ID or a credential.
+ * Operations must be bound to the current snapshot. The caller publishes the
+ * cumulative result (or failure), not a page to append or a cursor to expose. */
+type ShortcutSnapshot = Readonly<{
   shortcuts: readonly Shortcut[];
   select(entry: Shortcut): string | null;
 }>;
+type AvailableShortcuts = ShortcutSnapshot & (
+  | Readonly<{ kind: "filled" | "exhausted" | "scan-limit" }>
+  | Readonly<{ kind: "partial"; loadingMore: boolean; loadMore(): Promise<boolean> }>
+);
 type Port = Readonly<{ scope: object }> & (
-  | Readonly<{ kind: "inactive" | "loading" | "unavailable" }>
+  | Readonly<{ kind: "inactive" | "loading" }>
+  | Readonly<{ kind: "unavailable"; retry(): Promise<boolean> }>
   | AvailableShortcuts
 );
 function hasAvailableShortcuts(port: Port): port is Port & AvailableShortcuts {
   return port.kind === "filled" || port.kind === "exhausted" ||
     port.kind === "partial" || port.kind === "scan-limit";
 }
+type Request = Readonly<{ scope: object; kind: "more" | "retry" }>;
 type View = Readonly<{ scope: object; panel: Panel; query: string; focusSearch: boolean }>;
 
 /** Isolated preview, not mounted by FoodsPage. No transport, selection of a
- * food entity, or write effect: this only moves the literal into Search. */
+ * food entity, or write effect: navigation moves only the literal into Search. */
 export function RecentDiarySearchHandoffPreview({ port }: Readonly<{ port: Port }>) {
   const [view, setView] = useState<View>({ scope: port.scope, panel: "recent", query: "", focusSearch: false });
   // Reset before committing, so an old literal never appears in a new scope.
@@ -35,6 +42,11 @@ export function RecentDiarySearchHandoffPreview({ port }: Readonly<{ port: Port 
   const searchId = `${id}-search`;
   const inputId = `${id}-input`;
   const input = useRef<HTMLInputElement>(null);
+  const recentTitle = useRef<HTMLHeadingElement>(null);
+  const request = useRef<Request | null>(null);
+  const [pending, setPending] = useState<Request | null>(null);
+  const busy = pending?.scope === port.scope ||
+    (port.kind === "partial" && port.loadingMore);
   const committed = useRef<Port | null>(null);
   useLayoutEffect(() => {
     committed.current = port;
@@ -48,8 +60,37 @@ export function RecentDiarySearchHandoffPreview({ port }: Readonly<{ port: Port 
     setView({ ...current, panel, focusSearch: false });
   }
 
+  async function runOperation(kind: Request["kind"], button: HTMLButtonElement) {
+    if (current.panel !== "recent" || committed.current !== port ||
+        busy || request.current?.scope === port.scope) return;
+    const execute = kind === "more" && port.kind === "partial"
+      ? () => port.loadMore()
+      : kind === "retry" && port.kind === "unavailable" ? () => port.retry() : null;
+    if (!execute) return;
+
+    // A second activation can arrive before either caller or React publishes
+    // the busy snapshot. Claim this scope synchronously, before invoking it.
+    const operation: Request = { scope: port.scope, kind };
+    request.current = operation;
+    setPending(operation);
+    if (button.ownerDocument.activeElement === button) recentTitle.current?.focus();
+    try {
+      if (committed.current !== port) return;
+      await execute();
+    } catch {
+      // Failure publication belongs to the bound reader. Do not invent a
+      // successful snapshot, reuse a consumed cursor or initiate a retry here.
+    } finally {
+      if (request.current === operation) {
+        request.current = null;
+        if (committed.current) setPending(null);
+      }
+    }
+  }
+
   function handoff(entry: Shortcut) {
     if (current.panel !== "recent" || committed.current !== port ||
+        busy || request.current?.scope === port.scope ||
         !hasAvailableShortcuts(port) || !port.shortcuts.includes(entry)) return;
     const literal = port.select(entry);
     if (literal === null || literal !== entry.query || committed.current !== port) return;
@@ -65,23 +106,39 @@ export function RecentDiarySearchHandoffPreview({ port }: Readonly<{ port: Port 
           onClick={() => navigate("search")}>Busca</button>
       </div>
       <section id={recentId} aria-labelledby={`${recentId}-title`} hidden={current.panel !== "recent"}>
-        <h2 id={`${recentId}-title`}>Recentes</h2>
+        <h2 id={`${recentId}-title`} ref={recentTitle} tabIndex={-1}>Recentes</h2>
         {port.kind === "inactive" && <p>Prévia de atalhos inativa.</p>}
         {port.kind === "loading" && <p role="status">Buscando atalhos do diário…</p>}
-        {port.kind === "unavailable" && <p role="alert">Não foi possível consultar os atalhos do diário.</p>}
-        {port.kind === "partial" && <p role="status">Consulta ao diário ainda incompleta.</p>}
+        {port.kind === "unavailable" && (
+          <div>
+            <p role="alert">Não foi possível consultar os atalhos do diário.</p>
+            <button type="button" aria-disabled={busy}
+              onClick={event => { void runOperation("retry", event.currentTarget); }}>
+              Tentar novamente
+            </button>
+          </div>
+        )}
+        {port.kind === "partial" && <p role="status">
+          {busy ? "Buscando mais atalhos do diário…" : "Consulta ao diário ainda incompleta."}
+        </p>}
         {port.kind === "scan-limit" && <p role="status">A consulta atingiu o limite de busca no diário.</p>}
         {hasAvailableShortcuts(port) && (
           port.shortcuts.length > 0 ? (
             <ul aria-label="Atalhos do diário">
               {port.shortcuts.map(entry => (
                 <li key={entry.query}>
-                  <button type="button" onClick={() => handoff(entry)}
+                  <button type="button" aria-disabled={busy} onClick={() => handoff(entry)}
                     style={{ maxWidth: "100%", overflowWrap: "anywhere" }}>{entry.query}</button>
                 </li>
               ))}
             </ul>
           ) : port.kind === "exhausted" ? <p role="status">Nenhum atalho encontrado no diário.</p> : null
+        )}
+        {port.kind === "partial" && (
+          <button type="button" aria-disabled={busy}
+            onClick={event => { void runOperation("more", event.currentTarget); }}>
+            Carregar mais
+          </button>
         )}
       </section>
       <section id={searchId} aria-labelledby={`${searchId}-title`} hidden={current.panel !== "search"}>
