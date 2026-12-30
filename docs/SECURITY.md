@@ -112,3 +112,17 @@ a V1. A leitura de turnos anteriores é limitada ao dono/conversa e ao corte
 anterior, sem consulta global do dono ou gravação. A ligação futura da
 autenticação/controle de replay produtivos e da autoridade de áudio/imagem
 permanece pendente e não é substituída por hash ou fixture.
+
+
+A composição inativa do lifecycle de origem verificada usa o mesmo grant
+efêmero assinado no writer, readback e claim persistente nativo. Não permite
+persistir origem fornecida como objeto estrutural sem grant. A política
+oficial de anonimização permanece vigente (rawTextStored=false,
+text/transcript nulos); apenas sua projeção byte-idêntica permite este ensaio
+e não implica ausência comprovada de dados pessoais. Nenhum hash de conteúdo
+é persistido e a perda do grant não permite reconstrução do original.
+Contexto sanitizado do mesmo escopo é marcado como tal e não é prova
+material. Perda observada de propriedade interrompe aquisição/consultas
+subsequentes e nenhum dry-run marca processado ou grava efeitos de refeição
+ou envio. A liberação do lease não garante unicidade permanente de execução.
+Nenhuma credencial, integração produtiva, política de retenção ou flag mudou.

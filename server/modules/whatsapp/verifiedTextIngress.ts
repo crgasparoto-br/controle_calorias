@@ -1,0 +1,156 @@
+/** Existing exact signed text ingress proof, shared by the inactive reader
+ * and native verified-origin persistence. Pure channel authority: no DB
+ * defaults, credentials, resolver, provider dispatch, or active route.
+ */
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { TextDecoder } from "node:util";
+import { z } from "zod";
+import { extractIndexedWhatsAppWebhookMessages } from "./webhookEnvelope";
+import type { WhatsAppMaterialConnectionRepository } from "../../repositories/whatsappRepository";
+import type { AppendMessageResult, VerifiedWhatsAppInboundOrigin } from "../../repositories/whatsappConversationRepository";
+
+export type SignedTextIngressInput = { rawBody: Uint8Array; signature: string | null; messageId: string };
+type IngressBlocked = { status: "blocked"; reason: "invalid_ingress" | "media_authority_unavailable" | "connection_unavailable" };
+const fail = (reason: IngressBlocked["reason"]): IngressBlocked => ({ status: "blocked", reason });
+export type VerifiedInboundOriginGrant = Readonly<{ kind: "verified-wa-inbound-origin" }>;
+type OriginState = {
+  phase: "fresh" | "writing" | "written" | "reading";
+  read: () => VerifiedWhatsAppInboundOrigin;
+  binding?: { messageId: number; conversationId: number };
+  readerBound?: boolean;
+};
+const verifiedOrigins = new WeakMap<VerifiedInboundOriginGrant, OriginState>();
+const verifiedReaders = new WeakMap<object, VerifiedInboundOriginGrant>();
+export function consumeVerifiedInboundOrigin(grant: VerifiedInboundOriginGrant): VerifiedWhatsAppInboundOrigin | null {
+  const state = verifiedOrigins.get(grant);
+  if (!state || state.phase !== "fresh") return null;
+  state.phase = "writing";
+  return state.read();
+}
+/** Bind the very same grant to the canonical persisted projection. The
+ * repository has already checked the transaction and verified FK. No raw
+ * source is recovered from the stored row. */
+export function bindVerifiedInboundOrigin(grant: VerifiedInboundOriginGrant, persisted: AppendMessageResult): boolean {
+  const state = verifiedOrigins.get(grant);
+  if (!state || state.phase !== "writing") return false;
+  const origin = state.read(), row = persisted.message;
+  if (!positive(row.id) || !positive(row.conversationId) ||
+      row.userId !== origin.userId || row.externalMessageId !== origin.externalMessageId ||
+      row.rawTextStored !== false || row.text !== null || row.sanitizedText !== origin.text ||
+      row.occurredAt?.getTime() !== origin.occurredAtMs) return false;
+  state.binding = { messageId: row.id, conversationId: row.conversationId };
+  state.phase = "written";
+  return true;
+}
+export function consumeVerifiedSourceBinding(grant: VerifiedInboundOriginGrant, expected: {
+  messageId: number; conversationId: number; ownerUserId: number; connectionId: number;
+}): boolean {
+  const state = verifiedOrigins.get(grant);
+  if (!state || state.phase !== "written" || !state.binding) return false;
+  const origin = state.read();
+  if (expected.messageId !== state.binding.messageId || expected.conversationId !== state.binding.conversationId ||
+      expected.ownerUserId !== origin.userId || expected.connectionId !== origin.connectionId) return false;
+  state.phase = "reading";
+  return true;
+}
+export function bindVerifiedSourceReader(grant: VerifiedInboundOriginGrant, reader: object): boolean {
+  const state = verifiedOrigins.get(grant);
+  if (state?.phase !== "reading" || state.readerBound || verifiedReaders.has(reader)) return false;
+  state.readerBound = true;
+  verifiedReaders.set(reader, grant);
+  return true;
+}
+export function verifiedGrantForSourceReader(reader: object) {
+  // The marker survives invalidation while this reader is retained; it must
+  // not fall back to the unclaimed path after release or failure.
+  return verifiedReaders.get(reader) ?? null;
+}
+export function invalidateVerifiedInboundOrigin(grant: VerifiedInboundOriginGrant) {
+  verifiedOrigins.delete(grant);
+}
+
+// Deliberately narrow text-only wire shape: undeclared media, quote/context,
+// interactive operations or format changes may not be silently dropped.
+const plainTextMessage = z.strictObject({
+  id: z.string(), from: z.string(), timestamp: z.string(), type: z.literal("text"),
+  text: z.strictObject({ body: z.string() }),
+});
+function safeId(value: unknown, limit = 128): value is string {
+  return typeof value === "string" && value.length > 0 && value.length <= limit &&
+    value.trim() === value && !/[\x00-\x1f\x7f]/u.test(value);
+}
+function positive(value: number) { return Number.isSafeInteger(value) && value > 0; }
+function verifiedPayload(raw: Uint8Array, signature: string | null, key: Uint8Array) {
+  if (!(raw instanceof Uint8Array) || raw.byteLength < 1 || raw.byteLength > 1_000_000 ||
+    !(key instanceof Uint8Array) || key.byteLength < 32 || key.byteLength > 128 ||
+    typeof signature !== "string" || !/^sha256=[a-f0-9]{64}$/u.test(signature)) return null;
+  const bytes = Buffer.from(raw), signingKey = Buffer.from(key);
+  const digest = createHmac("sha256", signingKey).update(bytes).digest();
+  if (!timingSafeEqual(digest, Buffer.from(signature.slice(7), "hex"))) return null;
+  try {
+    // Snapshot verified bytes; reject invalid UTF-8 (including a BOM).
+    const decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    return JSON.parse(decoded) as unknown;
+  } catch { return null; }
+}
+function validAt(value: Date, at: number) {
+  return value instanceof Date && value.getTime() <= at;
+}
+export async function verifySignedWhatsAppText(input: SignedTextIngressInput, deps: {
+  now: Date; expectedChannelId: string; syntheticSigningKey: Uint8Array; maximumTextLength: number;
+  findConnections: WhatsAppMaterialConnectionRepository["findMaterialActiveConnections"];
+}) {
+  const at = deps.now.getTime();
+  if (!positive(deps.maximumTextLength) || deps.maximumTextLength > 1_000_000) return fail("invalid_ingress");
+  const monotonicNow = performance.now.bind(performance);
+  const preparedAt = monotonicNow();
+  const currentAt = () => at + Math.max(0, Math.floor(monotonicNow() - preparedAt));
+  const channel = deps.expectedChannelId, messageId = input.messageId;
+  const payload = verifiedPayload(input.rawBody, input.signature, deps.syntheticSigningKey);
+  if (!payload || !safeId(channel) || !safeId(messageId) || !Number.isFinite(at)) return fail("invalid_ingress");
+  const envelope = payload as { object?: unknown; entry?: Array<{ changes?: Array<{ field?: unknown; value?: { messages?: unknown[] } }> }> };
+  if (envelope.object !== "whatsapp_business_account" || !Array.isArray(envelope.entry)) return fail("invalid_ingress");
+  const indexed = extractIndexedWhatsAppWebhookMessages(payload);
+  const selected = indexed.filter(item => item.message.id === messageId);
+  // Duplicate provider ids anywhere in the actual hierarchy are ambiguous.
+  if (selected.length !== 1) return fail("invalid_ingress");
+  const message = selected[0].message;
+  const change = envelope.entry[message.entryIndex]?.changes?.[message.changeIndex];
+  if (change?.field !== "messages")
+    return fail("invalid_ingress");
+  if (message.channelPhoneNumberId !== channel || typeof message.from !== "string" ||
+      !/^[1-9][0-9]{9,15}$/u.test(message.from) ||
+      typeof message.timestamp !== "string" || !/^[1-9][0-9]{9}$/u.test(message.timestamp))
+    return fail("invalid_ingress");
+  const phone = message.from, occurredAt = Number(message.timestamp) * 1000;
+  if (occurredAt > at) return fail("invalid_ingress");
+  const rawMessage = change.value?.messages?.[message.messageIndex];
+  const parsed = plainTextMessage.safeParse(rawMessage);
+  if (!parsed.success) return fail("media_authority_unavailable");
+  const text = parsed.data.text.body;
+  if (typeof text !== "string" || !text.trim() || text.length > deps.maximumTextLength ||
+      Buffer.from(text, "utf8").toString("utf8") !== text)
+    return fail("invalid_ingress");
+
+  const findConnections = deps.findConnections;
+  let active: Awaited<ReturnType<WhatsAppMaterialConnectionRepository["findMaterialActiveConnections"]>>;
+  try { active = structuredClone(await findConnections(phone)); }
+  catch { return fail("connection_unavailable"); }
+  // Legacy phone normalization may produce aliases but cannot establish
+  // independent ownership. Require one active, exact registered number.
+  if (!active || active.length !== 1 || !active[0] || active[0].phoneNumber !== phone ||
+      active[0].status !== "active" || !positive(active[0].userId) || !positive(active[0].id) ||
+      !validAt(active[0].createdAt, occurredAt) || !validAt(active[0].updatedAt, occurredAt))
+    return fail("connection_unavailable");
+  const ownerUserId = active[0].userId, connectionId = active[0].id;
+  const grant: VerifiedInboundOriginGrant = Object.freeze({ kind: "verified-wa-inbound-origin" });
+  const origin = Object.freeze({ userId: ownerUserId, connectionId, phoneNumber: phone, externalMessageId: messageId,
+    text, occurredAtMs: occurredAt, connectionCreatedAtMs: active[0].createdAt.getTime(),
+    connectionUpdatedAtMs: active[0].updatedAt.getTime() });
+  // Only the signed-byte verifier can issue this one-shot in-process handle.
+  // Never use a caller's plaintext/ids as a substitute for this authority.
+  verifiedOrigins.set(grant, { phase: "fresh", read: () => Object.freeze({ ...origin, observedAtMs: currentAt() }) });
+  return { status: "verified" as const, snapshot: Object.freeze({
+    at, currentAt, channel, messageId, phone, occurredAt, text, active, ownerUserId, connectionId, grant,
+  }) };
+}

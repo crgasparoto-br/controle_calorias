@@ -3,11 +3,13 @@ import { and, asc, desc, eq, gt, gte, isNotNull, isNull, lt, or } from "drizzle-
 import {
   whatsappConversationMessages,
   whatsappConversations,
+  whatsappConnections,
   whatsappConversationSummaries,
   whatsappMessageDomainLinks,
 } from "../../drizzle/schema";
-import { sanitizeSampleForLearning } from "../modules/aiLearningPrivacy";
+import { AI_LEARNING_PRIVACY_POLICY_VERSION, sanitizeSampleForLearning } from "../modules/aiLearningPrivacy";
 import { isConversationActive } from "../modules/whatsapp/conversationPolicy";
+import { bindVerifiedInboundOrigin, consumeVerifiedInboundOrigin, invalidateVerifiedInboundOrigin, type VerifiedInboundOriginGrant } from "../modules/whatsapp/verifiedTextIngress";
 
 type DbProvider = () => Promise<any | null>;
 type PersistenceWarningHandler = (scope: string, error: unknown) => void;
@@ -104,6 +106,30 @@ export type WhatsAppMaterialSourceRepository = {
     Promise<WhatsAppConversationMessageRecord[] | null>;
 };
 
+/** Native opt-in persistence for an already verified textual ingress.
+ * Epoch values are immutable; the adapter must authenticate raw input before
+ * requesting this operation. The repository independently checks its binding.
+ */
+export type VerifiedWhatsAppInboundOrigin = Readonly<{
+  userId: number; connectionId: number; phoneNumber: string; externalMessageId: string;
+  text: string; occurredAtMs: number; observedAtMs: number;
+  connectionCreatedAtMs: number; connectionUpdatedAtMs: number;
+}>;
+/** Retained, policy-sanitized projection readback for the verified lifecycle
+ * lane only. This is not a source of original raw bytes. */
+export type WhatsAppVerifiedMaterialSourceRepository = {
+  findVerifiedMaterialSource(input: { ownerUserId: number; connectionId: number; messageId: number;
+    externalMessageId: string; phoneNumber: string; at: Date; signedText: string; occurredAtMs: number }):
+      Promise<{ message: WhatsAppConversationMessageRecord; conversation: WhatsAppConversationRecord } | null>;
+  findVerifiedMaterialPreviousMessages(input: { ownerUserId: number; connectionId: number; phoneNumber: string;
+    conversationId: number; beforeOccurredAt: Date; beforeId: number; at: Date; afterOccurredAt: Date; afterCreatedAt: Date }):
+      Promise<WhatsAppConversationMessageRecord[] | null>;
+};
+
+export type WhatsAppVerifiedOriginRepository = {
+  beginVerifiedInboundMessage(grant: VerifiedInboundOriginGrant): Promise<AppendMessageResult | null>;
+};
+
 function buildIdempotencyKey(input: AppendMessageInput): string {
   const channel = "whatsapp";
   if (input.externalMessageId) {
@@ -143,7 +169,7 @@ function getMysqlInsertId(result: unknown) {
   return Number.isFinite(insertId) ? insertId : 0;
 }
 
-function buildTextFields(input: AppendMessageInput, occurredAtIso: string) {
+function buildTextFields(input: Pick<AppendMessageInput, "text" | "transcript" | "allowRawContentStorage">, occurredAtIso: string) {
   const rawText = input.text ?? null;
   const rawTranscript = input.transcript ?? null;
 
@@ -182,11 +208,312 @@ function buildTextFields(input: AppendMessageInput, occurredAtIso: string) {
   };
 }
 
+async function touchConversation(db: any, existing: WhatsAppConversationRecord, now: Date): Promise<WhatsAppConversationRecord> {
+  // CAS (issue #767): evita que duas requisições concorrentes do mesmo usuário
+  // corrompam lastActivityAt/version com um UPDATE cego. Uma corrida perdida aqui
+  // não é um erro — a outra requisição já tocou lastActivityAt, o que é suficiente.
+  const result = await db
+    .update(whatsappConversations)
+    .set({ lastActivityAt: now, version: existing.version + 1 })
+    .where(and(eq(whatsappConversations.id, existing.id), eq(whatsappConversations.version, existing.version)));
+  if (getMysqlAffectedRows(result) === 0) {
+    const [reread] = await db
+      .select()
+      .from(whatsappConversations)
+      .where(eq(whatsappConversations.id, existing.id))
+      .limit(1);
+    return reread ?? { ...existing, lastActivityAt: now };
+  }
+  return { ...existing, lastActivityAt: now, version: existing.version + 1 };
+}
+
+async function createConversation(db: any, userId: number, whatsappConnectionId: number | null, phoneNumber: string, now: Date): Promise<WhatsAppConversationRecord | null> {
+  const inserted = await db.insert(whatsappConversations).values({
+    userId,
+    whatsappConnectionId,
+    phoneNumber,
+    status: "active",
+    startedAt: now,
+    lastActivityAt: now,
+    version: 0,
+  });
+  const insertedId = getMysqlInsertId(inserted);
+
+  const [created] = await db
+    .select()
+    .from(whatsappConversations)
+    .where(eq(whatsappConversations.id, insertedId))
+    .limit(1);
+
+  return created ?? null;
+}
+
+async function appendMessageToDb(db: any, input: AppendMessageInput, idempotencyKey: string, textFields: ReturnType<typeof buildTextFields>): Promise<AppendMessageResult | null> {
+  const inserted = await db.insert(whatsappConversationMessages).values({
+    conversationId: input.conversationId,
+    userId: input.userId,
+    direction: input.direction,
+    channel: "whatsapp",
+    externalMessageId: input.externalMessageId ?? null,
+    idempotencyKey,
+    contentType: input.contentType,
+    rawTextStored: textFields.rawTextStored,
+    text: textFields.text,
+    sanitizedText: textFields.sanitizedText,
+    transcript: textFields.transcript,
+    sanitizedTranscript: textFields.sanitizedTranscript,
+    mediaStorageKey: input.mediaStorageKey ?? null,
+    mediaMimeType: input.mediaMimeType ?? null,
+    captionText: input.captionText ?? null,
+    privacyPolicyVersion: textFields.privacyPolicyVersion,
+    retentionExpiresAt: textFields.retentionExpiresAt ? new Date(textFields.retentionExpiresAt) : null,
+    respondsToMessageId: input.respondsToMessageId ?? null,
+    occurredAt: input.occurredAt,
+    processedAt: input.processedAt ?? null,
+  });
+  const insertedId = getMysqlInsertId(inserted);
+
+  const [created] = await db
+    .select()
+    .from(whatsappConversationMessages)
+    .where(eq(whatsappConversationMessages.id, insertedId))
+    .limit(1);
+
+  return created ? { message: created, wasNewInsert: true } : null;
+}
+
+function positive(value: number) { return Number.isSafeInteger(value) && value > 0; }
+function originToken(value: string, limit: number) {
+  return typeof value === "string" && value.length > 0 && value.length <= limit &&
+    value.trim() === value && !/[\u0000-\u001f\u007f]/u.test(value);
+}
+function originValid(origin: VerifiedWhatsAppInboundOrigin) {
+  return positive(origin.userId) && positive(origin.connectionId) && originToken(origin.externalMessageId, 128) &&
+    typeof origin.phoneNumber === "string" && /^[1-9][0-9]{9,15}$/u.test(origin.phoneNumber) &&
+    typeof origin.text === "string" && origin.text.trim().length > 0 &&
+    Buffer.from(origin.text, "utf8").toString("utf8") === origin.text &&
+    positive(origin.occurredAtMs) && positive(origin.observedAtMs) &&
+    positive(origin.connectionCreatedAtMs) && positive(origin.connectionUpdatedAtMs) &&
+    origin.connectionCreatedAtMs <= origin.occurredAtMs && origin.connectionUpdatedAtMs <= origin.occurredAtMs &&
+    origin.occurredAtMs <= origin.observedAtMs;
+}
+function verifiedConversationScope(row: WhatsAppConversationRecord, origin: VerifiedWhatsAppInboundOrigin) {
+  return row.userId === origin.userId && row.whatsappConnectionId === origin.connectionId &&
+    row.phoneNumber === origin.phoneNumber && row.status === "active" && row.endedAt === null;
+}
+function verifiedTextReadback(row: WhatsAppConversationMessageRecord, origin: VerifiedWhatsAppInboundOrigin, conversationId: number, projection: ReturnType<typeof buildTextFields>) {
+  return row.userId === origin.userId && row.conversationId === conversationId &&
+    row.direction === "inbound" && row.contentType === "text" && row.channel === "whatsapp" &&
+    row.externalMessageId === origin.externalMessageId &&
+    row.idempotencyKey === `whatsapp:inbound:${origin.externalMessageId}` &&
+    row.rawTextStored === false && row.text === null && row.sanitizedText === origin.text &&
+    row.privacyPolicyVersion === projection.privacyPolicyVersion &&
+    row.captionText === null && row.transcript === null && row.mediaStorageKey === null && row.mediaMimeType === null &&
+    row.processedAt === null && row.occurredAt instanceof Date && row.occurredAt.getTime() === origin.occurredAtMs &&
+    row.createdAt instanceof Date && row.createdAt.getTime() >= origin.occurredAtMs &&
+    row.retentionExpiresAt instanceof Date && row.retentionExpiresAt.getTime() === Date.parse(projection.retentionExpiresAt!) &&
+    row.retentionExpiresAt.getTime() > origin.observedAtMs;
+}
+function verifiedPersistenceTimes(message: WhatsAppConversationMessageRecord, conversation: WhatsAppConversationRecord) {
+  return message.createdAt instanceof Date && conversation.startedAt instanceof Date && conversation.createdAt instanceof Date &&
+    conversation.startedAt.getTime() <= message.createdAt.getTime() && conversation.createdAt.getTime() <= message.createdAt.getTime();
+}
+function requireVerified<T>(value: T | null | undefined, predicate: (item: T) => boolean): T {
+  if (!value || !predicate(value)) throw new Error("verified-origin-conflict");
+  return value;
+}
+
+async function lockVerifiedConnection(tx: any, origin: VerifiedWhatsAppInboundOrigin, phones: string[]) {
+  const rows = await tx.select().from(whatsappConnections).where(and(
+    eq(whatsappConnections.status, "active"),
+    or(...phones.map(phone => eq(whatsappConnections.phoneNumber, phone))),
+  )).orderBy(asc(whatsappConnections.id)).limit(2).for("update");
+  if (rows.length !== 1) throw new Error("verified-origin-connection");
+  const connection = rows[0];
+  if (connection.id !== origin.connectionId || connection.userId !== origin.userId ||
+      connection.phoneNumber !== origin.phoneNumber || connection.status !== "active" ||
+      connection.createdAt?.getTime() !== origin.connectionCreatedAtMs ||
+      connection.updatedAt?.getTime() !== origin.connectionUpdatedAtMs)
+    throw new Error("verified-origin-connection");
+}
+
+async function readVerifiedConversation(tx: any, conversationId: number, origin: VerifiedWhatsAppInboundOrigin) {
+  const [row] = await tx.select().from(whatsappConversations).where(and(
+    eq(whatsappConversations.id, conversationId), eq(whatsappConversations.userId, origin.userId),
+    eq(whatsappConversations.whatsappConnectionId, origin.connectionId),
+    eq(whatsappConversations.phoneNumber, origin.phoneNumber),
+  )).limit(1).for("update");
+  return requireVerified<WhatsAppConversationRecord>(row, item => verifiedConversationScope(item, origin));
+}
+
+async function readVerifiedDuplicate(tx: any, origin: VerifiedWhatsAppInboundOrigin, key: string, projection: ReturnType<typeof buildTextFields>): Promise<AppendMessageResult | null> {
+  // Read only identity metadata until ownership is checked. A foreign message
+  // with this globally unique provider id must never expose its text.
+  const rows = await tx.select({ id: whatsappConversationMessages.id, userId: whatsappConversationMessages.userId,
+    conversationId: whatsappConversationMessages.conversationId, externalMessageId: whatsappConversationMessages.externalMessageId })
+    .from(whatsappConversationMessages).where(eq(whatsappConversationMessages.idempotencyKey, key))
+    .limit(2).for("update");
+  if (!rows.length) return null;
+  if (rows.length !== 1 || rows[0].userId !== origin.userId || rows[0].externalMessageId !== origin.externalMessageId)
+    throw new Error("verified-origin-duplicate-conflict");
+  const identity = rows[0];
+  const conversation = await readVerifiedConversation(tx, identity.conversationId, origin);
+  if (!isConversationActive(conversation, new Date(origin.observedAtMs))) throw new Error("verified-origin-duplicate-expired");
+  const links = await tx.select({ id: whatsappMessageDomainLinks.id }).from(whatsappMessageDomainLinks)
+    .where(eq(whatsappMessageDomainLinks.messageId, identity.id)).limit(1).for("update");
+  const responses = await tx.select({ id: whatsappConversationMessages.id }).from(whatsappConversationMessages)
+    .where(and(eq(whatsappConversationMessages.conversationId, conversation.id),
+      eq(whatsappConversationMessages.respondsToMessageId, identity.id),
+      eq(whatsappConversationMessages.direction, "outbound"))).limit(1).for("update");
+  if (links.length || responses.length) throw new Error("verified-origin-duplicate-effects");
+  const [message] = await tx.select().from(whatsappConversationMessages).where(and(
+    eq(whatsappConversationMessages.id, identity.id), eq(whatsappConversationMessages.userId, origin.userId),
+    eq(whatsappConversationMessages.conversationId, conversation.id),
+  )).limit(1).for("update");
+  return { message: requireVerified<WhatsAppConversationMessageRecord>(message,
+    row => verifiedTextReadback(row, origin, conversation.id, projection) && verifiedPersistenceTimes(row, conversation)), wasNewInsert: false };
+}
+
+async function verifiedActiveConversation(tx: any, origin: VerifiedWhatsAppInboundOrigin) {
+  const now = new Date(origin.observedAtMs);
+  const rows = await tx.select().from(whatsappConversations).where(and(
+    eq(whatsappConversations.userId, origin.userId),
+    eq(whatsappConversations.whatsappConnectionId, origin.connectionId),
+    eq(whatsappConversations.phoneNumber, origin.phoneNumber),
+    eq(whatsappConversations.status, "active"),
+  )).orderBy(desc(whatsappConversations.id)).limit(2).for("update");
+  if (rows.length > 1) throw new Error("verified-origin-ambiguous-conversation");
+  const existing = rows[0] as WhatsAppConversationRecord | undefined;
+  if (existing && isConversationActive(existing, now)) {
+    if (!verifiedConversationScope(existing, origin) || existing.lastActivityAt.getTime() > now.getTime())
+      throw new Error("verified-origin-conversation");
+    await touchConversation(tx, existing, now);
+    return readVerifiedConversation(tx, existing.id, origin);
+  }
+  if (existing) {
+    const result = await tx.update(whatsappConversations).set({ status: "expired", endedAt: now, version: existing.version + 1 })
+      .where(and(eq(whatsappConversations.id, existing.id), eq(whatsappConversations.version, existing.version)));
+    if (getMysqlAffectedRows(result) !== 1) throw new Error("verified-origin-conversation");
+  }
+  const created = requireVerified(await createConversation(tx, origin.userId, origin.connectionId, origin.phoneNumber, now),
+    item => verifiedConversationScope(item, origin));
+  return readVerifiedConversation(tx, created.id, origin);
+}
+
+async function persistVerifiedOrigin(tx: any, origin: VerifiedWhatsAppInboundOrigin, phones: string[], projection: ReturnType<typeof buildTextFields>): Promise<AppendMessageResult> {
+  await lockVerifiedConnection(tx, origin, phones);
+  const key = `whatsapp:inbound:${origin.externalMessageId}`;
+  const duplicate = await readVerifiedDuplicate(tx, origin, key, projection);
+  if (duplicate) return duplicate;
+  const conversation = await verifiedActiveConversation(tx, origin);
+  const input: AppendMessageInput = {
+    conversationId: conversation.id, userId: origin.userId, direction: "inbound", externalMessageId: origin.externalMessageId,
+    contentType: "text", text: origin.text, occurredAt: new Date(origin.occurredAtMs), allowRawContentStorage: true,
+  };
+  // Native append shares the existing insert and readback. A duplicate-key
+  // conflict here throws and rolls back this transaction, no legacy fallback.
+  return requireVerified(await appendMessageToDb(tx, input, buildIdempotencyKey(input), projection),
+    result => result.wasNewInsert && verifiedTextReadback(result.message, origin, conversation.id, projection) &&
+      verifiedPersistenceTimes(result.message, conversation));
+}
+
 export function createDrizzleWhatsAppConversationRepository(deps: {
   getDb: DbProvider;
   onWarning: PersistenceWarningHandler;
-}): WhatsAppConversationRepository & WhatsAppMaterialSourceRepository {
+  /** Canonical phone lookup policy provided only by the trusted composition. */
+  phoneVariants?: (phone: string) => string[];
+}): WhatsAppConversationRepository & WhatsAppMaterialSourceRepository & WhatsAppVerifiedOriginRepository & WhatsAppVerifiedMaterialSourceRepository {
+  const phoneVariants = deps.phoneVariants;
   return {
+    async beginVerifiedInboundMessage(grant) {
+      // Consumption belongs at the write boundary: neither a shaped
+      // plaintext object nor a previously consumed grant can reach SQL.
+      const origin = consumeVerifiedInboundOrigin(grant);
+      if (!origin) return null;
+      let bound = false;
+      try {
+        if (!phoneVariants || !originValid(origin)) return null;
+        const phones = [...phoneVariants(origin.phoneNumber)];
+        if (!phones.length || phones.length > 2 || !phones.includes(origin.phoneNumber)) return null;
+        // The existing operational privacy policy must NOT be bypassed.
+        // Only a signed text whose official sanitized projection is
+        // byte-identical is eligible. Equality is not proof of anonymization.
+        // Raw text/transcript stay null on disk.
+        const projection = buildTextFields({ text: origin.text, allowRawContentStorage: true }, new Date(origin.occurredAtMs).toISOString());
+        if (projection.rawTextStored || projection.text !== null || projection.transcript !== null ||
+            projection.sanitizedText !== origin.text || !projection.privacyPolicyVersion ||
+            !projection.retentionExpiresAt || Date.parse(projection.retentionExpiresAt) <= origin.observedAtMs)
+          return null;
+        const db = await deps.getDb();
+        if (!db || typeof db.transaction !== "function") return null;
+        const persisted = await db.transaction((tx: any) => persistVerifiedOrigin(tx, origin, phones, projection));
+        bound = bindVerifiedInboundOrigin(grant, persisted);
+        return bound ? persisted : null;
+      } catch {
+        // Never log source text, sender or SQL parameters.
+        return null;
+      } finally {
+        if (!bound) invalidateVerifiedInboundOrigin(grant);
+      }
+    },
+
+    async findVerifiedMaterialSource({ ownerUserId, connectionId, messageId, externalMessageId, phoneNumber, at, signedText, occurredAtMs }) {
+      const db = await deps.getDb();
+      if (!db) return null;
+      try {
+        const projection = buildTextFields({ text: signedText, allowRawContentStorage: true }, new Date(occurredAtMs).toISOString());
+        if (projection.rawTextStored || projection.text !== null || projection.transcript !== null ||
+            projection.sanitizedText !== signedText || !projection.privacyPolicyVersion || !projection.retentionExpiresAt ||
+            Date.parse(projection.retentionExpiresAt) <= at.getTime()) return null;
+        const rows = await db.select().from(whatsappConversationMessages).where(and(
+          eq(whatsappConversationMessages.id, messageId),
+          eq(whatsappConversationMessages.userId, ownerUserId),
+          eq(whatsappConversationMessages.direction, "inbound"),
+          eq(whatsappConversationMessages.contentType, "text"),
+          eq(whatsappConversationMessages.externalMessageId, externalMessageId),
+          eq(whatsappConversationMessages.idempotencyKey, `whatsapp:inbound:${externalMessageId}`),
+          eq(whatsappConversationMessages.rawTextStored, false),
+          isNull(whatsappConversationMessages.text), isNotNull(whatsappConversationMessages.sanitizedText),
+          gt(whatsappConversationMessages.retentionExpiresAt, at),
+        )).limit(2);
+        if (rows.length !== 1) return null;
+        const message = rows[0] as WhatsAppConversationMessageRecord;
+        if (message.sanitizedText !== signedText || message.privacyPolicyVersion !== projection.privacyPolicyVersion ||
+            message.retentionExpiresAt?.getTime() !== Date.parse(projection.retentionExpiresAt) ||
+            message.occurredAt?.getTime() !== occurredAtMs) return null;
+        const conversations = await db.select().from(whatsappConversations).where(and(
+          eq(whatsappConversations.id, message.conversationId),
+          eq(whatsappConversations.userId, ownerUserId),
+          eq(whatsappConversations.whatsappConnectionId, connectionId),
+          eq(whatsappConversations.phoneNumber, phoneNumber),
+        )).limit(2);
+        return conversations.length === 1 ? { message, conversation: conversations[0] } : null;
+      } catch { return null; }
+    },
+
+    async findVerifiedMaterialPreviousMessages({ ownerUserId, connectionId, phoneNumber, conversationId, beforeOccurredAt, beforeId, at, afterOccurredAt, afterCreatedAt }) {
+      const db = await deps.getDb();
+      if (!db) return null;
+      try {
+        const conversations = await db.select({ id: whatsappConversations.id }).from(whatsappConversations).where(and(
+          eq(whatsappConversations.id, conversationId), eq(whatsappConversations.userId, ownerUserId),
+          eq(whatsappConversations.whatsappConnectionId, connectionId), eq(whatsappConversations.phoneNumber, phoneNumber),
+        )).limit(2);
+        if (conversations.length !== 1) return null;
+        return await db.select().from(whatsappConversationMessages).where(and(
+          eq(whatsappConversationMessages.userId, ownerUserId),
+          eq(whatsappConversationMessages.conversationId, conversationId),
+          eq(whatsappConversationMessages.direction, "inbound"), eq(whatsappConversationMessages.contentType, "text"),
+          eq(whatsappConversationMessages.rawTextStored, false),
+          isNull(whatsappConversationMessages.text), isNotNull(whatsappConversationMessages.sanitizedText),
+          eq(whatsappConversationMessages.privacyPolicyVersion, AI_LEARNING_PRIVACY_POLICY_VERSION),
+          gt(whatsappConversationMessages.retentionExpiresAt, at),
+          lt(whatsappConversationMessages.occurredAt, beforeOccurredAt), lt(whatsappConversationMessages.id, beforeId),
+          gte(whatsappConversationMessages.occurredAt, afterOccurredAt), gte(whatsappConversationMessages.createdAt, afterCreatedAt),
+        )).orderBy(desc(whatsappConversationMessages.occurredAt), desc(whatsappConversationMessages.id)).limit(8);
+      } catch { return null; }
+    },
+
     async findMaterialSource({ ownerUserId, externalMessageId, phoneNumber, at }) {
       const db = await deps.getDb();
       if (!db) return null;
@@ -248,22 +575,7 @@ export function createDrizzleWhatsAppConversationRepository(deps: {
           .limit(1);
 
         if (existing && isConversationActive(existing, now)) {
-          // CAS (issue #767): evita que duas requisições concorrentes do mesmo usuário
-          // corrompam lastActivityAt/version com um UPDATE cego. Uma corrida perdida aqui
-          // não é um erro — a outra requisição já tocou lastActivityAt, o que é suficiente.
-          const result = await db
-            .update(whatsappConversations)
-            .set({ lastActivityAt: now, version: existing.version + 1 })
-            .where(and(eq(whatsappConversations.id, existing.id), eq(whatsappConversations.version, existing.version)));
-          if (getMysqlAffectedRows(result) === 0) {
-            const [reread] = await db
-              .select()
-              .from(whatsappConversations)
-              .where(eq(whatsappConversations.id, existing.id))
-              .limit(1);
-            return reread ?? { ...existing, lastActivityAt: now };
-          }
-          return { ...existing, lastActivityAt: now, version: existing.version + 1 };
+          return await touchConversation(db, existing, now);
         }
 
         if (existing && existing.status === "active") {
@@ -273,24 +585,7 @@ export function createDrizzleWhatsAppConversationRepository(deps: {
             .where(and(eq(whatsappConversations.id, existing.id), eq(whatsappConversations.version, existing.version)));
         }
 
-        const inserted = await db.insert(whatsappConversations).values({
-          userId,
-          whatsappConnectionId,
-          phoneNumber,
-          status: "active",
-          startedAt: now,
-          lastActivityAt: now,
-          version: 0,
-        });
-        const insertedId = getMysqlInsertId(inserted);
-
-        const [created] = await db
-          .select()
-          .from(whatsappConversations)
-          .where(eq(whatsappConversations.id, insertedId))
-          .limit(1);
-
-        return created ?? null;
+        return await createConversation(db, userId, whatsappConnectionId, phoneNumber, now);
       } catch (error) {
         deps.onWarning("WhatsApp conversation create/get skipped", error);
         return null;
@@ -306,37 +601,7 @@ export function createDrizzleWhatsAppConversationRepository(deps: {
       const textFields = buildTextFields(input, occurredAtIso);
 
       try {
-        const inserted = await db.insert(whatsappConversationMessages).values({
-          conversationId: input.conversationId,
-          userId: input.userId,
-          direction: input.direction,
-          channel: "whatsapp",
-          externalMessageId: input.externalMessageId ?? null,
-          idempotencyKey,
-          contentType: input.contentType,
-          rawTextStored: textFields.rawTextStored,
-          text: textFields.text,
-          sanitizedText: textFields.sanitizedText,
-          transcript: textFields.transcript,
-          sanitizedTranscript: textFields.sanitizedTranscript,
-          mediaStorageKey: input.mediaStorageKey ?? null,
-          mediaMimeType: input.mediaMimeType ?? null,
-          captionText: input.captionText ?? null,
-          privacyPolicyVersion: textFields.privacyPolicyVersion,
-          retentionExpiresAt: textFields.retentionExpiresAt ? new Date(textFields.retentionExpiresAt) : null,
-          respondsToMessageId: input.respondsToMessageId ?? null,
-          occurredAt: input.occurredAt,
-          processedAt: input.processedAt ?? null,
-        });
-        const insertedId = getMysqlInsertId(inserted);
-
-        const [created] = await db
-          .select()
-          .from(whatsappConversationMessages)
-          .where(eq(whatsappConversationMessages.id, insertedId))
-          .limit(1);
-
-        return created ? { message: created, wasNewInsert: true } : null;
+        return await appendMessageToDb(db, input, idempotencyKey, textFields);
       } catch (error) {
         if (isDuplicateEntryError(error)) {
           const existing = await this.findByIdempotencyKey(idempotencyKey);

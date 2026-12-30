@@ -29,6 +29,8 @@ import { diagnoseFoodMaterialClarificationEvidence, createPinnedLinguisticReader
 import { isUnqualifiedSpoonUnit, readWrittenMetricPhrase } from "./linguisticSurface";
 import { resolveFoodObservations } from "./resolver";
 import type { FoodKnowledgeStore } from "./knowledgeRead";
+import { ensureCurrentVerifiedSourceAllowed, isCurrentVerifiedSourceScopeActive } from "../../_core/effectFenceContext";
+import { verifiedGrantForSourceReader } from "../whatsapp/verifiedTextIngress";
 import { readMaterialContext, type MaterialContextReader } from "./materialAcquisitionContext";
 import { digestOriginalMaterialTurn, sourceTurnSchema, originalSourceDigestSchema,
   type SourceTurn, type MaterialOriginalTurnReader } from "./materialAcquisitionSource";
@@ -230,13 +232,29 @@ export async function acquireMaterialTurn(
   // Pin every reference before the first suspension, including the
   // independently authenticated source reader. The data-only handle is
   // consumable exactly once; an object shaped like a handle is insufficient.
+  const verifiedGrant = verifiedGrantForSourceReader(deps.sourceReader);
+  if (!verifiedGrant && isCurrentVerifiedSourceScopeActive())
+    throw new TypeError("Native verified source reader required");
   const dispatch = consumeMaterialSyntheticTransport(deps.syntheticTransport);
   if (!dispatch) throw new TypeError("Material acquisition transport authority");
   const readOriginal = deps.sourceReader.readOriginalTurn.bind(deps.sourceReader);
   const contextReader = { readSource: deps.contextReader.readSource.bind(deps.contextReader) };
   const lexicalRead = deps.lexicon.load.bind(deps.lexicon);
+  const readLocal = deps.knowledge.readLocal.bind(deps.knowledge);
+  const readPending = deps.knowledge.readPendingEvidence.bind(deps.knowledge);
   const knowledge: FoodKnowledgeStore = {
-    readLocal: deps.knowledge.readLocal.bind(deps.knowledge), readPendingEvidence: deps.knowledge.readPendingEvidence.bind(deps.knowledge),
+    readLocal: verifiedGrant ? async request => {
+      await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+      const result = await readLocal(request);
+      await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+      return result;
+    } : readLocal,
+    readPendingEvidence: verifiedGrant ? async request => {
+      await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+      const result = await readPending(request);
+      await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+      return result;
+    } : readPending,
     stagePendingEvidence: async () => false,
   };
   const skipCommercialNutritionSearch = deps.skipCommercialNutritionSearch ?? true;
@@ -249,6 +267,7 @@ export async function acquireMaterialTurn(
   const scope = Object.freeze({ ownerUserId: authenticatedOwnerUserId, traceId: turn.operation.traceId,
     conversationRef: turn.operation.conversationRef, turnRef: turn.operation.turnRef });
   let admission: Awaited<ReturnType<MaterialOriginalTurnReader["readOriginalTurn"]>>;
+  if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
   try { admission = structuredClone(await readOriginal({ ...scope, admissionAtUtc: lexicalAtUtc })); }
   catch { throw new TypeError("Material original source unavailable"); }
   // Check original reader bytes AND pre-existing digest AND the offered turn.
@@ -260,7 +279,9 @@ export async function acquireMaterialTurn(
   catch { throw new TypeError("Material original source authority"); }
   if (admission.sha256 !== originalDigest || originalDigest !== digestOriginalMaterialTurn(turn))
     throw new TypeError("Material original source authority");
+  if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
   const context = await readMaterialContext(contextReader, scope, now, occurredAt);
+  if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
   const envelope = foodOperationEnvelopeSchema.parse({ ...turn.operation, contextSources: context.contextSources });
   const sources: Source[] = [], rows: Row[] = [];
   const sourceContext: FoodMaterialSourceContext = {
@@ -295,6 +316,7 @@ export async function acquireMaterialTurn(
     missingImage();
     return disposition("source_unavailable", null, false);
   }
+  if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
   const pinnedLexicon = createPinnedLinguisticReader(entries, {
     ownerUserId: authenticatedOwnerUserId, revision: envelope.revisions.lexicon, lexicalAtUtc,
   });
@@ -345,7 +367,9 @@ export async function acquireMaterialTurn(
       mealOperation: envelope.mealOperation,
     }),
   }, ...(turn.image ? [{ type: "input_image" as const, image_url: turn.image.analysisDataUrl, detail: "high" as const }] : [])];
+  if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
   const acquired = await acquireReport(capability, [{ role: "user", content }], dispatch.factories, dispatch.configuration);
+  if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
   if (!acquired.report) { missingImage(); return disposition("provider_unavailable", capability, acquired.attempted); }
   const report = acquired.report;
   if (!turn.image && (report.ocrBlocks.length || report.visualObservations.length)) {
@@ -380,11 +404,20 @@ export async function acquireMaterialTurn(
   // No provider-produced authority or raw source roles are promoted. Existing
   // C2's exact original-source proof determines eligible scalar outcomes;
   // media is held and no external provisional lookup is permitted here.
+  if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+  const externalLookup = dispatch.externalLookup;
   const decisions = await resolveFoodObservations(checked.value,
     { sourceContext, envelope, authenticatedOwnerUserId }, knowledge, {
       materialContractVersion: FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION,
       scalarAuthority: { now, lexicon: pinnedLexicon },
-      skipCommercialNutritionSearch, externalLookup: dispatch.externalLookup,
+      skipCommercialNutritionSearch,
+      externalLookup: verifiedGrant && externalLookup ? async request => {
+        await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+        const result = await externalLookup(request);
+        await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+        return result;
+      } : externalLookup,
     });
+  if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
   return disposition("prepared", capability, acquired.attempted, decisions);
 }

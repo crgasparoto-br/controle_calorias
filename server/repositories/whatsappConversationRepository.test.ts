@@ -1,4 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { createHmac } from "node:crypto";
+import { verifySignedWhatsAppText, type VerifiedInboundOriginGrant } from "../modules/whatsapp/verifiedTextIngress";
 import {
   whatsappConversationMessages,
   whatsappConnections,
@@ -37,11 +39,13 @@ type Condition =
  * o suficiente para exercitar de forma genuína os critérios de persistência,
  * unicidade, ordenação, recuperação e isolamento exigidos pela issue #763.
  */
-function createFakeDb() {
+function createFakeDb(clock?: () => Date) {
   const tables = new Map<unknown, Row[]>();
   const uniqueColumns = new Map<unknown, Set<string>>();
   const uniqueCompositeColumns = new Map<unknown, string[][]>();
   let nextId = 1;
+  let rejectNextMessageInsert = false;
+  const queried: Array<{ table: unknown; fields: string[] | null }> = [];
 
   function tableRows(table: unknown): Row[] {
     if (!tables.has(table)) tables.set(table, []);
@@ -85,7 +89,7 @@ function createFakeDb() {
     return sorted;
   }
 
-  function createSelectChain(table: unknown) {
+  function createSelectChain(table: unknown, projection?: Record<string, { name: string }>) {
     let whereCondition: Condition | undefined;
     let orderConditions: Condition[] = [];
     let limitValue: number | undefined;
@@ -94,7 +98,8 @@ function createFakeDb() {
       let rows = applyWhere(tableRows(table), whereCondition);
       if (orderConditions.length) rows = applyOrder(rows, orderConditions);
       if (limitValue !== undefined) rows = rows.slice(0, limitValue);
-      return rows.map(row => ({ ...row }));
+      queried.push({ table, fields: projection ? Object.keys(projection) : null });
+      return rows.map(row => projection ? Object.fromEntries(Object.entries(projection).map(([key, col]) => [key, row[col.name]])) : ({ ...row }));
     };
 
     const chain: any = {
@@ -109,8 +114,9 @@ function createFakeDb() {
       }),
       limit: vi.fn((value: number) => {
         limitValue = value;
-        return Promise.resolve(resolve());
+        return chain;
       }),
+      for: vi.fn(() => chain),
       then: (resolveFn: (value: unknown) => unknown, rejectFn: (reason: unknown) => unknown) =>
         Promise.resolve(resolve()).then(resolveFn, rejectFn),
     };
@@ -120,6 +126,12 @@ function createFakeDb() {
   function createInsertChain(table: unknown) {
     return {
       values: vi.fn((payload: Row) => {
+        if (table === whatsappConversationMessages && rejectNextMessageInsert) {
+          rejectNextMessageInsert = false;
+          const error = new Error("Synthetic duplicate during insert") as Error & { code?: string };
+          error.code = "ER_DUP_ENTRY";
+          throw error;
+        }
         const uniqueSet = uniqueColumns.get(table);
         if (uniqueSet) {
           for (const columnName of uniqueSet) {
@@ -147,7 +159,11 @@ function createFakeDb() {
         }
 
         const id = nextId++;
-        const row: Row = { id, ...payload };
+        const defaults = clock ? { createdAt: clock(), updatedAt: clock(),
+          ...(table === whatsappConversations ? { endedAt: null } : {}) } : {};
+        const row: Row = { id, ...defaults, ...payload };
+        if (clock) for (const [key, value] of Object.entries(row)) if (value instanceof Date)
+          row[key] = new Date(Math.floor(value.getTime() / 1000) * 1000);
         tableRows(table).push(row);
         return Promise.resolve({ insertId: id });
       }),
@@ -163,7 +179,11 @@ function createFakeDb() {
       }),
       where: vi.fn((condition: Condition) => {
         const rows = applyWhere(tableRows(table), condition);
-        for (const row of rows) Object.assign(row, setPayload);
+        for (const row of rows) {
+          Object.assign(row, setPayload);
+          if (clock) for (const [key, value] of Object.entries(setPayload)) if (value instanceof Date)
+            row[key] = new Date(Math.floor(value.getTime() / 1000) * 1000);
+        }
         return Promise.resolve({ affectedRows: rows.length });
       }),
     };
@@ -182,7 +202,17 @@ function createFakeDb() {
     };
   }
 
-  return {
+  const db = {
+    queried,
+    rows(table: unknown) { return tableRows(table).map(row => structuredClone(row)); },
+    failNextMessageInsert() { rejectNextMessageInsert = true; },
+    async transaction<T>(operation: (tx: unknown) => Promise<T>): Promise<T> {
+      // Synthetic DB behavioral transaction/rollback only; this fake does not
+      // establish real TiDB locking or concurrency.
+      const snapshot = new Map([...tables].map(([table, rows]) => [table, structuredClone(rows)]));
+      try { return await operation(db); }
+      catch (error) { tables.clear(); for (const [table, rows] of snapshot) tables.set(table, rows); throw error; }
+    },
     markUnique(table: unknown, columnName: string) {
       if (!uniqueColumns.has(table)) uniqueColumns.set(table, new Set());
       uniqueColumns.get(table)!.add(columnName);
@@ -191,11 +221,12 @@ function createFakeDb() {
       if (!uniqueCompositeColumns.has(table)) uniqueCompositeColumns.set(table, []);
       uniqueCompositeColumns.get(table)!.push(columnNames);
     },
-    select: vi.fn(() => ({ from: vi.fn((table: unknown) => createSelectChain(table)) })),
+    select: vi.fn((projection?: Record<string, { name: string }>) => ({ from: vi.fn((table: unknown) => createSelectChain(table, projection)) })),
     insert: vi.fn((table: unknown) => createInsertChain(table)),
     update: vi.fn((table: unknown) => createUpdateChain(table)),
     delete: vi.fn((table: unknown) => createDeleteChain(table)),
   };
+  return db;
 }
 
 function createRepository() {
@@ -844,4 +875,125 @@ it("material active connection read detects aliases without treating disabled en
     .findMaterialActiveConnections("5511999990000")).toBeNull();
   expect(await createDrizzleWhatsAppRepository({ getDb: async () => db, onWarning: vi.fn() })
     .findMaterialActiveConnections("5511999990000")).toBeNull();
+});
+
+async function verifiedRepositoryFixture() {
+  const observedAt = new Date("2026-12-29T21:01:00.000Z"), occurredAt = new Date("2026-12-29T21:00:00.000Z");
+  const linkedAt = new Date("2026-12-29T20:00:00.000Z");
+  const phone = "5511999990000";
+  const db = createFakeDb(() => new Date(observedAt));
+  db.markUnique(whatsappConversationMessages, "idempotencyKey");
+  const connection = await db.insert(whatsappConnections).values({
+    userId: 7, phoneNumber: phone, status: "active", createdAt: linkedAt, updatedAt: linkedAt,
+  });
+  const getDb = vi.fn(async () => db);
+  const phoneVariants = (literal: string) => literal === phone ? [literal, "11999990000"] : [];
+  const repository = createDrizzleWhatsAppConversationRepository({ getDb, onWarning: vi.fn(), phoneVariants });
+  const connections = createDrizzleWhatsAppRepository({ getDb, onWarning: vi.fn(), phoneVariants });
+  const legacy = await repository.createOrGetActiveConversation(7, null, phone, observedAt);
+  const origin = {
+    userId: 7, connectionId: connection.insertId, phoneNumber: phone, externalMessageId: "verified-event-1",
+    text: "120 g de pera", occurredAtMs: occurredAt.getTime(), observedAtMs: observedAt.getTime(),
+    connectionCreatedAtMs: linkedAt.getTime(), connectionUpdatedAtMs: linkedAt.getTime(),
+  };
+  async function grant(offered = origin): Promise<VerifiedInboundOriginGrant> {
+    const key = Buffer.alloc(32, 39);
+    const rawBody = Buffer.from(JSON.stringify({ object: "whatsapp_business_account", entry: [{ changes: [{
+      field: "messages", value: { metadata: { phone_number_id: "verified-fixture-channel" },
+        messages: [{ id: offered.externalMessageId, from: offered.phoneNumber,
+          timestamp: String(offered.occurredAtMs / 1000), type: "text", text: { body: offered.text } }] },
+    }] }] }));
+    const proof = await verifySignedWhatsAppText({ rawBody, messageId: offered.externalMessageId,
+      signature: "sha256=" + createHmac("sha256", key).update(rawBody).digest("hex") }, {
+      now: new Date(offered.observedAtMs), expectedChannelId: "verified-fixture-channel",
+      maximumTextLength: 20_000, syntheticSigningKey: key, findConnections: connections.findMaterialActiveConnections,
+    });
+    if (proof.status !== "verified") throw Error("signed grant fixture unavailable");
+    return proof.snapshot.grant;
+  }
+  return { db, repository, legacy, origin, observedAt, grant, getDb };
+}
+
+describe("native verified-origin transactional repository (synthetic DB boundary)", () => {
+  it("creates a verified FK without backfilling active legacy null; exact duplicate reuses the row", async () => {
+    const { db, repository, legacy, origin, grant, getDb } = await verifiedRepositoryFixture();
+    const oldRow = db.rows(whatsappConversations)[0];
+    getDb.mockClear();
+    expect(await repository.beginVerifiedInboundMessage(origin as never)).toBeNull();
+    expect(await repository.beginVerifiedInboundMessage({ kind: "verified-wa-inbound-origin" })).toBeNull();
+    expect(getDb).not.toHaveBeenCalled();
+    const authority = await grant();
+    const created = await repository.beginVerifiedInboundMessage(authority);
+    getDb.mockClear();
+    expect(await repository.beginVerifiedInboundMessage(authority)).toBeNull();
+    expect(getDb).not.toHaveBeenCalled();
+    expect(created?.wasNewInsert).toBe(true);
+    expect(created?.message.text).toBeNull();
+    expect(created?.message.transcript).toBeNull();
+    expect(created?.message.rawTextStored).toBe(false);
+    expect(created?.message.sanitizedText).toBe(origin.text);
+    expect(created?.message.conversationId).not.toBe(legacy!.id);
+    expect(db.rows(whatsappConversations)).toHaveLength(2);
+    expect(db.rows(whatsappConversations)[0]).toEqual(oldRow);
+    const bound = db.rows(whatsappConversations).find(row => row.id === created!.message.conversationId)!;
+    expect(bound.whatsappConnectionId).toBe(origin.connectionId);
+    const repeat = await repository.beginVerifiedInboundMessage(await grant());
+    expect(repeat?.wasNewInsert).toBe(false);
+    expect(repeat?.message.id).toBe(created!.message.id);
+    expect(db.rows(whatsappConversationMessages)).toHaveLength(1);
+    const changed = await repository.beginVerifiedInboundMessage(await grant({ ...origin, text: "300 g de pera" }));
+    expect(changed).toBeNull();
+    expect(db.rows(whatsappConversations)).toHaveLength(2);
+    const second = await repository.beginVerifiedInboundMessage(await grant({ ...origin, externalMessageId: "verified-event-2" }));
+    expect(second?.message.conversationId).toBe(bound.id);
+    expect(db.rows(whatsappConversationMessages)).toHaveLength(2);
+    // Persisted sanitized projection is not a raw/material source for legacy lane.
+    expect(await repository.findMaterialSource({ ownerUserId: origin.userId, externalMessageId: origin.externalMessageId,
+      phoneNumber: origin.phoneNumber, at: new Date(origin.observedAtMs) })).toBeNull();
+    const readArgs = { ownerUserId: origin.userId, connectionId: origin.connectionId, messageId: created!.message.id,
+      externalMessageId: origin.externalMessageId, phoneNumber: origin.phoneNumber, signedText: origin.text,
+      occurredAtMs: origin.occurredAtMs, at: new Date(origin.observedAtMs) };
+    expect(await repository.findVerifiedMaterialSource(readArgs)).not.toBeNull();
+    await db.update(whatsappConversationMessages).set({ privacyPolicyVersion: "changed-policy" })
+      .where({ __op: "eq", col: whatsappConversationMessages.id, val: created!.message.id } as Condition);
+    expect(await repository.findVerifiedMaterialSource(readArgs)).toBeNull();
+    expect(await repository.beginVerifiedInboundMessage(await grant())).toBeNull();
+    expect(db.rows(whatsappConversationMessages)).toHaveLength(2);
+  });
+
+  it("checks foreign duplicate by metadata, never reads the raw row, no new conversation", async () => {
+    const { db, repository, origin, observedAt, grant } = await verifiedRepositoryFixture();
+    const foreign = await repository.createOrGetActiveConversation(8, null, "5511999990001", observedAt);
+    await repository.appendMessage({ conversationId: foreign!.id, userId: 8, direction: "inbound",
+      externalMessageId: origin.externalMessageId, contentType: "text", text: "private-decoy-fixture",
+      occurredAt: new Date(origin.occurredAtMs), allowRawContentStorage: true });
+    const before = db.rows(whatsappConversations);
+    const authority = await grant();
+    db.queried.length = 0;
+    expect(await repository.beginVerifiedInboundMessage(authority)).toBeNull();
+    expect(db.rows(whatsappConversations)).toEqual(before);
+    const messageReads = db.queried.filter(query => query.table === whatsappConversationMessages);
+    expect(messageReads).toEqual([{ table: whatsappConversationMessages, fields: ["id", "userId", "conversationId", "externalMessageId"] }]);
+  });
+
+  it("rolls back new conversation on native append conflict or invalid privacy/time binding", async () => {
+    const { db, repository, origin, grant } = await verifiedRepositoryFixture();
+    const before = db.rows(whatsappConversations);
+    db.failNextMessageInsert();
+    expect(await repository.beginVerifiedInboundMessage(await grant())).toBeNull();
+    expect(db.rows(whatsappConversations)).toEqual(before);
+    expect(db.rows(whatsappConversationMessages)).toHaveLength(0);
+    const staleLink = await grant();
+    await db.update(whatsappConnections).set({ updatedAt: new Date(origin.connectionUpdatedAtMs + 1000) })
+      .where({ __op: "eq", col: whatsappConnections.id, val: origin.connectionId } as Condition);
+    expect(await repository.beginVerifiedInboundMessage(staleLink)).toBeNull();
+    expect(db.rows(whatsappConversations)).toEqual(before);
+    // Existing official privacy projection redacts this synthetic identifier.
+    expect(await repository.beginVerifiedInboundMessage(await grant({ ...origin, text: "120 g de pera email qa@example.invalid" }))).toBeNull();
+    expect(db.rows(whatsappConversations)).toEqual(before);
+    // Existing date policy must not be bypassed for a stale message.
+    expect(await repository.beginVerifiedInboundMessage(await grant({ ...origin, observedAtMs: origin.observedAtMs + 3650 * 86400_000 }))).toBeNull();
+    expect(db.rows(whatsappConversations)).toEqual(before);
+    expect(db.rows(whatsappConversationMessages)).toHaveLength(0);
+  });
 });

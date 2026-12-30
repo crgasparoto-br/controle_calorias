@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
+import { createHmac } from "node:crypto";
+import { bindVerifiedInboundOrigin, consumeVerifiedInboundOrigin, verifySignedWhatsAppText, type VerifiedInboundOriginGrant } from "./verifiedTextIngress";
+import { ensureCurrentIrreversibleEffectAllowed } from "../../_core/effectFenceContext";
 import {
+  beginVerifiedInboundMessage, claimVerifiedMessageForProcessingState, ensureVerifiedMessageProcessingOwnership, releaseVerifiedMessageForRetry,
   claimMessageForProcessing,
   claimMessageForProcessingState,
   createMessageLifecycleService,
@@ -278,5 +282,135 @@ describe("messageLifecycle persistent processing claim", () => {
     })).rejects.toThrow("downstream unavailable");
 
     expect(repository.markProcessed).not.toHaveBeenCalled();
+  });
+});
+async function signedOriginGrant() {
+  const key = Buffer.alloc(32, 37), sent = new Date("2026-12-29T21:00:00Z");
+  const phone = "5511999990000", id = "synthetic-grant-event";
+  const rawBody = Buffer.from(JSON.stringify({ object: "whatsapp_business_account", entry: [{ changes: [{
+    field: "messages", value: { metadata: { phone_number_id: "test-channel" },
+      messages: [{ id, from: phone, timestamp: String(sent.getTime() / 1000), type: "text", text: { body: "120 g de pera" } }] },
+  }] }] }));
+  const verified = await verifySignedWhatsAppText({ rawBody, messageId: id,
+    signature: "sha256=" + createHmac("sha256", key).update(rawBody).digest("hex") }, {
+    now: new Date(sent.getTime() + 1000), expectedChannelId: "test-channel", syntheticSigningKey: key,
+    maximumTextLength: 20_000, async findConnections() { return [{
+      id: 3, userId: 7, phoneNumber: phone, displayName: null, status: "active",
+      createdAt: new Date(sent.getTime() - 1000), updatedAt: new Date(sent.getTime() - 1000),
+    }]; },
+  });
+  if (verified.status !== "verified") throw Error("fixture verification failed");
+  return verified.snapshot.grant;
+}
+
+function strictRuntime(ownerToken = "owner-verified") {
+  const repository = {
+    ...createConversationRepository(),
+    beginVerifiedInboundMessage: vi.fn(async (grant: VerifiedInboundOriginGrant) => {
+      const origin = consumeVerifiedInboundOrigin(grant);
+      if (!origin) return null;
+      const persisted = { message: { id: 9, conversationId: 5, externalMessageId: origin.externalMessageId,
+        userId: origin.userId, rawTextStored: false, text: null, sanitizedText: origin.text, occurredAt: new Date(origin.occurredAtMs) }, wasNewInsert: true };
+      return bindVerifiedInboundOrigin(grant, persisted as never) ? persisted : null;
+    }),
+  };
+  // Explicit persistence boundary double. Official disposable TiDB test
+  // separately verifies native repo/claim rows and real ownership SQL.
+  const claimState = { token: null as string | null };
+  const processingClaimRepository = {
+    claimStaleUnprocessedMessage: vi.fn(async () => false),
+    claimUnprocessedMessage: vi.fn(async (_id: number, token: string) => {
+      if (claimState.token) return { state: "inflight" as const };
+      claimState.token = token;
+      return { state: "claimed" as const, ownerToken: token };
+    }),
+    heartbeatOwnedUnprocessedMessage: vi.fn(async (_id: number, token: string) => claimState.token === token),
+    releaseOwnedUnprocessedMessage: vi.fn(async (_id: number, token: string) => {
+      if (claimState.token !== token) return false;
+      claimState.token = null; return true;
+    }),
+  };
+  const service = createMessageLifecycleService({ conversationRepository: repository as never,
+    processingClaimRepository, ownerTokenFactory: () => ownerToken });
+  return { repository, processingClaimRepository, service, claimState };
+}
+
+describe("native verified-origin scoped grants and owner fence", () => {
+  it("rejects plaintext, fabricated grant, no scope, and replay without native writes", async () => {
+    const state = strictRuntime(), grant = await signedOriginGrant();
+    expect(await beginVerifiedInboundMessage(grant)).toBeNull();
+    expect(await state.service.beginVerifiedInboundMessage(grant)).toBeNull();
+    expect(state.repository.beginVerifiedInboundMessage).not.toHaveBeenCalled();
+    await withMessageLifecycleService(state.service, async () => {
+      const fabricated: VerifiedInboundOriginGrant = { kind: "verified-wa-inbound-origin" };
+      expect(await beginVerifiedInboundMessage(fabricated)).toBeNull();
+      expect(await beginVerifiedInboundMessage({ userId: 7, text: "120 g de pera" } as never)).toBeNull();
+      expect(await beginVerifiedInboundMessage(null as never)).toBeNull();
+      expect(state.repository.beginVerifiedInboundMessage).toHaveBeenCalledTimes(3);
+      expect(state.repository.beginVerifiedInboundMessage.mock.results.every(result => result.type === "return")).toBe(true);
+      const handle = await beginVerifiedInboundMessage(grant);
+      expect(handle).not.toBeNull();
+      expect(state.repository.beginVerifiedInboundMessage).toHaveBeenCalledTimes(4);
+      expect(await beginVerifiedInboundMessage(grant)).toBeNull();
+      expect(state.repository.beginVerifiedInboundMessage).toHaveBeenCalledTimes(5);
+      expect(await claimVerifiedMessageForProcessingState(null)).toBe("unavailable");
+      expect(await claimVerifiedMessageForProcessingState({ ...handle! })).toBe("unavailable");
+      expect(state.processingClaimRepository.claimUnprocessedMessage).not.toHaveBeenCalled();
+    });
+  });
+
+  it("requires durable token and rejects legacy claim fallback", async () => {
+    const old = createConversationRepository();
+    const legacy = createMessageLifecycleService({ conversationRepository: {
+      ...old, beginVerifiedInboundMessage: vi.fn(),
+    } as never, processingClaimRepository: { claimStaleUnprocessedMessage: vi.fn(async () => true) } });
+    // Legacy compatibility still returns claimed for a null handle; the
+    // verified lane must never use that compatibility result.
+    await withMessageLifecycleService(legacy, async () => {
+      expect(await claimMessageForProcessingState(null)).toBe("claimed");
+      expect(await claimVerifiedMessageForProcessingState(null)).toBe("unavailable");
+      expect(await beginVerifiedInboundMessage(await signedOriginGrant())).toBeNull();
+    });
+    const state = strictRuntime();
+    state.processingClaimRepository.claimUnprocessedMessage.mockResolvedValueOnce({ state: "claimed" } as never);
+    await withMessageLifecycleService(state.service, async () => {
+      const handle = await beginVerifiedInboundMessage(await signedOriginGrant());
+      expect(await claimVerifiedMessageForProcessingState(handle)).toBe("unavailable");
+      await expect(ensureVerifiedMessageProcessingOwnership(handle)).rejects.toThrow("processing ownership");
+      expect(await releaseVerifiedMessageForRetry(handle)).toBe(false);
+    });
+    expect(state.processingClaimRepository.claimStaleUnprocessedMessage).not.toHaveBeenCalled();
+    expect(state.repository.markProcessed).not.toHaveBeenCalled();
+  });
+
+  it("holds native scoped owner, uses same effect fence, and releases dry-run without processing", async () => {
+    const state = strictRuntime();
+    await withMessageLifecycleService(state.service, async () => {
+      const handle = await beginVerifiedInboundMessage(await signedOriginGrant());
+      expect(await claimVerifiedMessageForProcessingState(handle)).toBe("claimed");
+      expect(await claimVerifiedMessageForProcessingState(handle)).toBe("inflight");
+      expect(await ensureVerifiedMessageProcessingOwnership(handle)).toBe(true);
+      await ensureCurrentIrreversibleEffectAllowed();
+      expect(await releaseVerifiedMessageForRetry(handle)).toBe(true);
+      expect(await claimVerifiedMessageForProcessingState(handle)).toBe("unavailable");
+      await expect(ensureVerifiedMessageProcessingOwnership(handle)).rejects.toThrow("processing ownership");
+    });
+    expect(state.processingClaimRepository.releaseOwnedUnprocessedMessage).toHaveBeenCalledWith(9, "owner-verified");
+    expect(state.repository.markProcessed).not.toHaveBeenCalled();
+    expect(state.repository.linkDomainRecord).not.toHaveBeenCalled();
+    expect(state.repository.appendMessage).not.toHaveBeenCalled();
+  });
+
+  it("old native token cannot pass existing effect fence after observed takeover", async () => {
+    const state = strictRuntime();
+    await withMessageLifecycleService(state.service, async () => {
+      const handle = await beginVerifiedInboundMessage(await signedOriginGrant());
+      expect(await claimVerifiedMessageForProcessingState(handle)).toBe("claimed");
+      state.claimState.token = "other-runtime";
+      await expect(ensureVerifiedMessageProcessingOwnership(handle)).rejects.toThrow("processing ownership");
+      await expect(ensureCurrentIrreversibleEffectAllowed()).rejects.toThrow("processing ownership");
+      expect(await releaseVerifiedMessageForRetry(handle)).toBe(false);
+    });
+    expect(state.repository.markProcessed).not.toHaveBeenCalled();
   });
 });
