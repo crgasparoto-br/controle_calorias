@@ -34,10 +34,12 @@ export const CANONICAL_ADR_PATH =
 // all 121 numbered headings retained; all 172 declared section references
 // (20 distinct) exist. Only §9.3 among referenced sections changes, replacing
 // the legacy comparison with direct independent evidence; the failure class,
-// oracle, thresholds and cases are unchanged. Independent review and CI
-// remain required before integration.
+// oracle, thresholds and cases are unchanged. Independent source audit also
+// confirmed that §8.12.2 clarifies all four existing Gate A blockers without
+// changing any of the 20 declared corpus sections in the corrected edition.
+// CI remains required before integration.
 export const CANONICAL_ADR_SHA256 =
-  "25e3f936ad645961de7153f7af5194e271ee76a3590e75dbf87728607e502cfd";
+  "ed482aba87929d96f3b0a258669ad213e23ff6fff1f1099ac59ec459e255e3f5";
 
 export interface CanonicalReference {
   readonly path: string;

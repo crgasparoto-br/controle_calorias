@@ -1479,10 +1479,10 @@ Evidência do risco: o catálogo TACO embarcado possui 616 itens nomeados na gra
 
 | Gate                       | Momento                                    | Comportamento                                                                              |
 | -------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------ |
-| **A — base mínima viável** | antes da avaliação operacional ampliada V2 com dados reais, após o deploy técnico (§20; #1335) | **bloqueia** nos critérios de cobertura do consumo real e de corpus; **reporta** os demais |
+| **A — base mínima viável** | antes da avaliação operacional ampliada V2 com dados reais, após o deploy técnico (§20; #1335) | **bloqueia** os quatro critérios de §8.12.3 (cobertura do consumo real, corpus, não-recorrência e zero placeholder/fallback oculto); **reporta** somente os critérios de §8.12.4 |
 | **B — base completa**      | antes do primeiro canário e da remoção do legado (§8.13, §20, Fase F) | bloqueia todos os critérios                                                                |
 
-A assimetria é deliberada: sem cobertura do consumo real e sem passar o corpus, a avaliação operacional V2 mediria a base e não o resolvedor. Depois do Gate A, aferir os demais critérios com V2 em replay controlado dos dados autorizados e, quando necessário, observação autorizada sem efeitos no usuário, sem depender de tráfego V1. Antes do canário, Gate B bloqueia todos os critérios, não apenas os do Gate A. Preparação de código, testes sintéticos e CI podem ocorrer antes, mas não satisfazem Gate A nem constituem evidência de baseline real.
+A assimetria é deliberada: sem cumprir os quatro critérios bloqueantes de §8.12.3, a avaliação operacional V2 não pode começar; a cobertura do consumo real e o corpus são necessários para não medir a base em vez do resolvedor, e a não-recorrência e o limite zero de placeholder/fallback oculto preservam a qualidade. Depois do Gate A, aferir os demais critérios com V2 em replay controlado dos dados autorizados e, quando necessário, observação autorizada sem efeitos no usuário, sem depender de tráfego V1. Antes do canário, Gate B bloqueia todos os critérios, não apenas os do Gate A. Preparação de código, testes sintéticos e CI podem ocorrer antes, mas não satisfazem Gate A nem constituem evidência de baseline real.
 
 #### 8.12.3. Critérios bloqueantes do Gate A
 
