@@ -31,6 +31,8 @@ import { resolveFoodObservations } from "./resolver";
 import type { FoodKnowledgeStore } from "./knowledgeRead";
 import { ensureCurrentVerifiedSourceAllowed, isCurrentVerifiedSourceScopeActive } from "../../_core/effectFenceContext";
 import { verifiedGrantForSourceReader } from "../whatsapp/verifiedTextIngress";
+import { isNativeWebDraftGrantActive, isNativeWebDraftScopeActive, type NativeWebDraftGrant } from "../meals/processDraftHandler";
+import { nativeWebBindingForReader } from "./materialAcquisitionWeb";
 import { readMaterialContext, type MaterialContextReader } from "./materialAcquisitionContext";
 import { digestOriginalMaterialTurn, sourceTurnSchema, originalSourceDigestSchema,
   type SourceTurn, type MaterialOriginalTurnReader } from "./materialAcquisitionSource";
@@ -174,7 +176,8 @@ function completeTextReports(rows: Row[], report: Report): boolean {
   return JSON.stringify(keys(scopes)) === JSON.stringify(keys(report.textualOccurrences));
 }
 async function acquireReport(capability: Capability, input: AiProviderTextRequest["input"],
-  providerFactories: AiProviderFactoryMap, env: NodeJS.ProcessEnv): Promise<{ report: Report | null; attempted: boolean }> {
+  providerFactories: AiProviderFactoryMap, env: NodeJS.ProcessEnv,
+  webGrant: NativeWebDraftGrant | null, ownerUserId: number): Promise<{ report: Report | null; attempted: boolean }> {
   const config = resolveCapabilityConfig(capability, env);
   const observability = { origin: "system" as const,
     flow: capability === "MEAL_VISION" ? "meal_vision_extraction" as const : "meal_text_extraction" as const };
@@ -184,10 +187,17 @@ async function acquireReport(capability: Capability, input: AiProviderTextReques
   }
   // Inactive preparation is not permitted to bypass live usage governance,
   // submit billable requests, or persist telemetry via the default sink.
-  if (getAiUsageGate() || getCurrentAiUsageScope()) return { report: null, attempted: false };
+  // The sole scoped exception is an actual native Web grant bound to the
+  // data-only transport in this inactive path. A live gate always refuses;
+  // arbitrary attribution scope still refuses. No scope is cleared/replaced.
+  if (getAiUsageGate() || getCurrentAiUsageScope() &&
+      (!webGrant || !isNativeWebDraftGrantActive(webGrant, ownerUserId)))
+    return { report: null, attempted: false };
   let attempted = false;
   try {
     const result = await executeResolvedCapability(config, async attempt => {
+      if (webGrant && !isNativeWebDraftGrantActive(webGrant, ownerUserId))
+        throw new TypeError("Native Web draft authority lost");
       attempted = true;
       const response = await createDomainTextResponse(attempt.provider, {
         model: attempt.model,
@@ -195,6 +205,8 @@ async function acquireReport(capability: Capability, input: AiProviderTextReques
         input,
         format: { type: "json_schema", name: "material_acquisition_r5", schema: reportJsonSchema, strict: true },
       }, { signal: attempt.signal });
+      if (webGrant && !isNativeWebDraftGrantActive(webGrant, ownerUserId))
+        throw new TypeError("Native Web draft authority lost");
       const parsed = reportSchema.safeParse(parseJsonOutput(response));
       if (!parsed.success) throw new AiOperationalError("Invalid material acquisition payload", undefined, "invalid_payload");
       return parsed.data;
@@ -235,6 +247,16 @@ export async function acquireMaterialTurn(
   const verifiedGrant = verifiedGrantForSourceReader(deps.sourceReader);
   if (!verifiedGrant && isCurrentVerifiedSourceScopeActive())
     throw new TypeError("Native verified source reader required");
+  const webBinding = nativeWebBindingForReader(deps.sourceReader);
+  const webGrant = webBinding?.grant ?? null;
+  if (!webGrant && isNativeWebDraftScopeActive()) throw new TypeError("Native Web draft source reader required");
+  if (webGrant && (verifiedGrant || !turn.text || turn.audio || turn.image ||
+      webBinding?.contextReader !== deps.contextReader)) throw new TypeError("Native Web draft source conflict");
+  const assertWeb = () => {
+    if (webGrant && !isNativeWebDraftGrantActive(webGrant, authenticatedOwnerUserId))
+      throw new TypeError("Native Web draft authority lost");
+  };
+  assertWeb();
   const dispatch = consumeMaterialSyntheticTransport(deps.syntheticTransport);
   if (!dispatch) throw new TypeError("Material acquisition transport authority");
   const readOriginal = deps.sourceReader.readOriginalTurn.bind(deps.sourceReader);
@@ -243,16 +265,20 @@ export async function acquireMaterialTurn(
   const readLocal = deps.knowledge.readLocal.bind(deps.knowledge);
   const readPending = deps.knowledge.readPendingEvidence.bind(deps.knowledge);
   const knowledge: FoodKnowledgeStore = {
-    readLocal: verifiedGrant ? async request => {
-      await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+    readLocal: verifiedGrant || webGrant ? async request => {
+      if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+      assertWeb();
       const result = await readLocal(request);
-      await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+      if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+      assertWeb();
       return result;
     } : readLocal,
-    readPendingEvidence: verifiedGrant ? async request => {
-      await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+    readPendingEvidence: verifiedGrant || webGrant ? async request => {
+      if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+      assertWeb();
       const result = await readPending(request);
-      await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+      if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+      assertWeb();
       return result;
     } : readPending,
     stagePendingEvidence: async () => false,
@@ -268,6 +294,7 @@ export async function acquireMaterialTurn(
     conversationRef: turn.operation.conversationRef, turnRef: turn.operation.turnRef });
   let admission: Awaited<ReturnType<MaterialOriginalTurnReader["readOriginalTurn"]>>;
   if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+  assertWeb();
   try { admission = structuredClone(await readOriginal({ ...scope, admissionAtUtc: lexicalAtUtc })); }
   catch { throw new TypeError("Material original source unavailable"); }
   // Check original reader bytes AND pre-existing digest AND the offered turn.
@@ -280,8 +307,10 @@ export async function acquireMaterialTurn(
   if (admission.sha256 !== originalDigest || originalDigest !== digestOriginalMaterialTurn(turn))
     throw new TypeError("Material original source authority");
   if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+  assertWeb();
   const context = await readMaterialContext(contextReader, scope, now, occurredAt);
   if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+  assertWeb();
   const envelope = foodOperationEnvelopeSchema.parse({ ...turn.operation, contextSources: context.contextSources });
   const sources: Source[] = [], rows: Row[] = [];
   const sourceContext: FoodMaterialSourceContext = {
@@ -309,6 +338,7 @@ export async function acquireMaterialTurn(
       revision: envelope.revisions.lexicon, now: new Date(now.getTime()) }));
     if (entries.length > 5000) throw new TypeError("Material lexical snapshot limit");
   } catch {
+    assertWeb();
     for (const source of sources) {
       rows.push(baseRow(source, source.rawText === null ? { sourceRef: source.sourceRef, span: null, region: null } :
         textAnchor(source.sourceRef, source.rawText), source.origin === "text" ? "text" : "audio_transcript", envelope.revisions.lexicon));
@@ -317,6 +347,7 @@ export async function acquireMaterialTurn(
     return disposition("source_unavailable", null, false);
   }
   if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+  assertWeb();
   const pinnedLexicon = createPinnedLinguisticReader(entries, {
     ownerUserId: authenticatedOwnerUserId, revision: envelope.revisions.lexicon, lexicalAtUtc,
   });
@@ -329,16 +360,19 @@ export async function acquireMaterialTurn(
       continue;
     }
     let produced: Awaited<ReturnType<typeof diagnoseFoodMaterialClarificationEvidence>>;
+    assertWeb();
     try { produced = await diagnoseFoodMaterialClarificationEvidence({
       rawText: source.rawText, sourceRef: source.sourceRef, modality, ownerUserId: authenticatedOwnerUserId,
       lexiconRevision: envelope.revisions.lexicon, now: new Date(now.getTime()),
       ...(source.origin === "transcription" && source.transcriptionConfidence !== undefined
         ? { transcriptionConfidence: source.transcriptionConfidence } : {}),
     }, pinnedLexicon); } catch {
+      assertWeb();
       textualUnavailable = true;
       rows.push(baseRow(source, textAnchor(source.sourceRef, source.rawText), modality, envelope.revisions.lexicon));
       continue;
     }
+    assertWeb();
     const proven = produced.ok ? produced.observations : "affected" in produced ?
       [...produced.observations, ...produced.affected.flatMap(item => item.pendingObservation ? [item.pendingObservation] : [])] : [];
     if (!produced.ok) textualUnproven = true;
@@ -368,8 +402,11 @@ export async function acquireMaterialTurn(
     }),
   }, ...(turn.image ? [{ type: "input_image" as const, image_url: turn.image.analysisDataUrl, detail: "high" as const }] : [])];
   if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
-  const acquired = await acquireReport(capability, [{ role: "user", content }], dispatch.factories, dispatch.configuration);
+  assertWeb();
+  const acquired = await acquireReport(capability, [{ role: "user", content }], dispatch.factories, dispatch.configuration,
+    webGrant, authenticatedOwnerUserId);
   if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+  assertWeb();
   if (!acquired.report) { missingImage(); return disposition("provider_unavailable", capability, acquired.attempted); }
   const report = acquired.report;
   if (!turn.image && (report.ocrBlocks.length || report.visualObservations.length)) {
@@ -405,19 +442,23 @@ export async function acquireMaterialTurn(
   // C2's exact original-source proof determines eligible scalar outcomes;
   // media is held and no external provisional lookup is permitted here.
   if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+  assertWeb();
   const externalLookup = dispatch.externalLookup;
   const decisions = await resolveFoodObservations(checked.value,
     { sourceContext, envelope, authenticatedOwnerUserId }, knowledge, {
       materialContractVersion: FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION,
       scalarAuthority: { now, lexicon: pinnedLexicon },
       skipCommercialNutritionSearch,
-      externalLookup: verifiedGrant && externalLookup ? async request => {
-        await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+      externalLookup: (verifiedGrant || webGrant) && externalLookup ? async request => {
+        if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+        assertWeb();
         const result = await externalLookup(request);
-        await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+        if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+        assertWeb();
         return result;
       } : externalLookup,
     });
   if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+  assertWeb();
   return disposition("prepared", capability, acquired.attempted, decisions);
 }

@@ -10,13 +10,32 @@ export type TrpcContext = {
   user: User | null;
 };
 
+// The native request proof is issued only by the SDK-backed context
+// constructor after successful current-user lookup. A fabricated createCaller
+// context (even with a signed cookie) has no entry. No input field grants it.
+const authenticatedRequests = new WeakMap<TrpcContext["req"], {
+  response: TrpcContext["res"]; user: User; ownerUserId: number;
+}>();
+
+/** Read-only native proof; never a generic structural mint. */
+export function hasSdkAuthenticatedRequest(ctx: TrpcContext): boolean {
+  const proof = authenticatedRequests.get(ctx.req);
+  return !!proof && proof.response === ctx.res && proof.user === ctx.user && ctx.user !== null &&
+    proof.ownerUserId === ctx.user.id && !ctx.req.aborted &&
+    !ctx.res.writableEnded && !ctx.res.destroyed;
+}
+
 export async function createContext(
   opts: CreateExpressContextOptions
 ): Promise<TrpcContext> {
   let user: User | null = null;
+  authenticatedRequests.delete(opts.req);
 
   try {
     user = await sdk.authenticateRequest(opts.req);
+    if (user && Number.isSafeInteger(user.id) && user.id > 0 && user.loginMethod !== "dev-bypass") {
+      authenticatedRequests.set(opts.req, { response: opts.res, user, ownerUserId: user.id });
+    }
   } catch (error) {
     // Authentication is optional for public procedures.
     user = null;

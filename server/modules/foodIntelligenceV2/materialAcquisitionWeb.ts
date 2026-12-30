@@ -1,0 +1,74 @@
+/** Read-only, one-shot native Web text source admission. Canonical R5
+ * materialAcquisition owns all execution; no upload, draft, history inference,
+ * user-supplied identity or alternate resolver. */
+import { readNativeWebDraftGrant, isNativeWebDraftGrantActive,
+  type NativeWebDraftGrant } from "../meals/processDraftHandler";
+import { FOOD_OPERATION_ENVELOPE_SCHEMA_VERSION } from "./contracts";
+import { foodOperationEnvelopeSchema, type FoodOperationEnvelope } from "./schemas";
+import { digestOriginalMaterialTurn, sourceTurnSchema, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
+import type { MaterialContextReader } from "./materialAcquisitionContext";
+
+const nativeReaders = new WeakMap<object, { grant: NativeWebDraftGrant; contextReader: MaterialContextReader }>();
+export function nativeWebBindingForReader(reader: object) {
+  // Retain the marker on a retained reader after native lifetime ends.
+  // It cannot downgrade into the general inactive path.
+  return nativeReaders.get(reader) ?? null;
+}
+
+export function prepareInactiveNativeWebText(grant: NativeWebDraftGrant, deps: {
+  revisions: FoodOperationEnvelope["revisions"];
+  contextReader: MaterialContextReader;
+}): AdmittedMaterialTurn {
+  const native = readNativeWebDraftGrant(grant);
+  if (!native) throw new TypeError("Native Web draft source unavailable");
+  const { ownerUserId, requestRef, receivedAtMs, timeZone, text } = native;
+  const at = new Date(receivedAtMs).toISOString();
+  const traceId = `web-material:${requestRef}`;
+  const scope = Object.freeze({ ownerUserId, traceId,
+    conversationRef: `${traceId}:standalone`, turnRef: `${traceId}:turn` });
+  const operation = foodOperationEnvelopeSchema.omit({ contextSources: true }).parse({
+    ...scope, schemaVersion: FOOD_OPERATION_ENVELOPE_SCHEMA_VERSION,
+    idempotencyKey: traceId, effectiveTimeZone: timeZone,
+    revisions: structuredClone(deps.revisions), mealOperation: null,
+  });
+  const original = sourceTurnSchema.parse({ operation, occurredAtUtc: at, text });
+  const sha256 = digestOriginalMaterialTurn(original);
+  const sameScope = (offered: typeof scope) =>
+    offered.ownerUserId === scope.ownerUserId && offered.traceId === scope.traceId &&
+    offered.conversationRef === scope.conversationRef && offered.turnRef === scope.turnRef;
+  const assertActive = () => {
+    if (!isNativeWebDraftGrantActive(grant, ownerUserId)) throw new TypeError("Native Web draft authority lost");
+  };
+  const readContext = deps.contextReader.readSource.bind(deps.contextReader);
+  let consumed = false, admitted = false;
+  const contextReads = new Set<string>();
+  const sourceReader = Object.freeze<AdmittedMaterialTurn["sourceReader"]>({
+    async readOriginalTurn(offered) {
+      if (consumed) return null;
+      consumed = true;
+      if (!sameScope(offered) || offered.admissionAtUtc !== at) return null;
+      assertActive();
+      admitted = true;
+      return { original: structuredClone(original), sha256 };
+    },
+  });
+  const contextReader = Object.freeze<MaterialContextReader>({
+    async readSource(key, offered, now, turnAt) {
+      assertActive();
+      if (!admitted || !sameScope(offered) || now.toISOString() !== at || turnAt.toISOString() !== at ||
+          contextReads.has(key)) return { entries: null };
+      contextReads.add(key);
+      // This is one standalone Web submission, not a durable conversation.
+      // Never import WhatsApp or global previous-turn memory.
+      if (key === "previousMessage") return { entries: [], nonApplicable: true };
+      const result = await readContext(key, { ...scope }, new Date(receivedAtMs), new Date(receivedAtMs));
+      assertActive();
+      return result;
+    },
+  });
+  assertActive();
+  nativeReaders.set(sourceReader, Object.freeze({ grant, contextReader }));
+  return Object.freeze({ status: "admitted", original: structuredClone(original),
+    authenticatedOwnerUserId: ownerUserId, sourceReader, contextReader,
+    get now() { return new Date(receivedAtMs); } });
+}

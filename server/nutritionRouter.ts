@@ -2,6 +2,8 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { getDateKeyInTimeZone } from "../shared/timeZone";
 import { adminProcedure, protectedProcedure, router } from "./_core/trpc";
+import { hasSdkAuthenticatedRequest } from "./_core/context";
+import { createProcessMealDraftHandler, type NativeWebDraftGrant } from "./modules/meals/processDraftHandler";
 import {
   listNutritionLabelCandidates,
   listNutritionLabelReviewQueue,
@@ -328,7 +330,10 @@ function toOwnerOccurredAt(dateTimeLocal: string, timeZone: string) {
   }
 }
 
-export const nutritionRouter = router({
+/** The production registration uses the default existing handler. The
+ * isolated native Web preparation shares this exact protected procedure;
+ * no route, flag or runtime V2 consumer is registered. */
+export const createNutritionRouter = <Inactive = never>(consumeInactiveWebText?: (grant: NativeWebDraftGrant) => Promise<Inactive>) => router({
   privacy: router({
     exportData: protectedProcedure.query(async ({ ctx }) =>
       exportUserPrivacyData(ctx.user.id)
@@ -944,11 +949,12 @@ export const nutritionRouter = router({
       .input(removeMealGroupSchema)
       .mutation(async ({ ctx, input }) => removeMealGroup(ctx.user.id, input)),
     processDraft: protectedProcedure
-      .input(processMealDraftSchema)
-      .mutation(async ({ ctx, input }) => {
-        const timeZone = await getEffectiveUserTimeZone(ctx.user.id);
-        return processMealDraft(ctx.user.id, input, timeZone);
-      }),
+      .input(consumeInactiveWebText ? processMealDraftSchema.strict() : processMealDraftSchema)
+      .mutation(createProcessMealDraftHandler({
+        readTimeZone: getEffectiveUserTimeZone,
+        legacy: processMealDraft,
+        hasNativeContext: hasSdkAuthenticatedRequest,
+      }, consumeInactiveWebText)),
     confirm: protectedProcedure
       .input(confirmMealMutationSchema)
       .mutation(async ({ ctx, input }) => {
@@ -1238,3 +1244,5 @@ export const nutritionRouter = router({
       ),
   }),
 });
+
+export const nutritionRouter = createNutritionRouter();
