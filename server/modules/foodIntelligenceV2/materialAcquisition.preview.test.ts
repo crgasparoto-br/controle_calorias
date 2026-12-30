@@ -377,16 +377,23 @@ describe("inactive actual R5 acquisition and canonical resolution", () => {
     const raw = expected.positive;
     const withheldSpan = { start: expected.owner[0], end: expected.ingredient[1] };
     const siblingSpan = { start: expected.sibling[0], end: expected.sibling[1] };
+    // Only the lexical roles for the affected constituent are required here.
+    // A food_variant alias for the literal sibling changes the independent
+    // hypothesis/evidence contract; exercise that same input separately below.
+    const affectedRoles = roles.filter(entry => entry.term === "Café" || entry.term === "açúcar");
     for (const modality of ["text", "audio_transcript"] as const) {
-      const state = setup(request => ({
+      const answer = (request: AiProviderTextRequest) => ({
         ...empty(),
         textualOccurrences: [withheldSpan, siblingSpan].map(span => ({
           sourceRef: requestData(request).sources[0].sourceRef, span,
         })),
-      }));
-      state.deps.lexicon = { async load() { return roles; } };
-      const result = await state.run({ operation, occurredAtUtc, ...(modality === "text" ? { text: raw } :
-        { audio: { sourceRef: "public-affected-audio", transcript: raw, confidence: 0.61 } }) });
+      });
+      const originalTurn = { operation, occurredAtUtc, ...(modality === "text" ? { text: raw } :
+        { audio: { sourceRef: "public-affected-audio", transcript: raw, confidence: 0.61 } }) };
+      const state = setup(answer);
+      state.deps.lexicon = { async load() { return affectedRoles; } };
+      state.enableProvisional();
+      const result = await state.run(originalTurn);
       assert.equal(result.status, "quantity_clarification");
       assert.deepEqual(result.acquisition, { capability: "MEAL_TEXT", attempted: true });
       assert.equal(state.calls.length, 1);
@@ -401,7 +408,7 @@ describe("inactive actual R5 acquisition and canonical resolution", () => {
         rawText: raw, sourceRef: original.sourceRef, modality, ownerUserId: 7,
         lexiconRevision: "lex", now: new Date(occurredAtUtc),
         ...(modality === "audio_transcript" ? { transcriptionConfidence: 0.61 } : {}),
-      }, createPinnedLinguisticReader(roles, { ownerUserId: 7, revision: "lex", lexicalAtUtc: occurredAtUtc }));
+      }, createPinnedLinguisticReader(affectedRoles, { ownerUserId: 7, revision: "lex", lexicalAtUtc: occurredAtUtc }));
       assert(!canonical.ok && "affected" in canonical);
       assert.equal(canonical.affected.length, 1);
       assert.equal(withheld.observationId, canonical.affected[0].observationId);
@@ -419,6 +426,38 @@ describe("inactive actual R5 acquisition and canonical resolution", () => {
       assert.deepEqual([sibling.quantityHints.value, sibling.quantityHints.unit], [100, "ml"]);
       assert.deepEqual(sibling.materialClaims, []);
       accepted(result);
+
+      // Preserve the original full-role fixture as a discriminating negative.
+      // ADR R5 forbids a producer's catalog origin as original-source evidence
+      // and alternatives lacking their own evidence; R4's S2 food_variant
+      // hypothesis for "leite" remains intact rather than being laundered.
+      const conflicting = setup(answer);
+      conflicting.deps.lexicon = { async load() { return roles; } };
+      conflicting.enableProvisional();
+      const rejected = await conflicting.run(originalTurn);
+      assert.equal(rejected.status, "invalid_acquisition");
+      assert.deepEqual(rejected.acquisition, { capability: null, attempted: false });
+      assert.deepEqual(conflicting.calls, []);
+      assert.deepEqual(conflicting.reads, []);
+      assert.equal(conflicting.provisionalCalls, 0);
+      assert.deepEqual(rejected.decisions, []);
+      assert.deepEqual(rejected.observations.map(row => [row.observationId, row.surfaceSpan]),
+        result.observations.map(row => [row.observationId, row.surfaceSpan]));
+      const [retained, lexicalSibling] = rejected.observations;
+      assert.deepEqual(retained, withheld);
+      const originalWithFullRoles = await diagnoseFoodMaterialClarificationEvidence({
+        rawText: raw, sourceRef: original.sourceRef, modality, ownerUserId: 7,
+        lexiconRevision: "lex", now: new Date(occurredAtUtc),
+        ...(modality === "audio_transcript" ? { transcriptionConfidence: 0.61 } : {}),
+      }, createPinnedLinguisticReader(roles, { ownerUserId: 7, revision: "lex", lexicalAtUtc: occurredAtUtc }));
+      assert(!originalWithFullRoles.ok && "affected" in originalWithFullRoles);
+      const lexicalR4 = originalWithFullRoles.observations[0];
+      assert.equal(lexicalSibling.observationId, lexicalR4.observationId);
+      assert.deepEqual(lexicalSibling.evidence, lexicalR4.evidence);
+      assert.deepEqual(lexicalSibling.alternatives, lexicalR4.alternatives);
+      assert(lexicalSibling.evidence.some(item => item.origin === "catalog" && item.field === "identity.foodName"));
+      assert(lexicalSibling.alternatives.some(item => item.evidenceIds.length === 0));
+      assert.equal(parseFoodMultisourceMaterialObservationBatch(rejected.observations, rejected.sourceContext).ok, false);
     }
   });
 
