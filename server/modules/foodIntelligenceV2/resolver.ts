@@ -6,8 +6,12 @@
  * não calibrado (#1306) e não promove evidência externa a conhecimento verificado.
  */
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { diagnoseFoodMaterialClarificationEvidence, type LinguisticLexiconStore } from "./linguisticComprehension";
 import { normalizeFoodName } from "../../../scripts/import-foods/normalize_food_name";
-import { FOOD_CONTRACT_LIMITS, FOOD_QUANTITY_EPSILON, normalizeUnitToken } from "./contracts";
+import { FOOD_CONTRACT_LIMITS, FOOD_QUANTITY_EPSILON, FOOD_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION, normalizeUnitToken } from "./contracts";
+import { wholeQuantityEvidenceField, unresolvedStatus } from "./materialObservationSchemas";
+import { foodMaterialSourceContextSchema, availableSourceStatus, unavailableSourceStatus } from "./materialMultisourceSchemas";
 import { canPreserveAcceptedIdentity, discardSupersededDerivedEvidence,
   discardSupersededUserIdentityEvidence, hasAcceptedGovernedVariant, hasConflictingIdentityEvidence } from "./resolutionContinuity";
 import { deferredFoodResolutionAttempt, detachedFoodResolutionFailure, emptyResolutionIdentity, emptyResolutionNutrition,
@@ -23,7 +27,9 @@ import {
   type FoodExternalLookup, type FoodKnowledgeStore, type GovernedFoodMatch,
 } from "./knowledgeRead";
 import {
-  parseFoodObservation, parseFoodResolutionDecision,
+  parseFoodObservation, parseFoodResolutionDecision, parseFoodMultisourceMaterialObservationBatch, parseFoodOperationEnvelope,
+  foodMaterialResolutionDecisionSchema, type FoodMaterialResolutionDecision,
+  type FoodResolutionObservation, type FoodMultisourceMaterialObservation, type FoodMaterialSourceContext,
   type FoodObservation, type FoodResolutionDecision,
   type FoodEvidence,
 } from "./schemas";
@@ -57,7 +63,7 @@ function amount(value: number, unit: string): { basis: "g" | "ml" | "serving"; v
 }
 
 function makeEvidence(
-  observation: FoodObservation, existing: FoodEvidence[], field: FoodEvidence["field"],
+  observation: FoodResolutionObservation, existing: FoodEvidence[], field: FoodEvidence["field"],
   value: number | string, unit: string | null, sourceId: number | null,
   verified: boolean, origin: FoodEvidence["origin"],
   anchor: FoodEvidence["anchor"] = observation.surfaceSpan,
@@ -143,7 +149,7 @@ function hasConflictingQuantityEvidence(quantity: Quantity, evidence: readonly F
 }
 
 function quantityFromObservation(
-  observation: FoodObservation, evidence: FoodEvidence[], match: GovernedFoodMatch | null,
+  observation: FoodResolutionObservation, evidence: FoodEvidence[], match: GovernedFoodMatch | null,
   previous: FoodResolutionDecision | null, now: Date,
 ): { quantity: Quantity; incompatiblePrevious: boolean } {
   const q = observation.quantityHints;
@@ -223,7 +229,7 @@ function withoutUnconfirmedPortion(quantity: Quantity, evidence: readonly FoodEv
  * mesma identidade, atributos e quantidade; S2/S3 que exige clarificação
  * explícita nunca é transformada em decisão por score. */
 function soleHypothesisIsRedundant(
-  observation: FoodObservation, match: GovernedFoodMatch | null,
+  observation: FoodResolutionObservation, match: GovernedFoodMatch | null,
 ): boolean {
   if (observation.alternatives.length !== 1 ||
       observation.unresolvedReason !== null || !match ||
@@ -253,7 +259,7 @@ function soleHypothesisIsRedundant(
 }
 
 function sourceCompatibleWithExplicitAttributes(
-  observation: FoodObservation, match: GovernedFoodMatch,
+  observation: FoodResolutionObservation, match: GovernedFoodMatch,
 ): boolean {
   // #1302 currently returns a governed variant label, not a full materiality
   // proof snapshot. Do not silently drop explicit attributes when a generic
@@ -296,7 +302,7 @@ function snapshot(match: GovernedFoodMatch, quantity: Quantity): string {
 
 /** Provisional nutrition is never labelled verified, including external/cache candidates. */
 function nutritionFromMatch(
-  observation: FoodObservation, match: GovernedFoodMatch,
+  observation: FoodResolutionObservation, match: GovernedFoodMatch,
   quantity: Quantity, evidence: FoodEvidence[],
 ): Nutrition {
   const empty = blankNutrition();
@@ -343,7 +349,7 @@ function nutritionFromMatch(
   };
 }
 
-function sameObservation(previous: FoodResolutionDecision | undefined, context: FoodResolverContext, observation: FoodObservation) {
+function sameObservation(previous: FoodResolutionDecision | undefined, context: FoodResolverContext, observation: FoodResolutionObservation) {
   if (!previous || isDetachedResolutionFailure(previous) || context.userId === null) return false;
   // Older V2 snapshots may only carry an owner inside knowledgeValidity. If
   // neither binding exists, re-resolve without importing any prior evidence.
@@ -359,8 +365,8 @@ function sameObservation(previous: FoodResolutionDecision | undefined, context: 
  * older independent fact even when the next observation reuses its ID for a
  * different payload; remap only the incoming claim and its alternative links. */
 function namespaceCollidingTurnEvidence(
-  observation: FoodObservation, previous: FoodResolutionDecision,
-): FoodObservation {
+  observation: FoodResolutionObservation, previous: FoodResolutionDecision,
+): FoodResolutionObservation {
   const oldById = new Map(previous.evidence.map(item => [item.evidenceId, item]));
   const reserved = new Set([...oldById.keys(), ...observation.evidence.map(item => item.evidenceId)]);
   const remapped = new Map<string, string>();
@@ -402,6 +408,9 @@ function prepareResolutionInput(observationInput: FoodObservation, context: Food
   return { observation: parsed.value, previous, detached };
 }
 
+type MaterialScalarInput = { observation: FoodMultisourceMaterialObservation };
+const materialScalarInputs = new WeakSet<MaterialScalarInput>();
+
 export type FoodResolutionAttemptOptions = {
   attemptVersion: 1;
   requestKey: string;
@@ -426,13 +435,22 @@ export function resolveFoodObservation(
   observation: FoodObservation, context: FoodResolverContext,
   store: FoodKnowledgeStore, externalLookup?: FoodExternalLookup,
 ): Promise<FoodResolutionDecision>;
+/** The private receipt is issued only by the canonical batch after exact
+ * original-source proof. An ordinary reader cannot forge such a capability
+ * by presenting an object with an observation-shaped property. */
+export function resolveFoodObservation(
+  observation: MaterialScalarInput, context: FoodResolverContext,
+  store: FoodKnowledgeStore, externalLookup?: FoodExternalLookup,
+): Promise<FoodResolutionDecision>;
 export async function resolveFoodObservation(
-  observationInput: FoodObservation, context: FoodResolverContext,
+  observationInput: FoodObservation | MaterialScalarInput, context: FoodResolverContext,
   store: FoodKnowledgeStore, options?: FoodResolutionAttemptOptions | FoodExternalLookup,
 ): Promise<FoodResolutionDecision | FoodResolutionAttempt> {
-  const prepared = prepareResolutionInput(observationInput, context);
+  const prepared = materialScalarInputs.has(observationInput as MaterialScalarInput)
+    ? { observation: (observationInput as MaterialScalarInput).observation, previous: null, detached: null }
+    : prepareResolutionInput(observationInput as FoodObservation, context);
   const { previous, detached } = prepared;
-  let observation = prepared.observation;
+  let observation: FoodResolutionObservation = prepared.observation;
   const attempt = typeof options === "object" ? options : undefined;
   if (attempt && (attempt.attemptVersion !== 1 || typeof attempt.requestKey !== "string")) {
     throw new TypeError("food-resolution-attempt-contract-invalid");
@@ -469,20 +487,8 @@ export async function resolveFoodObservation(
     // assertions for the same changed field, not independent source proof.
     discardSupersededUserIdentityEvidence(observation, previous, evidence);
   }
-  const identity = emptyResolutionIdentity();
-  const decision: FoodResolutionDecision = {
-    schemaVersion: 2,
-    decisionId: previous?.decisionId ?? "resolution:" + createHash("sha256")
-      .update(JSON.stringify([context.userId, context.traceId, observation.observationId])).digest("hex"),
-    revision: previous ? previous.revision + 1 : 1,
-    observationIds: [observation.observationId], traceId: context.traceId,
-    ownerUserId: context.userId,
-    status: "unknown", nextAction: "clarify", identity,
-    quantity: blankQuantity(), nutrition: blankNutrition(), classification: null,
-    unresolvedFields: ["identity", "variant", "quantity", "nutrition"],
-    reasonCodes: ["unknown_surface"], alternatives: [], evidence,
-    knowledgeRevision: context.knowledgeRevision, policyVersion: context.policyVersion,
-  };
+  const decision = initialResolutionDecision(observation, context, evidence, previous);
+  const identity = decision.identity;
   const verifiedFoodClaims = evidence.filter(item =>
     item.field === "classification.isFood" && typeof item.value === "boolean" &&
     item.verified && item.unit === null);
@@ -835,6 +841,109 @@ export async function resolveFoodObservation(
   return completed(valid.value);
 }
 
+/** Common initial state; it contains no inferred identity or nutrition. */
+function initialResolutionDecision(
+  observation: FoodResolutionObservation, context: FoodResolverContext,
+  evidence: FoodEvidence[], previous: FoodResolutionDecision | null,
+): FoodResolutionDecision {
+  return {
+    schemaVersion: 2,
+    decisionId: previous?.decisionId ?? "resolution:" + createHash("sha256")
+      .update(JSON.stringify([context.userId, context.traceId, observation.observationId])).digest("hex"),
+    revision: previous ? previous.revision + 1 : 1,
+    observationIds: [observation.observationId], traceId: context.traceId,
+    ownerUserId: context.userId,
+    status: "unknown", nextAction: "clarify", identity: emptyResolutionIdentity(),
+    quantity: blankQuantity(), nutrition: blankNutrition(), classification: null,
+    unresolvedFields: ["identity", "variant", "quantity", "nutrition"],
+    reasonCodes: ["unknown_surface"], alternatives: [], evidence,
+    knowledgeRevision: context.knowledgeRevision, policyVersion: context.policyVersion,
+  };
+}
+
+type CanonicalScalarAuthority = { now: Date; lexicon: LinguisticLexiconStore };
+
+/**
+ * Structural agreement of a wire is not authority to spend its quantity.
+ * The same existing R4 source producer runs on the independently authorized
+ * ORIGINAL text/transcript (never on wire hints or evidence values). Require
+ * exact whole-source agreement including every owner/quantity/role, all
+ * pending occurrences, identifiers and anchors. This is deliberately a
+ * narrow gate, not a new interpretation or alternate resolver.
+ */
+async function canonicalScalarProof(
+  rows: readonly FoodMultisourceMaterialObservation[],
+  inventory: FoodMaterialSourceContext,
+  lexiconRevision: string,
+  authority: CanonicalScalarAuthority | undefined,
+): Promise<{ profile: "r4-source-exact"; lexicalAtUtc: string; lexiconSnapshotDigest: string } | null> {
+  if (!authority || !(authority.now instanceof Date) || !Number.isFinite(authority.now.getTime()) ||
+      inventory.sources.some(item => item.status !== availableSourceStatus.value ||
+        item.origin !== "text" && item.origin !== "transcription") ||
+      rows.some(item => item.sourceScopes.length !== 1 || item.associationId !== null)) return null;
+  const now = new Date(authority.now.getTime());
+  try {
+    // One adapter-owned lexical snapshot for every original source. The
+    // caller confirms the pinned revision; neither wire nor provider supplies
+    // context, and no residual interpreter or external search is requested.
+    const entries = structuredClone(await authority.lexicon.load({
+      locale: "pt-BR", ownerUserId: inventory.ownerUserId, revision: lexiconRevision, now: new Date(now.getTime()),
+    }));
+    if (entries.length > 5000) return null;
+    const lexicalAtUtc = now.toISOString();
+    const lexiconSnapshotDigest = createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+    const canonical: unknown[] = [];
+    for (const source of inventory.sources) {
+      if (source.status !== availableSourceStatus.value || source.origin !== "text" && source.origin !== "transcription")
+        return null;
+      const produced = await diagnoseFoodMaterialClarificationEvidence({
+        rawText: source.rawText, sourceRef: source.sourceRef, ownerUserId: inventory.ownerUserId,
+        modality: source.origin === "text" ? "text" : "audio_transcript",
+        lexiconRevision, now: new Date(now.getTime()),
+      }, { load: async request => {
+        if (request.ownerUserId !== inventory.ownerUserId || request.revision !== lexiconRevision ||
+            request.locale !== "pt-BR" || request.now.toISOString() !== lexicalAtUtc)
+          throw new TypeError("Snapshot lexical incompatível");
+        return structuredClone(entries);
+      } });
+      if (produced.ok) canonical.push(...produced.observations);
+      else if (produced.reason === "unproven-material") {
+        canonical.push(...produced.observations);
+        for (const affected of produced.affected) {
+          if (!affected.pendingObservation) return null;
+          canonical.push(affected.pendingObservation);
+        }
+      } else return null;
+    }
+    if (canonical.length !== rows.length) return null;
+    // Compare the actual canonical producer to R5. Ignore only the revision
+    // and the new source association fields; no converted row feeds C2.
+    const matched = new Set<number>();
+    for (const original of rows) {
+      const { schemaVersion, sourceScopes, associationId, ...scalarAndMaterial } = original;
+      const index = canonical.findIndex((value, i) => !matched.has(i) &&
+        isDeepStrictEqual(value, { ...scalarAndMaterial, schemaVersion: 4 }));
+      if (index < 0) return null;
+      matched.add(index);
+    }
+    return { profile: "r4-source-exact", lexicalAtUtc, lexiconSnapshotDigest };
+  } catch {
+    return null;
+  }
+}
+
+/** Inactive first-turn source context; additional batch overload, not a new
+ * resolver entrypoint or competing implementation. */
+export type MaterialBatchContext = {
+  sourceContext: unknown; envelope: unknown; authenticatedOwnerUserId: number;
+};
+export type MaterialBatchOptions = {
+  materialContractVersion: 5;
+  skipCommercialNutritionSearch: boolean;
+  externalLookup?: FoodExternalLookup;
+  scalarAuthority?: CanonicalScalarAuthority;
+};
+
 function assertDistinctObservations(observations: readonly FoodObservation[]): void {
   const ids = new Set<string>();
   for (const item of observations) {
@@ -852,15 +961,115 @@ export function resolveFoodObservations(
   observations: readonly FoodObservation[], context: Omit<FoodResolverContext, "previousDecision">,
   store: FoodKnowledgeStore, externalLookup?: FoodExternalLookup,
 ): Promise<FoodResolutionDecision[]>;
+export function resolveFoodObservations(
+  observations: unknown, context: MaterialBatchContext, store: FoodKnowledgeStore,
+  options: MaterialBatchOptions,
+): Promise<FoodMaterialResolutionDecision[]>;
 export async function resolveFoodObservations(
-  observations: readonly FoodObservation[], context: Omit<FoodResolverContext, "previousDecision">,
-  store: FoodKnowledgeStore, options?: FoodResolutionBatchAttemptOptions | FoodExternalLookup,
-): Promise<FoodResolutionDecision[] | FoodResolutionAttempt[]> {
-  assertDistinctObservations(observations);
+  observationsInput: unknown, batchContext: Omit<FoodResolverContext, "previousDecision"> | MaterialBatchContext,
+  store: FoodKnowledgeStore, options?: FoodResolutionBatchAttemptOptions | FoodExternalLookup | MaterialBatchOptions,
+): Promise<FoodResolutionDecision[] | FoodResolutionAttempt[] | FoodMaterialResolutionDecision[]> {
+  if (typeof options === "object" && "materialContractVersion" in options &&
+      options.materialContractVersion === 5 && "sourceContext" in batchContext) {
+    // Freeze this operation's adapter choices by value/function reference
+    // before the first suspension. Lexical IO must not reopen an originally
+    // suppressed external lookup or replace the approved read endpoints.
+    const { skipCommercialNutritionSearch, externalLookup, scalarAuthority } = options;
+    const { sourceContext: sourceContextInput, envelope: envelopeInput, authenticatedOwnerUserId } = batchContext;
+    const sourceContext = foodMaterialSourceContextSchema.safeParse(sourceContextInput);
+    if (!sourceContext.success)
+      throw new TypeError("Material multimodal: lote, contexto ou autoridade incompatível");
+    const parsed = parseFoodMultisourceMaterialObservationBatch(observationsInput, sourceContext.data);
+    const envelope = parseFoodOperationEnvelope(envelopeInput);
+    if (!parsed.ok || !envelope.ok ||
+        !Number.isSafeInteger(authenticatedOwnerUserId) || authenticatedOwnerUserId <= 0 ||
+        envelope.value.ownerUserId !== authenticatedOwnerUserId ||
+        sourceContext.data.ownerUserId !== authenticatedOwnerUserId ||
+        sourceContext.data.traceId !== envelope.value.traceId ||
+        typeof skipCommercialNutritionSearch !== "boolean") {
+      throw new TypeError("Material multimodal: lote, contexto ou autoridade incompatível");
+    }
+    const observations = parsed.value;
+    const execution = envelope.value;
+    const context: FoodResolverContext = {
+      userId: authenticatedOwnerUserId, traceId: execution.traceId,
+      knowledgeRevision: execution.revisions.knowledge,
+      policyVersion: execution.revisions.policy, resolverVersion: execution.revisions.resolver,
+    };
+    if (observations.some(row => row.lexiconRevision !== execution.revisions.lexicon))
+      throw new TypeError("Material multimodal: revisão de léxico incompatível");
+    const clock = scalarAuthority?.now;
+    const lexicon = scalarAuthority?.lexicon;
+    const lexicalAuthority = clock instanceof Date && typeof lexicon?.load === "function"
+      ? { now: new Date(clock.getTime()), lexicon: { load: lexicon.load.bind(lexicon) } }
+      : undefined;
+    const readOnlyStore: FoodKnowledgeStore = {
+      readLocal: store.readLocal.bind(store),
+      readPendingEvidence: store.readPendingEvidence.bind(store),
+      stagePendingEvidence: async () => false,
+    };
+    // The current governed external provisional boundary, not the uncalibrated
+    // historical semantic catalog search. Local reads remain enabled.
+    const lookup = skipCommercialNutritionSearch ? undefined : externalLookup;
+    const scalarProof = await canonicalScalarProof(observations, sourceContext.data,
+      execution.revisions.lexicon, lexicalAuthority);
+    if (scalarProof) context.now = new Date(scalarProof.lexicalAtUtc);
+    // An unresolved owner may affect any non-independent observation. Explicit
+    // independence is an authenticated adapter declaration, not an inference
+    // from absence, position, a similar name or equal quantities.
+    const pending = observations.flatMap(row => row.materialClaims
+      .filter(claim => claim.binding.status === unresolvedStatus.value));
+    const independence = new Set(sourceContext.data.independence.map(item =>
+      JSON.stringify([item.claimId, item.observationId])));
+    const sourceContextDigest = createHash("sha256").update(JSON.stringify(sourceContext.data)).digest("hex");
+    const operationContextDigest = createHash("sha256").update(JSON.stringify(execution)).digest("hex");
+    const unavailableSource = sourceContext.data.sources.some(source => source.status === unavailableSourceStatus.value);
+    return Promise.all(observations.map(async observation => {
+      const held = scalarProof === null || unavailableSource || observation.identityHints.foodName === null ||
+        // Vision-only candidate is not a verified identity, even with a region.
+        !observation.evidence.some(item => item.field === "identity.foodName" && item.origin !== "vision") ||
+        observation.quantityHints.visiblePackageQuantity !== null ||
+        observation.identityHints.barcode !== null ||
+        observation.evidence.some(item => item.field === wholeQuantityEvidenceField.value && item.origin === "vision") ||
+        observation.materialClaims.length > 0 || pending.some(claim => {
+          const key = JSON.stringify([claim.claimId, observation.observationId]);
+          return !independence.has(key) || (claim.binding.status === unresolvedStatus.value &&
+            claim.binding.candidateObservationIds.includes(observation.observationId));
+        });
+      let scalar: FoodResolutionDecision;
+      if (held) {
+        // Keep the entire original R5 observation attached to the decision.
+        // No lookup or scalar calculation for a material-dependent owner.
+        scalar = initialResolutionDecision(observation, context, [], null);
+        scalar.reasonCodes = [unavailableSource ? "context_unavailable" : "policy_not_calibrated"];
+      } else {
+        // Input remains R5, including its source information. This caller has
+        // no material claims by construction; the scalar core is unchanged.
+        const prepared = { observation };
+        materialScalarInputs.add(prepared);
+        try {
+          scalar = await resolveFoodObservation(prepared, context, readOnlyStore, lookup);
+        } finally {
+          materialScalarInputs.delete(prepared);
+        }
+      }
+      return foodMaterialResolutionDecisionSchema.parse({
+        ...scalar, schemaVersion: FOOD_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION,
+        materialObservation: observation, sourceContextDigest, operationContextDigest, scalarProof,
+        contextSources: execution.contextSources,
+        materialState: held ? "held" : "independent",
+      });
+    }));
+  }
+  if ("sourceContext" in batchContext || typeof options === "object" && "materialContractVersion" in options)
+    throw new TypeError("Material multimodal: versão ou contexto incompatível");
+  const context = batchContext;
+  const legacyObservations = observationsInput as readonly FoodObservation[];
+  assertDistinctObservations(legacyObservations);
   if (typeof options === "object") {
     // The batch routes validated observations with their own structured scope;
     // it never converts a decision or any of its fields back into input text.
-    const items = observations.map(observation => ({
+    const items = legacyObservations.map(observation => ({
       observation,
       scope: { ...context, previousDecision: options.previousDecisions?.get(observation.observationId) },
       attempt: {
@@ -871,5 +1080,5 @@ export async function resolveFoodObservations(
     return Promise.all(items.map(({ observation, scope, attempt }) =>
       resolveFoodObservation(observation, scope, store, attempt)));
   }
-  return Promise.all(observations.map(item => resolveFoodObservation(item, context, store, options)));
+  return Promise.all(legacyObservations.map(item => resolveFoodObservation(item, context, store, options)));
 }

@@ -23,6 +23,12 @@ export const FOOD_MATERIAL_OBSERVATION_SCHEMA_VERSION = 3;
 /** Evidência apenas de esclarecimento; revisão opt-in sem consumidor produtivo. */
 export const FOOD_MATERIAL_CLARIFICATION_OBSERVATION_SCHEMA_VERSION = 4;
 
+/** Procedência material multissource opt-in; sem consumidor produtivo. */
+export const FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION = 5;
+
+/** Decisão material inativa, preservando observação R5. */
+export const FOOD_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION = 3;
+
 /** `schemaVersion` aceito por `FoodResolutionDecision` (§5). */
 export const FOOD_RESOLUTION_DECISION_SCHEMA_VERSION = 2;
 

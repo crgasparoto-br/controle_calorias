@@ -24,7 +24,7 @@ const ingredientEvidenceField = z.literal("material.ingredient");
 const negationEvidenceField = z.literal("material.negation");
 const incrementEvidenceField = z.literal("material.increment");
 const measuredEvidenceField = z.literal("material.amount");
-const wholeQuantityEvidenceField = z.literal("quantity.value");
+export const wholeQuantityEvidenceField = z.literal("quantity.value");
 const materialEvidenceFieldSchema = z.union([
   ingredientEvidenceField,
   negationEvidenceField,
@@ -32,7 +32,7 @@ const materialEvidenceFieldSchema = z.union([
   measuredEvidenceField,
 ]);
 const boundStatus = z.literal("bound");
-const unresolvedStatus = z.literal("unresolved");
+export const unresolvedStatus = z.literal("unresolved");
 const unresolvedReasonSchema = z.enum([
   "owner_ambiguous",
   "owner_unknown",
@@ -45,10 +45,8 @@ const wholeQuantityTargetKind = z.literal("food_quantity");
 const ingredientQuantityTargetKind = z.literal("ingredient_quantity");
 const modalities = foodObservationSchema.shape.modality.enum;
 
-const materialEvidenceSchema = foodEvidenceSchemaForFields(
-  field =>
-    isGovernedEvidenceField(field) ||
-    materialEvidenceFieldSchema.safeParse(field).success
+export const materialEvidenceSchemaForFields = (acceptField: (field: string) => boolean) => foodEvidenceSchemaForFields(
+  field => acceptField(field) || materialEvidenceFieldSchema.safeParse(field).success
 )
   // The backlink belongs to the measured evidence, not the mutable claim
   // reference. Distinct anchors can carry equal values and labels.
@@ -59,6 +57,8 @@ const materialEvidenceSchema = foodEvidenceSchemaForFields(
       evidence.field === measuredEvidenceField.value,
     "A referência de ingrediente pertence apenas à evidência de medida material."
   );
+
+const materialEvidenceSchema = materialEvidenceSchemaForFields(isGovernedEvidenceField);
 
 const bindingSchema = z.discriminatedUnion("status", [
   z.strictObject({
@@ -119,7 +119,7 @@ const materialClaimSchema = z.discriminatedUnion("kind", [
 ]);
 
 // Same observation contract and refinements; new wire revision is opt-in.
-const materialObservationSchema = z
+export const materialObservationSchema = z
   .strictObject({
     ...foodObservationSchema.shape,
     // The legacy public schema still has its literal v2 and is not widened.
@@ -136,9 +136,11 @@ const materialObservationSchema = z
   .superRefine(validateFoodObservationFields);
 
 export type FoodMaterialObservation = z.infer<typeof materialObservationSchema>;
-type MaterialFields = Omit<FoodMaterialObservation, "schemaVersion">;
+export type MaterialFields = Omit<FoodMaterialObservation, "schemaVersion" | "modality"> & {
+  modality: z.infer<typeof foodObservationSchema>["modality"];
+};
 type MaterialClaim = z.infer<typeof materialClaimSchema>;
-type MaterialEvidence = z.infer<typeof materialEvidenceSchema>;
+export type MaterialEvidence = z.infer<typeof materialEvidenceSchema>;
 type LocatedClaim = {
   claim: MaterialClaim;
   observation: MaterialFields;
@@ -233,9 +235,31 @@ function unionSpans(spans: Span[]): Span[] {
   return merged;
 }
 
-function validateMaterialBatch(
+/** Position is source-qualified, so equal offsets in different sources are not
+ * the same occurrence. R3/R4 retain their exact single-source policy. */
+export type MaterialPosition = z.infer<typeof foodAnchorSchema>;
+type MaterialSourcePolicy = {
+  position: (row: MaterialFields, evidence: MaterialEvidence) => MaterialPosition | null;
+  sourceLiteral: (row: MaterialFields, position: MaterialPosition) => string | null;
+  visualReported?: (evidence: MaterialEvidence) => boolean;
+  candidate: (row: MaterialFields, candidate: MaterialFields) => boolean;
+  visualCount?: (row: MaterialFields, evidence: MaterialEvidence, position: MaterialPosition) => boolean;
+};
+const singleSourcePolicy: MaterialSourcePolicy = {
+  position: (row, evidence) => localAnchor(row, evidence) ? evidence.anchor : null,
+  sourceLiteral: (row, position) => position.span ? row.rawInput?.slice(position.span.start, position.span.end) ?? null : null,
+  candidate: (row, candidate) => candidate.surfaceSpan.sourceRef === row.surfaceSpan.sourceRef &&
+    candidate.rawInput === row.rawInput && candidate.modality === row.modality,
+};
+function precedes(first: MaterialPosition | null, second: MaterialPosition | null) {
+  return first !== null && second !== null && first.sourceRef === second.sourceRef &&
+    first.span !== null && second.span !== null && first.span.end <= second.span.start;
+}
+
+export function validateMaterialBatch(
   observations: MaterialFields[],
-  ctx: z.RefinementCtx
+  ctx: z.RefinementCtx,
+  policy: MaterialSourcePolicy = singleSourcePolicy,
 ) {
   const addIssue = (path: (string | number)[], message: string) =>
     ctx.addIssue({ code: "custom", path, message });
@@ -247,6 +271,7 @@ function validateMaterialBatch(
   const wholeQuantityOccurrences = new Map<string, WholeQuantityOccurrence[]>();
   const measuredOccurrences = new Map<string, QuantityOccurrence[]>();
   const incrementTargets = new Set<string>();
+  const visualWholeCounts: { position: MaterialPosition; owner: string; path: (string | number)[] }[] = [];
   observations.forEach((observation, index) => {
     if (byId.has(observation.observationId)) {
       addIssue([index, "observationId"], "ID de observação duplicado no lote.");
@@ -271,18 +296,29 @@ function validateMaterialBatch(
         evidence.unit !== observation.quantityHints.unit
       )
         continue;
-      const span = localAnchor(observation, evidence);
-      if (span) {
+      const position = policy.position(observation, evidence);
+      if (position?.span) {
         hasLocalWholeQuantity = true;
         appendToSource(
           wholeQuantityOccurrences,
-          observation.surfaceSpan.sourceRef,
+          position.sourceRef,
           {
-            span,
+            span: position.span,
             path: [index, "evidence", evidenceIndex],
             ownerObservationId: observation.observationId,
           }
         );
+      } else if (position?.region && policy.visualCount?.(observation, evidence, position)) {
+        hasLocalWholeQuantity = true;
+        const region = position.region;
+        if (visualWholeCounts.some(item => {
+          const other = item.position.region!;
+          return item.owner !== observation.observationId &&
+            item.position.sourceRef === position.sourceRef &&
+            other.x < region.x + region.width && region.x < other.x + other.width &&
+            other.y < region.y + region.height && region.y < other.y + other.height;
+        })) addIssue([index, "evidence", evidenceIndex], "Contagem visual não pode ser compartilhada entre donos.");
+        visualWholeCounts.push({ position, owner: observation.observationId, path: [index, "evidence", evidenceIndex] });
       }
     }
     if (observation.quantityHints.value !== null && !hasLocalWholeQuantity) {
@@ -342,10 +378,7 @@ function validateMaterialBatch(
         if (
           !candidate ||
           candidate.identityHints.foodName === null ||
-          candidate.surfaceSpan.sourceRef !==
-            observation.surfaceSpan.sourceRef ||
-          candidate.rawInput !== observation.rawInput ||
-          candidate.modality !== observation.modality
+          !policy.candidate(observation, candidate)
         ) {
           fail("Candidato não identifica alimento na mesma fonte do lote.");
         }
@@ -361,42 +394,45 @@ function validateMaterialBatch(
       const evidence = observation.evidence.find(
         item => item.evidenceId === id
       );
-      const span = evidence ? localAnchor(observation, evidence) : null;
+      const position = evidence ? policy.position(observation, evidence) : null;
       used.add(id);
       if (
         !evidence ||
-        !span ||
+        !position ||
+        (!position.span && field !== ingredientEvidenceField.value) ||
         evidence.field !== field ||
         (expected === undefined
           ? typeof evidence.value !== "string" || !evidence.value.trim()
           : evidence.value !== expected) ||
         evidence.unit !== (unit ?? null) ||
         (typeof evidence.value === "string" &&
-          observation.rawInput?.slice(span.start, span.end) !== evidence.value)
+          (position.span ? policy.sourceLiteral(observation, position) !== evidence.value :
+            !policy.visualReported?.(evidence)))
       ) {
         fail(
           "Fato material exige evidência do campo, valor e fonte correspondentes."
         );
         return null;
       }
-      return span;
+      return position;
     };
     const registerOccurrence = (
       kind: string,
-      span: { start: number; end: number } | null
+      position: MaterialPosition | null
     ) => {
-      if (!span) return;
-      const sourceSpan = occurrenceKey(observation.surfaceSpan.sourceRef, span);
+      if (!position) return;
+      const sourceSpan = position.span ? occurrenceKey(position.sourceRef, position.span) :
+        JSON.stringify([position.sourceRef, position.region]);
       const key = JSON.stringify([kind, sourceSpan]);
       if (occurrences.has(key))
         fail("A mesma ocorrência de origem foi utilizada mais de uma vez.");
       occurrences.add(key);
     };
 
-    const registerMeasuredOccurrence = (span: Span | null) => {
-      if (span)
-        appendToSource(measuredOccurrences, observation.surfaceSpan.sourceRef, {
-          span,
+    const registerMeasuredOccurrence = (position: MaterialPosition | null) => {
+      if (position?.span)
+        appendToSource(measuredOccurrences, position.sourceRef, {
+          span: position.span,
           path,
         });
     };
@@ -440,7 +476,7 @@ function validateMaterialBatch(
       registerOccurrence(claim.kind, operator);
       if (
         !operator ||
-        (ingredientSpan && operator.end > ingredientSpan.start)
+        (ingredientSpan && !precedes(operator, ingredientSpan))
       ) {
         fail("Operador deve anteceder o ingrediente ancorado no mesmo trecho.");
       }
@@ -468,7 +504,7 @@ function validateMaterialBatch(
             claim.unresolvedAmount.value,
             claim.unresolvedAmount.unit
           );
-          if (amountSpan && (!operator || operator.end > amountSpan.start)) {
+          if (amountSpan && !precedes(operator, amountSpan)) {
             fail(
               "Medida pendente deve estar ancorada após o operador do próprio incremento."
             );
@@ -498,7 +534,7 @@ function validateMaterialBatch(
         item => item.evidenceId === targetId
       );
       const targetSpan = targetEvidence
-        ? localAnchor(observation, targetEvidence)
+        ? policy.position(observation, targetEvidence)
         : null;
       const targetValid =
         target.kind === wholeQuantityTargetKind.value
@@ -519,16 +555,16 @@ function validateMaterialBatch(
         !targetValid ||
         !operator ||
         !targetSpan ||
-        operator.end > targetSpan.start
+        !precedes(operator, targetSpan)
       ) {
         fail(
           "Alvo do incremento deve identificar a medida posterior da mesma ocorrência dona."
         );
       }
-      if (targetSpan) {
+      if (targetSpan?.span) {
         const key = occurrenceKey(
-          observation.surfaceSpan.sourceRef,
-          targetSpan
+          targetSpan.sourceRef,
+          targetSpan.span
         );
         if (incrementTargets.has(key))
           fail("Operadores distintos não podem compartilhar o mesmo alvo.");
@@ -596,7 +632,7 @@ function validateMaterialBatch(
 export const foodMaterialObservationBatchSchema = z
   .array(materialObservationSchema)
   .max(FOOD_CONTRACT_LIMITS.observations)
-  .superRefine(validateMaterialBatch);
+  .superRefine((rows, ctx) => validateMaterialBatch(rows, ctx));
 
 
 const writtenLiteralShape = {
@@ -621,7 +657,7 @@ const clarificationEvidenceSchema = z.strictObject({
 });
 export type FoodClarificationEvidence = z.infer<typeof clarificationEvidenceSchema>;
 
-const materialClarificationObservationSchema = z
+export const materialClarificationObservationSchema = z
   .strictObject({
     ...materialObservationSchema.shape,
     schemaVersion: z.literal(FOOD_MATERIAL_CLARIFICATION_OBSERVATION_SCHEMA_VERSION),
@@ -656,7 +692,9 @@ export function parseWrittenAffectedMeasure(
   return parsed.data;
 }
 
-function isOnlyPendingIncrement(row: FoodMaterialClarificationObservation, evidenceId: string) {
+type ClarificationFields = MaterialFields & { clarificationEvidence: FoodClarificationEvidence | null };
+
+function isOnlyPendingIncrement(row: ClarificationFields, evidenceId: string) {
   const [claim] = row.materialClaims;
   const [operator] = row.evidence;
   return row.normalizedInput === null && row.unresolvedReason === "unknown_surface" &&
@@ -673,7 +711,7 @@ function isOnlyPendingIncrement(row: FoodMaterialClarificationObservation, evide
 }
 
 function hasMatchingClarificationSource(
-  row: FoodMaterialClarificationObservation, clarification: FoodClarificationEvidence
+  row: ClarificationFields, clarification: FoodClarificationEvidence
 ) {
   const { rawInput, surfaceSpan: { sourceRef, span } } = row;
   const operator = localAnchor(row, row.evidence[0]);
@@ -689,10 +727,9 @@ function hasMatchingClarificationSource(
     sameWrittenSlot(sourceRef, written.writtenNominal, clarification.writtenNominal);
 }
 
-function validateClarificationBatch(
-  observations: FoodMaterialClarificationObservation[], ctx: z.RefinementCtx
+export function validateWrittenClarificationBatch(
+  observations: ClarificationFields[], ctx: z.RefinementCtx
 ) {
-  validateMaterialBatch(observations, ctx);
   observations.forEach((row, index) => {
     const clarification = row.clarificationEvidence;
     if (clarification === null) return;
@@ -713,4 +750,7 @@ function validateClarificationBatch(
 export const foodMaterialClarificationObservationBatchSchema = z
   .array(materialClarificationObservationSchema)
   .max(FOOD_CONTRACT_LIMITS.observations)
-  .superRefine(validateClarificationBatch);
+  .superRefine((rows, ctx) => {
+    validateMaterialBatch(rows, ctx);
+    validateWrittenClarificationBatch(rows, ctx);
+  });

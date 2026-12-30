@@ -10,6 +10,8 @@ import {
   FOOD_CONTRACT_LIMITS,
   FOOD_MATERIAL_OBSERVATION_SCHEMA_VERSION,
   FOOD_MATERIAL_CLARIFICATION_OBSERVATION_SCHEMA_VERSION,
+  FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION,
+  FOOD_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION,
   FOOD_OBSERVATION_SCHEMA_VERSION,
   FOOD_OPERATION_ENVELOPE_SCHEMA_VERSION,
   FOOD_RESOLUTION_DECISION_SCHEMA_VERSION,
@@ -31,6 +33,7 @@ import {
   type FoodMaterialObservation, type FoodMaterialClarificationObservation,
 } from "./materialObservationSchemas";
 import { foodResolutionDecisionSchema, type FoodResolutionDecision } from "./decisionSchemas";
+import { foodMultisourceMaterialObservationBatchSchema, foodMultisourceMaterialObservationSchema, type FoodMultisourceMaterialObservation } from "./materialMultisourceSchemas";
 
 export const foodMealOperationSchema = z.strictObject({
   action: nonEmptyText.max(60),
@@ -172,6 +175,14 @@ export function parseFoodMaterialClarificationObservationBatch(
     foodMaterialClarificationObservationBatchSchema);
 }
 
+/** R5 valida o lote inteiro contra o inventário fornecido pelo adaptador. */
+export function parseFoodMultisourceMaterialObservationBatch(
+  input: unknown, sourceContext: unknown,
+): FoodContractParseResult<FoodMultisourceMaterialObservation[]> {
+  return parseMaterialBatch(input, FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION,
+    foodMultisourceMaterialObservationBatchSchema(sourceContext));
+}
+
 function parseMaterialBatch<T>(input: unknown, revision: number, schema: z.ZodType<T[]>): FoodContractParseResult<T[]> {
   if (Array.isArray(input) && input.length <= FOOD_CONTRACT_LIMITS.observations) {
     const incompatible = input.findIndex(row => {
@@ -227,3 +238,54 @@ export * from "./observationSchemas";
 export * from "./decisionSchemas";
 
 export type { FoodMaterialObservation, FoodMaterialClarificationObservation, FoodClarificationEvidence } from "./materialObservationSchemas";
+
+export type { FoodMultisourceMaterialObservation, FoodMaterialSourceContext } from "./materialMultisourceSchemas";
+
+/** New canonical decision revision. R2 validation is untouched. The material
+ * reference is embedded without a downgrade; the context source dispositions
+ * are those of the separately authenticated envelope, not producer claims.
+ */
+const heldState = z.literal("held");
+const independentState = z.literal("independent");
+export const foodMaterialResolutionDecisionSchema = z.strictObject({
+  ...foodResolutionDecisionSchema.shape,
+  schemaVersion: z.literal(FOOD_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION),
+  ownerUserId: positiveInt,
+  revision: z.literal(1),
+  materialObservation: foodMultisourceMaterialObservationSchema,
+  sourceContextDigest: z.string().regex(/^[a-f0-9]{64}$/u),
+  operationContextDigest: z.string().regex(/^[a-f0-9]{64}$/u),
+  contextSources: foodContextSourcesSchema,
+  scalarProof: z.strictObject({
+    profile: z.literal("r4-source-exact"),
+    lexicalAtUtc: z.string().datetime(),
+    lexiconSnapshotDigest: z.string().regex(/^[a-f0-9]{64}$/u),
+  }).nullable(),
+  materialState: z.union([heldState, independentState]),
+}).superRefine((decision, ctx) => {
+  // Common decision invariants only. This is not an observation downgrade:
+  // the original R5 retains all material scopes, claims and anchors.
+  const { materialObservation, sourceContextDigest, operationContextDigest,
+    contextSources, scalarProof, materialState, ...common } = decision;
+  const checked = foodResolutionDecisionSchema.safeParse({
+    ...common, schemaVersion: FOOD_RESOLUTION_DECISION_SCHEMA_VERSION,
+  });
+  if (!checked.success) for (const issue of checked.error.issues) ctx.addIssue({ ...issue });
+  const row = decision.materialObservation;
+  const held = decision.materialState === heldState.value;
+  const emptyFields = (value: Record<string, unknown>) =>
+    Object.values(value).every(field => field == null || field === false ||
+      Array.isArray(field) && field.length === 0);
+  if (decision.observationIds.length !== 1 || decision.observationIds[0] !== row.observationId ||
+      !held && (row.materialClaims.length !== 0 || decision.scalarProof === null) ||
+      held && (decision.status !== "unknown" || decision.nextAction !== "clarify" ||
+        !emptyFields(decision.quantity) || !emptyFields(decision.nutrition) ||
+        !emptyFields(decision.identity) || decision.classification !== null ||
+        decision.evidence.length !== 0 || decision.alternatives.length !== 0 ||
+        decision.knowledgeValidity !== undefined ||
+        decision.reasonCodes.includes("non_food"))) {
+    ctx.addIssue({ code: "custom", path: ["materialState"],
+      message: "Decisão material exige a observação original; fatos retidos não autorizam proposta." });
+  }
+});
+export type FoodMaterialResolutionDecision = z.infer<typeof foodMaterialResolutionDecisionSchema>;
