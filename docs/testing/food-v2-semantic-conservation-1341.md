@@ -1165,3 +1165,286 @@ agregados autorizados, nunca IDs, spans, rótulos ou saídas individuais em
 logs, issues ou chats públicos. As fixtures públicas demonstram apenas
 este recorte estrutural/diagnóstico; não medem generalização, efeitos
 operacionais, AC3/AC5/AC9, F34, homologação ou acurácia privada.
+
+## Emenda prospectiva A3 — adjudicação direta de evidência canônica selada (v1)
+
+**Estado: preparação, autorizada em 30/12/2026; não congelada nem executada.**
+Identificador do procedimento: `a3-sealed-evidence-adjudication-v1`. Não é
+um perfil de wire, um comparador, uma nova coorte ou versão da ADR.
+A autoridade normativa continua sendo a [#1341, AC3/4/5/6/7/9](https://github.com/crgasparoto-br/controle_calorias/issues/1341)
+e a ADR §§4, 7, 16, 17 e 20. A emenda trata somente a forma de
+medir a evidência prospectiva quando os formatos restritos de referência
+dos comparadores não admitem uma declaração autoral fiel. Não dispensa
+a validação dos produtores, o oráculo independente, os controles negativos
+ou a demonstração histórica. O congelamento, a captura e a abertura do
+gabarito para avaliação seguem decisões separadas. Esta seção não
+autoriza essas ações, acesso à reserva pelo implementador, nem release.
+
+### Unidade de estudo e decisão antes da captura
+
+Preservar os quatro originais custodiados, suas versões e hashes, inclusive
+autoria e complemento, e a coorte já definida: 23 casos, 16 famílias,
+38 fatos materiais e sete pares; A (12 casos/18 fatos), B (9/16), C (2/4).
+Nenhum caso, fato, membro de par, família, split ou modalidade é excluído,
+duplicado, transferido ou substituído. Verificar, na custódia, as quatro
+classes obrigatórias e as duas modalidades (oito células), separação
+calibração/reserva, e o alinhamento e contraste de todos os sete pares.
+Os números não comprovam cobertura por si. O autor e o revisor não recebem
+saídas do produtor antes do congelamento. O operador não recebe originais
+de referência, gabarito, alinhamento, contraste, nonce, famílias ou splits.
+
+A pré-validação anterior de A/B rejeitou 21/21 referências **antes** de
+qualquer captura, não 21 erros do produtor. Preservar os resultados,
+relatórios e selos anteriores. Não repetir a mesma pré-validação nem
+corrigir a referência para fazê-la caber na gramática de um comparador:
+o oráculo nesta emenda é o conteúdo autoral original, não seus derivados
+recusados nem o wire. Não se reaproveitam selos de um procedimento
+anterior como se pertencessem a este. O painel público da #1587 continua
+somente prova condicional da viabilidade do método, incluindo 14 fatos
+`UNSUPPORTED` e dois pares `NOT_MEASURED` do perfil B; não é parte
+da reserva nem uma demonstração de sua admissibilidade.
+
+Em **uma única revisão independente pré-congelamento**, confrontar a
+documentação original já existente com a capacidade explícita de cada
+rota abaixo, sem rodar produtor nem pré-voo oficial. Conservar a
+especificação autoral e registrar, apenas sob custódia, para cada
+expectativa: fonte/modalidade, span(s) UTF-16 e literal(es) original(is),
+escopo, dono e papel material, quantidade/unidade e sua vinculação ou
+motivo/alternativas de incerto, e a evidência tipada necessária no wire
+(forma, campo/relação e critério de aceitação). Para cada par, conservar
+a bijeção de ocorrências/fatos e a relação autoral, com exatamente os
+campos que devem mudar ou permanecer. Não preencher lacunas do
+original com novas expectativas, exemplos, normalizações, aliases ou
+rótulos a partir da saída. Um envelope grande não substitui âncoras
+materiais. Delimitadores, palavras de ligação, discurso e contexto
+devem manter classificação explícita e justificativa independente;
+não esconder material em categorias inertes.
+
+Essa revisão decide **antes** da captura se existe prova tipada e
+transportável para cada expectativa e contraste, e se todos os controles
+requeridos têm fronteira real observável. O escore formal anterior
+continua inalterado. Um fato que o comparador estreito não consegue
+pontuar pode ser mensurável pelo procedimento direto **somente** se
+o revisor pré-declarar o testemunho positivo explícito do contrato
+canônico já existente, sem adivinhar seu valor futuro. O fato
+realmente sem campo/relação/âncora no wire não tem testemunho;
+`UNSUPPORTED` ou `NOT_MEASURED` não conta como êxito. A revisão não
+afirma resultado observado nem permite tirar o fato do denominador.
+
+Decisão única: **preparável** apenas se 23/38/7 estiverem intactos,
+a cobertura e a representabilidade de todas as expectativas/contrastes
+obrigatórios estiverem justificadas antes de ver a saída e as rotas de
+transporte/validação abaixo forem utilizáveis com segregação verificada.
+Caso contrário, **bloquear** com uma causa concreta (autoria/fidelidade,
+campo/âncora/relação canônica ausente, rota/envelope/validação de
+transporte indisponível ou independência impossível). A falta de acesso
+aos originais também bloqueia; não reconstruir, remapear automaticamente
+ou gerar coorte substituta. Não repetir a revisão sob os mesmos pinos e
+mesmo impedimento. Lacuna real de contrato segue #1298/ADR, sujeita a
+decisão explícita do proprietário.
+
+### Reuso das rotas, integridade do transporte e pinos
+
+Base desta preparação: `develop@8be6c2ab04a31ae5f5fa98a5daf0777c35fe1e2c`,
+árvore `5abb4a5961913701c1100286a560135d3ea40caf`; ADR SHA-256
+`ed482aba87929d96f3b0a258669ad213e23ff6fff1f1099ac59ec459e255e3f5`;
+lockfile SHA-256 `13e818f9072e4836c7cc0557c393a60cca3471c9b6b79398275dced4b95969d2`.
+No eventual congelamento pinem-se a versão/hash desta emenda, o
+commit/árvore exatos do checkout autorizado, ADR, lockfile, produtor,
+contratos, comparadores, driver/envelope existente, runtime e dependências,
+revisões de conhecimento/política/léxico e relógio lexical, hashes de
+snapshot, quatro originais, entradas, projeções cegas, referência/pareamento
+independente com alinhamento, manifestos por rota e identidade de estudo.
+Se outro checkout for selecionado, é necessária conferência explícita de
+todos os pinos, não migração automática de selos nem novo estudo.
+
+| Rota original preservada | Produtor e preparação existentes no checkout de referência | Validação existente e limite |
+| --- | --- | --- |
+| A / `r3-material-proof-v2` | `diagnoseFoodMaterialUnquantifiedIncrements` e `prepareUnquantifiedMaterialProofInputs` (wire `r3-pending-increment-v2`) | `compareSealedUnquantifiedMaterialPairs`; suporte material blob `15d5625ed5c89276a5c4ce28cffbd6e4c7e6d8a4`. Escopos estritos, observações normais e pendências ancoradas; filho ausente não prova fato. |
+| B / `a3-generic-reference-v3` | `diagnoseFoodMaterialOwnerAlternatives` e `prepareGenericReferenceInputsV3` (wire `r3-pending-owner-alternatives-v1`) | `compareGenericReferenceV3`; suporte blob `ca69c1a948a7dd2b1e4108accbe69ab4cb859541`. Alternativas explícitas de dono, não âncoras de menções de destino; conectores/contexto/qualificadores etc. podem não ter prova tipada. |
+| C / envelope local de polaridade já qualificado | `inspectLocalIngredientPolarity`; pin de produtor, relógio, snapshot, modalidade, confiança de transcrição quando aplicável e envelope local existente | `parseFoodMaterialObservationBatch` e correspondência da cadeia de recibo/saídas; controles públicos `assertScopedPolarity` (fixture blob `b0e84ba1ce6d78219f0d159d82ac6813eb5acef7`). As expectativas públicas da fixture não são gabarito da reserva. |
+
+O produtor `linguisticComprehension.ts` tem blob
+`b3e9a4b9dda8d2eef1711bda582b6f20e3385729` e `schemas.ts` blob
+`4af111ec00974917bd31293a960674163c2eca12`. A execução pública #1587
+(`semanticConservation1341.public-viability.test.ts`, blob
+`5d0be7633ab56233f477db20a17bc603be69e260`) documenta a ordem real
+manifestos/projeções → produtores → recibos/saídas → comparação; não
+se executa esse teste com a reserva nem se reutilizam seus labels,
+léxico, relógio ou resultados como autoridade privada.
+
+A/B conservam os formatos e discriminantes de manifesto/recibo dos
+perfis existentes. `labelsSha256` compromete os bytes de referência
+da rota sob custódia; na emenda, o compromisso externo com os quatro
+originais e o alinhamento autoral é adicional e obrigatório. Se
+derivados formais anteriormente recusados estiverem associados ao
+manifesto da rota, conservam-se os bytes e seu estado de rejeição;
+nenhum novo label é inventado para passar. O manifesto serve à
+identidade do transporte por esta emenda, não atesta a admissibilidade
+formal dos labels. Não transformar a projeção cega em pré-validação
+da referência.
+
+Depois da autorização de captura, o custodiante usa exclusivamente os
+projetores e mecanismos de captura existentes a partir dos pinos
+congelados; o operador recebe somente projeção cega e parâmetros
+autorizados. Uma vez, sem abertura de referência, selar a ordem completa
+de saídas reais de cada rota, manifesto e recibo, com SHA-256 individual
+dos bytes e registro exclusivo de início/conclusão. Recibo deve vincular
+estudo, rota, run/attempt, checkout/árvore, manifesto, entrada/projeção,
+relógio e saídas; onde campos forem ausentes do wire de recibo existente,
+preservar o wire e vincular os digests no registro externo já utilizado
+pelo mecanismo de captura. Hash local sozinho não autentica execução,
+identidade do operador ou independência. Falha técnica/saída ausente
+permanece registrada; uma nova tentativa não pode selecionar resultados
+nem ocorrer após acesso ao gabarito. Sem autorização separada e causa
+operacional prevista antes do congelamento, não há retentativa.
+
+Antes de liberar qualquer referência ao avaliador, conferir de volta
+os selos, a identidade 23/23, 18+16+4 expectativas comprometidas e a
+conclusão real da captura. Em A/B, reutilizar a fronteira integral
+pré-label dos próprios comparadores acima, **sem executar sua avaliação**:
+eles validam pinos, recibo, cardinalidade/identidade, wire/versão,
+`parseFoodMaterialObservationBatch`, proveniência, ordem pai/filho
+das pendências e, em A, o plano/alinhamento formal quando aplicável,
+antes de chamar `readLabels`. Quando a revisão pré-congelamento demonstrar que o plano formal A não é
+admissível, conservar sua rejeição e fixar, antes da captura, o uso de
+`compareSealedUnquantifiedMaterialProof` (mesma validação de captura
+sem scoring por par), com alinhamento autoral mantido no compromisso
+externo; nenhuma conclusão de par formal é inferida. Não se escolhe a variante
+após ver resultados. O chamador
+custodiado pode fornecer a `readLabels` exclusivamente um callback
+que incrementa um contador local e lança **um objeto sentinela
+criado apenas para essa invocação**, sem abrir qualquer arquivo ou
+referência. Aceitar somente a mesma identidade de objeto capturada e
+uma única chamada, nunca o texto da exceção, retorno normal ou
+qualquer outro erro. Atingir essa fronteira prova apenas transporte
+e validação pré-label, não aprovação do comparador, pré-voo da
+referência ou medida. O sentinela é a própria exceção devolvida na cadeia
+de chamadas; nunca se transforma em PASS ou relatório de comparação. A
+comparação formal existente só recebe
+labels se já admissíveis e após autorização de avaliação; seus
+resultados continuam separados. Em C, conferir os recibos/digests
+do envelope já qualificado e a validação canônica de todas as
+observações, com as mesmas exigências de identidade, modalidade,
+fonte, faixa UTF-16, unicidade e proveniência; nenhum label é lido.
+A ausência de uma rota/envelope vigente que satisfaça essas
+verificações é um bloqueio anterior à captura, não permissão para
+inventar driver, fixture ou substituição.
+
+A ordem de chamadas é verificável no código já pinado: no suporte
+material, `compareSealedMaterialProofFor` (L1179–1209) conclui
+`validated`/proveniência e a estrutura do plano antes de `readLabels`;
+no suporte genérico, `compareGenericReferenceFor` (L600–612) conclui
+`captured`, recibo, relógio e snapshot antes de `readLabels`.
+As funções exportadas acima delegam diretamente, sem capturar a
+exceção do callback. O controle negativo reutiliza os testes
+`semanticConservation1341.material-proof-reference.test.ts`
+(verificação de recibo antes de abrir labels) e
+`semanticConservation1341.generic-reference.test.ts` C16
+(pins/run/saída adulterados e callback não chamado), além dos controles
+V3 de origem, dono, dupla utilização, extras e pares. Não se registra
+como validação executada uma leitura estática desses testes. A
+qualificação futura do mecanismo label-blind, se requerida, é uma
+verificação de integridade da rota existente, não outro estudo
+semântico nem nova pré-validação da referência.
+
+### Adjudicação independente após o selo
+
+O revisor do resultado, em contexto segregado, recebe referência
+original comprometida, captura íntegra e declaração de capacidade
+prévia **somente após** a autorização separada e readback do selo.
+Não é o implementador nem o operador; não pode corrigir labels,
+selecionar outra captura, estender léxico, reinterpretar a entrada
+como outro parser ou validar sua própria autoria. A independência
+informacional/técnica/administrativa deve ser demonstrada antes da
+transferência; se não demonstrável, não declarar estudo oficial.
+Reutilizar o harness e seus relatórios formais onde admitidos e
+contrastar diretamente os campos tipados remanescentes, de forma
+auditável, sem criar novo programa de avaliação, schema ou score.
+
+Para cada fato esperado, exigir testemunho individual: IDs da
+observação/reivindicação/evidência ligados entre si, literal e span
+half-open UTF-16 exatos da fonte, modalidade, escopo local, dono
+inequívoco ou conjunto/motivo de alternativas explicitamente retido,
+valor/unidade/medida e seu papel distinguindo quantidade principal,
+ingrediente e incremento. Conservar multiplicidade e proveniência.
+Negação exige papel tipado e operador/alvo corretos; item irmão
+independente exige sua própria prova, não ausência de erro em outro
+item. Quantidade ambígua exige pendência tipada com valor ausente,
+alternativas/motivos esperados e nenhuma atribuição/consumo falso.
+Não inferir por nome igual, proximidade, confiança, números iguais,
+`rawInput`, `normalizedInput`, texto reproduzido ou um span amplo.
+Evidência de observação não prova identidade nutricional, memória,
+resolução ou gravação. `held` só prova a retenção explícita em sua
+fronteira; não comprova um fato ausente, nem é sucesso operacional.
+
+Inspeção inversa obrigatória: cada observação, claim e evidência
+material emitidos deve ser reconciliado com expectativa própria ou
+explicitamente identificado como extra/não justificado. Detectar
+owner trocado, quantidade reutilizada, medida secundária omitida,
+escopo/origem transplantados, duplicidade, negativação falsa e
+aceite parcial inseguro, inclusive irmãos ocultados. Não inferir
+acerto do silêncio. Para cada par, ambos os membros precisam provar
+os próprios fatos e os contrastes/alinhamentos predeclarados; duas
+saídas erradas iguais, contradição em identidade, medida, negação
+ou vínculo, ou campo obrigatório não medido impedem o passe.
+Os controles de refutação AC6 existentes devem ser reconciliados
+com o alcance de cada fronteira: medida no dono errado, medida
+secundária apagada, aceitação/gravação parcial. Se a superfície
+executada não observa efeitos, não lhes atribuir aprovação.
+
+Registrar por fato e par, sob custódia, a expectativa prévia, o
+testemunho literal/tipado ou sua ausência, resultado e razão verificável.
+Manter as disposições originais dos comparadores; uma prova positiva
+direta, quando existente e pré-declarada, é evidência nova deste
+procedimento, não conversão de `UNSUPPORTED` ou `NOT_MEASURED` em
+êxito formal. Omissão, divergência, duplicata/extra material, falha
+técnica, retenção sem testemunho, relação não demonstrada ou falta de
+evidência obrigatória permanecem falha/não medida, no denominador.
+Não aceitar parcialmente caso/par obrigatório. Relatar 23 casos,
+38 fatos e sete pares completos, inclusive ausentes, por rota, classe,
+modalidade, split e família; oito células obrigatórias, sem misturar
+modalidades de uma família como unidades independentes. Extras e
+erros inversos são reportados separadamente, não reduzem contagens.
+Nenhuma taxa é deduzida apenas dos resolvidos. Clarificações
+necessárias/desnecessárias, custo, latência e efeitos só são medidos
+quando de fato observados. Publicar apenas agregados autorizados,
+pinos/receipts e parecer; IDs, raw, offsets, labels, nonce, traço
+individual e evidências por caso permanecem exclusivamente privados.
+
+### Parada de capacidade: R5 e aceites históricos
+
+R5, mesmo após #1588/#1590/#1591/#1593, não é wire admitido nos
+comparadores A/B. Não migrar automaticamente, converter R5 para R3,
+inventar transporte de captura R5 nem considerar as disposições de
+contexto prova de conteúdo semântico discursivo/operacional. R5
+conserva observações/claims e fontes, mas não comprova por si todos
+os 38 fatos/sete pares, a aquisição autenticada de áudio/imagem ou
+os efeitos da cadeia. Se a revisão identificar expectativa que não
+pode ser expressa ou selada nas rotas atuais, parar com essa
+capacidade concreta pendente, sem reduzir denominador.
+
+H01–H06 são prova histórica independente do estudo prospectivo.
+Para H05, em
+`resolver.ts` blob `f8ec217e2563c889ff8eb621e8b8e4f6f51c8afd`,
+L874–883 e L1029–1056, o inventário com fonte indisponível ou não
+textual/transcrita, associação ou escopo multissource impede prova
+escalar do lote e mantém todas as decisões HELD antes de lookup.
+Logo, dois braços com zero lookup em visão/misto são **não medidos**,
+não evidência de supressão comercial (inclusive irmã textual válida).
+O teste de texto/transcrição em `materialAcquisition.preview.test.ts`
+blob `1d44a735aacf04cbe704660c1c8190abee60609c`, L413–430, comprova
+zero/um somente do callback provisório externo V2, com leituras
+locais/pending iguais, não a pesquisa semântica histórica de #1306.
+H05 só ganha crédito ao observar a extração real nas quatro modalidades,
+um limite comercial nomeado e legitimamente alcançável e o controle
+habilitado não vacuamente positivo nessa mesma fronteira (no mínimo
+o texto histórico), separando supressão de falta de autoridade HELD.
+Revisitar apenas com capacidade real de admissão/adjacência e
+eligibilidade de mídia e pesquisa governada aprovadas, sem pular
+a retenção, relabelar o callback ou reexecutar V1.
+
+F34 permanece incompleto, sem parecer original. Preservar A-133915,
+resultados históricos V1 e todos os critérios #1341. A emenda,
+sua aprovação documental e qualquer CI verde não liberam AC3/4/5/7/9,
+#1308 decisória, Gate A/B, homologação, dados reais ou V2 produtiva.
