@@ -357,3 +357,56 @@ O smoke pós-deploy usa `pnpm smoke:issue-1097:post-deploy` com Panco e uma marc
 ### Re-baseline das métricas do golden flow (01/10/2026)
 
 A baseline de métricas foi atualizada de `521b6451` (merge da #1150) para `1db5d6b0` (merge da #1269), com `roundTrips` de 29 para 28. A mudança é causal e isolada: o cenário `03-commercial-non-bread` passou de 3 para 2 round-trips mantendo o resultado `registered`, e nenhuma outra métrica ou cenário mudou. Evidência medida pela caracterização da #1094 nos commits `0c2b8a51` (29, com `03` em 3), `1db5d6b0` (28, com `03` em 2) e `b7a95e40` (28); a #1271 não altera nenhuma métrica do golden flow. As constantes correspondentes vivem em `scripts/issue-1097-final-validation.ts` (`BASELINE_SHA` e `baselineTotals.roundTrips`) e em `server/whatsappWebhook.issue1094.characterization.test.ts` (`METRICS_BASELINE_DEVELOP_SHA`); os demais invariantes — zero falhas de round-trip textual e semântico, zero violações de monotonicidade e de ordem de resposta, no máximo 1 outbound por item e cobertura Panco/não-Panco — permanecem inalterados e são reafirmados a cada execução.
+
+### Admissão textual material V2 — preparação inativa (#1308)
+
+O adaptador interno `materialAcquisitionWhatsApp.ts` não é registrado no
+webhook ativo. Recebe bytes exatos e assinatura HMAC SHA-256 de uma fonte
+sintética explícita; verifica a assinatura antes do decode UTF-8 e da leitura
+de identidade e exige o canal esperado no envelope. Não usa o token GET como
+prova de POST, assinatura de callback, configuração de produção nem credencial
+real. A extração da hierarquia e a política de variantes telefônicas existentes
+residem nos módulos puros `webhookEnvelope.ts` e `phoneIdentity.ts`; as
+fachadas anteriores reexportam as mesmas funções. A separação evita importar
+o motor nutricional legado pela preparação V2, sem mudar a composição da
+rota nem a normalização.
+A fronteira produtiva de entrega dos bytes autenticados e de vínculo
+persistido com a conexão ainda precisa ser ligada sob autorização própria.
+O entrypoint legado `whatsappWebhookImplementation.ts` chama
+`beginInboundMessage` com `whatsappConnectionId: null`; o serviço
+`messageLifecycle.ts` repassa esse argumento ao repositório de conversas.
+Assim, nenhuma FK ausente é reconstituída a partir do telefone ou do histórico.
+O próximo passo técnico é ligar, em admissão inativa e autorizada, a conexão
+unívoca comprovada ao lifecycle existente na criação de uma nova conversa e
+mensagem, verificando o vínculo persistido antes da aquisição. Não é backfill
+nem alteração desta rota/estado nesta entrega.
+
+A consulta somente leitura usa conexões existentes: a política de variantes
+serve apenas para descobrir conflitos de identidade, não para substituir o
+telefone literal. Exige uma única conexão ativa exata e a FK de conexão da conversa não nula
+e idêntica a ela (vínculo perdido não é substituído pelo telefone). O turno deriva de uma
+linha inbound existente com dono, conversa, telefone, identificador externo,
+chave idempotente, instante fornecido, texto bruto retido e correspondência
+exata ao texto decodificado assinado. Não há normalização para produzir
+autoridade. Falta de metadados, origem conflitante, retenção vencida ou linha
+já processada bloqueiam a aquisição. O digest canônico R5 é calculado **após**
+essa conferência; não autentica sozinho a origem ou constitui recibo durável.
+
+O contexto de mensagem anterior consulta somente o dono e a conversa do
+turno atual, com limite e cortes pelo evento anterior à mensagem atual e pelo
+início persistido da conversa, respeitando a validade temporal do vínculo e
+separando o relógio de evento do relógio de persistência, retenção vigente e
+texto bruto; conteúdo anterior continua orientação, não prova material do
+turno atual. A porta preparada é consumível uma única vez e não entrega contexto antes do
+consumo pelo C2. No consumo da fonte, valida o instante de operação pinado,
+relê a linha/conexão antes e depois da leitura anterior e exige igualdade
+antes de expor contexto. O tempo monotônico transcorrido avança os cortes de
+retenção; a instância de Date devolvida ao chamador não altera o relógio pinado.
+Nova aquisição requer nova preparação. Leituras separadas
+não provam snapshot atômico do banco ou revogação global; não mantêm transação
+no executor e não substituem a autorização/claim produtivos futuros. A aquisição/capacidade MEAL_TEXT e C2 existentes são executados
+com transporte sintético de dados, sem V1, gravação ou provedor real. Áudio
+e imagem não são admitidos nesta etapa: o repositório atual não fixa revisão
+imutável de transcrição, confiança e bytes de mídia. Nenhuma suposição sobre
+autenticação do deploy ou proxy, efeitos operacionais, replay entre processos,
+consumo de reserva ou aceite H01/H06 integral é feita.

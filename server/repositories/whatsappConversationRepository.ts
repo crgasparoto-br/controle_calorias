@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { and, asc, desc, eq, isNotNull, isNull, lt, or } from "drizzle-orm";
+import { and, asc, desc, eq, gt, gte, isNotNull, isNull, lt, or } from "drizzle-orm";
 import {
   whatsappConversationMessages,
   whatsappConversations,
@@ -94,6 +94,16 @@ export type WhatsAppConversationRepository = {
   purgeExpiredAuditRows(auditDays: number, now?: Date): Promise<number>;
 };
 
+/** Read-only source boundary for inactive material acquisition. Exact provider
+ *  message and owner are required; conversation scope is derived from the
+ *  persisted row, never from a client conversation hint. */
+export type WhatsAppMaterialSourceRepository = {
+  findMaterialSource(input: { ownerUserId: number; externalMessageId: string; phoneNumber: string; at: Date }):
+    Promise<{ message: WhatsAppConversationMessageRecord; conversation: WhatsAppConversationRecord } | null>;
+  findMaterialPreviousMessages(input: { ownerUserId: number; conversationId: number; beforeOccurredAt: Date; beforeId: number; at: Date; afterOccurredAt: Date; afterCreatedAt: Date }):
+    Promise<WhatsAppConversationMessageRecord[] | null>;
+};
+
 function buildIdempotencyKey(input: AppendMessageInput): string {
   const channel = "whatsapp";
   if (input.externalMessageId) {
@@ -175,8 +185,56 @@ function buildTextFields(input: AppendMessageInput, occurredAtIso: string) {
 export function createDrizzleWhatsAppConversationRepository(deps: {
   getDb: DbProvider;
   onWarning: PersistenceWarningHandler;
-}): WhatsAppConversationRepository {
+}): WhatsAppConversationRepository & WhatsAppMaterialSourceRepository {
   return {
+    async findMaterialSource({ ownerUserId, externalMessageId, phoneNumber, at }) {
+      const db = await deps.getDb();
+      if (!db) return null;
+      try {
+        const rows = await db.select().from(whatsappConversationMessages).where(and(
+          eq(whatsappConversationMessages.userId, ownerUserId),
+          eq(whatsappConversationMessages.direction, "inbound"),
+          eq(whatsappConversationMessages.contentType, "text"),
+          eq(whatsappConversationMessages.externalMessageId, externalMessageId),
+          eq(whatsappConversationMessages.idempotencyKey, `whatsapp:inbound:${externalMessageId}`),
+          eq(whatsappConversationMessages.rawTextStored, true),
+          isNotNull(whatsappConversationMessages.text),
+          gt(whatsappConversationMessages.retentionExpiresAt, at),
+        )).limit(2);
+        if (rows.length !== 1) return null;
+        const message = rows[0];
+        const conversations = await db.select().from(whatsappConversations).where(and(
+          eq(whatsappConversations.id, message.conversationId),
+          eq(whatsappConversations.userId, ownerUserId),
+          eq(whatsappConversations.phoneNumber, phoneNumber),
+        )).limit(2);
+        return conversations.length === 1 ? { message, conversation: conversations[0] } : null;
+      } catch {
+        // Do not log source, telephone, or SQL parameters from this read.
+        return null;
+      }
+    },
+
+    async findMaterialPreviousMessages({ ownerUserId, conversationId, beforeOccurredAt, beforeId, at, afterOccurredAt, afterCreatedAt }) {
+      const db = await deps.getDb();
+      if (!db) return null;
+      try {
+        return await db.select().from(whatsappConversationMessages).where(and(
+          eq(whatsappConversationMessages.userId, ownerUserId),
+          eq(whatsappConversationMessages.conversationId, conversationId),
+          eq(whatsappConversationMessages.direction, "inbound"),
+          eq(whatsappConversationMessages.contentType, "text"),
+          eq(whatsappConversationMessages.rawTextStored, true),
+          isNotNull(whatsappConversationMessages.text),
+          gt(whatsappConversationMessages.retentionExpiresAt, at),
+          lt(whatsappConversationMessages.occurredAt, beforeOccurredAt),
+          lt(whatsappConversationMessages.id, beforeId),
+          gte(whatsappConversationMessages.occurredAt, afterOccurredAt),
+          gte(whatsappConversationMessages.createdAt, afterCreatedAt),
+        )).orderBy(desc(whatsappConversationMessages.occurredAt), desc(whatsappConversationMessages.id)).limit(8);
+      } catch { return null; }
+    },
+
     async createOrGetActiveConversation(userId, whatsappConnectionId, phoneNumber, now = new Date()) {
       const db = await deps.getDb();
       if (!db) return null;

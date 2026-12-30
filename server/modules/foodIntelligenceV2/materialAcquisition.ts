@@ -19,7 +19,7 @@ import { getAiUsageGate } from "../../_core/ai/usageGate";
 import { getCurrentAiUsageScope } from "../../_core/ai/usageContext";
 import { inferMealLabelByTime } from "../../mealLabelResolver";
 import { FOOD_CONTRACT_LIMITS, DEFAULT_FOOD_LOCALE, FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION } from "./contracts";
-import { foodAnchorSchema, opaqueId } from "./schemaShared";
+import { foodAnchorSchema } from "./schemaShared";
 import { foodOperationEnvelopeSchema, parseFoodMultisourceMaterialObservationBatch,
   type FoodAnchor, type FoodMaterialResolutionDecision, type FoodMaterialSourceContext,
   type FoodMultisourceMaterialObservation, type FoodOperationEnvelope,
@@ -30,45 +30,11 @@ import { isUnqualifiedSpoonUnit, readWrittenMetricPhrase } from "./linguisticSur
 import { resolveFoodObservations } from "./resolver";
 import type { FoodKnowledgeStore } from "./knowledgeRead";
 import { readMaterialContext, type MaterialContextReader } from "./materialAcquisitionContext";
+import { digestOriginalMaterialTurn, sourceTurnSchema, originalSourceDigestSchema,
+  type SourceTurn, type MaterialOriginalTurnReader } from "./materialAcquisitionSource";
+export { digestOriginalMaterialTurn, type MaterialOriginalTurnReader } from "./materialAcquisitionSource";
 import { consumeMaterialSyntheticTransport, type MaterialSyntheticTransport } from "./materialAcquisitionSyntheticTransport";
 
-const operationSchema = foodOperationEnvelopeSchema.omit({ contextSources: true });
-const textInput = z.string().min(1).max(FOOD_CONTRACT_LIMITS.rawText).refine(value => value.trim().length > 0);
-const ownerSourceRef = opaqueId(160).refine(ref => !ref.includes("://"));
-const originalSourceDigestSchema = z.string().regex(/^[0-9a-f]{64}$/);
-const sourceTurnSchema = z.strictObject({
-  operation: operationSchema,
-  occurredAtUtc: z.iso.datetime(),
-  text: textInput.optional(),
-  audio: z.strictObject({
-    sourceRef: ownerSourceRef,
-    transcript: textInput.nullable(),
-    confidence: z.number().finite().min(0).max(1).nullable().optional(),
-  }).refine(audio => audio.transcript !== null || audio.confidence == null).optional(),
-  image: z.strictObject({
-    sourceRef: ownerSourceRef,
-    // Previous authenticated media admission supplies a normalized inline image;
-    // no upload, external URL retrieval, or byte-level OCR is done here.
-    analysisDataUrl: z.string().max(12_000_000)
-      .regex(/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/u),
-  }).optional(),
-});
-type SourceTurn = z.infer<typeof sourceTurnSchema>;
-/** This reader is the external authenticated source boundary: it reads the
- * original turn and its already recorded digest, not caller observations or
- * declarations of authority. Until a real channel supplies this read, the
- * inactive operation has no source admission. */
-export type MaterialOriginalTurnReader = Readonly<{
-  readOriginalTurn(scope: { ownerUserId: number; traceId: string; conversationRef: string; turnRef: string }):
-    Promise<{ original: unknown; sha256: string } | null>;
-}>;
-export function digestOriginalMaterialTurn(original: unknown): string {
-  const checked = sourceTurnSchema.parse(original);
-  // Shape-normalized property order only; no source-string rewrite, inferred
-  // value, media re-encoding or confidence omission. Includes all turn IDs,
-  // original source refs, raw text/transcript, inline image and confidence.
-  return createHash("sha256").update(JSON.stringify(checked)).digest("hex");
-}
 type Row = FoodMultisourceMaterialObservation;
 type Source = FoodMaterialSourceContext["sources"][number];
 type AcquisitionStatus = "prepared" | "quantity_clarification" | "source_unavailable" |
@@ -283,7 +249,7 @@ export async function acquireMaterialTurn(
   const scope = Object.freeze({ ownerUserId: authenticatedOwnerUserId, traceId: turn.operation.traceId,
     conversationRef: turn.operation.conversationRef, turnRef: turn.operation.turnRef });
   let admission: Awaited<ReturnType<MaterialOriginalTurnReader["readOriginalTurn"]>>;
-  try { admission = structuredClone(await readOriginal({ ...scope })); }
+  try { admission = structuredClone(await readOriginal({ ...scope, admissionAtUtc: lexicalAtUtc })); }
   catch { throw new TypeError("Material original source unavailable"); }
   // Check original reader bytes AND pre-existing digest AND the offered turn.
   // No context, provider, lexical or governed lookup is reached on mismatch.

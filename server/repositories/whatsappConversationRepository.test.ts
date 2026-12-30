@@ -1,15 +1,19 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   whatsappConversationMessages,
+  whatsappConnections,
   whatsappConversations,
   whatsappConversationSummaries,
   whatsappMessageDomainLinks,
 } from "../../drizzle/schema";
 import { WHATSAPP_CONVERSATION_ACTIVE_TTL_MS } from "../modules/whatsapp/conversationPolicy";
+import { createDrizzleWhatsAppRepository } from "./whatsappRepository";
 import { createDrizzleWhatsAppConversationRepository } from "./whatsappConversationRepository";
 
 vi.mock("drizzle-orm", () => ({
   eq: (col: { name: string }, val: unknown) => ({ __op: "eq", col, val }),
+  gte: (col: { name: string }, val: unknown) => ({ __op: "gte", col, val }),
+  gt: (col: { name: string }, val: unknown) => ({ __op: "gt", col, val }),
   lt: (col: { name: string }, val: unknown) => ({ __op: "lt", col, val }),
   isNotNull: (col: { name: string }) => ({ __op: "isNotNull", col }),
   isNull: (col: { name: string }) => ({ __op: "isNull", col }),
@@ -22,7 +26,7 @@ vi.mock("drizzle-orm", () => ({
 type Row = Record<string, unknown>;
 type Condition =
   | { __op: "eq"; col: { name: string }; val: unknown }
-  | { __op: "lt"; col: { name: string }; val: unknown }
+  | { __op: "lt" | "gt" | "gte"; col: { name: string }; val: unknown }
   | { __op: "isNotNull" | "isNull"; col: { name: string } }
   | { __op: "and"; conditions: Condition[] }
   | { __op: "or"; conditions: Condition[] }
@@ -47,10 +51,11 @@ function createFakeDb() {
   function matches(row: Row, condition?: Condition): boolean {
     if (!condition) return true;
     if (condition.__op === "eq") return row[condition.col.name] === condition.val;
-    if (condition.__op === "lt") {
+    if (condition.__op === "lt" || condition.__op === "gt" || condition.__op === "gte") {
       const value = row[condition.col.name] instanceof Date ? (row[condition.col.name] as Date).getTime() : row[condition.col.name];
       const compareTo = condition.val instanceof Date ? condition.val.getTime() : condition.val;
-      return (value as number) < (compareTo as number);
+      return condition.__op === "lt" ? (value as number) < (compareTo as number) :
+        condition.__op === "gt" ? (value as number) > (compareTo as number) : (value as number) >= (compareTo as number);
     }
     if (condition.__op === "isNotNull") return row[condition.col.name] !== null && row[condition.col.name] !== undefined;
     if (condition.__op === "isNull") return row[condition.col.name] === null || row[condition.col.name] === undefined;
@@ -787,4 +792,56 @@ describe("createDrizzleWhatsAppConversationRepository", () => {
       expect(seenIds.size).toBe(totalMessages - 20);
     }, 15_000);
   });
+});
+
+describe("inactive material admission read queries (synthetic Drizzle boundary)", () => {
+  it("scopes current and prior rows to exact owner, sender, conversation, chronological cutoff", async () => {
+    const { db, repository } = createRepository();
+    const time = new Date("2026-12-29T21:00:00Z");
+    const owner = 7, phone = "5511999990000";
+    const convo = await repository.createOrGetActiveConversation(owner, null, phone, time);
+    const foreign = await repository.createOrGetActiveConversation(8, null, "5511999990001", time);
+    expect(convo).not.toBeNull(); expect(foreign).not.toBeNull();
+    const insert = (userId: number, conversationId: number, externalMessageId: string, occurredAt: Date) =>
+      repository.appendMessage({ userId, conversationId, direction: "inbound", externalMessageId,
+        contentType: "text", text: "synthetic material", occurredAt, allowRawContentStorage: true });
+    const prior = await insert(owner, convo!.id, "prior", new Date(time.getTime() - 60_000));
+    const old = await insert(owner, convo!.id, "pre-link", new Date(time.getTime() - 180_000));
+    const stale = await insert(owner, convo!.id, "pre-persistence", new Date(time.getTime() - 60_000));
+    // Deliberate inconsistent owner row in same conversation, and foreign conversation.
+    await insert(8, convo!.id, "wrong-owner", new Date(time.getTime() - 60_000));
+    await insert(8, foreign!.id, "wrong-conversation", new Date(time.getTime() - 60_000));
+    const current = await insert(owner, convo!.id, "current", time);
+    await insert(owner, convo!.id, "inserted-later", new Date(time.getTime() - 60_000));
+    expect(current).not.toBeNull(); expect(prior).not.toBeNull();
+    // Force the retained fixture fields at the database seam, rather than
+    // overriding the production privacy policy or reading real data.
+    for (const item of [prior!, current!, old!, stale!]) await db.update(whatsappConversationMessages)
+      .set({ rawTextStored: true, text: "synthetic material", retentionExpiresAt: new Date(time.getTime() + 60_000), createdAt: item === stale ? new Date(time.getTime() - 1) : time })
+      .where({ __op: "eq", col: whatsappConversationMessages.id, val: item.message.id } as Condition);
+    expect(await repository.findMaterialSource({ ownerUserId: 8, externalMessageId: "current", phoneNumber: phone, at: time })).toBeNull();
+    expect(await repository.findMaterialSource({ ownerUserId: owner, externalMessageId: "current", phoneNumber: "5511999990001", at: time })).toBeNull();
+    const retrieved = await repository.findMaterialSource({ ownerUserId: owner, externalMessageId: "current", phoneNumber: phone, at: time });
+    expect(retrieved?.message.id).toBe(current!.message.id);
+    expect(retrieved?.conversation.id).toBe(convo!.id);
+    const rows = await repository.findMaterialPreviousMessages({ ownerUserId: owner, conversationId: convo!.id,
+      beforeOccurredAt: time, beforeId: current!.message.id, at: time,
+      afterOccurredAt: new Date(time.getTime() - 120_000), afterCreatedAt: time });
+    expect(rows?.map(entry => entry.externalMessageId)).toEqual(["prior"]);
+  });
+});
+
+it("material active connection read detects aliases without treating disabled entries as authority", async () => {
+  const db = createFakeDb(), repository = createDrizzleWhatsAppRepository({ getDb: async () => db, onWarning: vi.fn(),
+    phoneVariants: phone => phone === "5511999990000" ? [phone, "11999990000"] : [] });
+  await db.insert(whatsappConnections).values({ userId: 7, phoneNumber: "5511999990000", status: "active" });
+  await db.insert(whatsappConnections).values({ userId: 8, phoneNumber: "11999990000", status: "active" });
+  await db.insert(whatsappConnections).values({ userId: 9, phoneNumber: "5511999990000", status: "disabled" });
+  const rows = await repository.findMaterialActiveConnections("5511999990000");
+  expect(rows?.map(row => row.userId)).toEqual([7, 8]);
+  expect(await repository.findMaterialActiveConnections("")).toBeNull();
+  expect(await createDrizzleWhatsAppRepository({ getDb: async () => null, onWarning: vi.fn() })
+    .findMaterialActiveConnections("5511999990000")).toBeNull();
+  expect(await createDrizzleWhatsAppRepository({ getDb: async () => db, onWarning: vi.fn() })
+    .findMaterialActiveConnections("5511999990000")).toBeNull();
 });
