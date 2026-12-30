@@ -1,4 +1,5 @@
 import sharp from "sharp";
+import { z } from "zod";
 import { detectCgroupMemoryLimitBytes } from "../../_core/runtimeResourceDiagnostics";
 
 const MIB = 1024 * 1024;
@@ -25,11 +26,14 @@ if (sharpRuntimeBudget) {
 // Typical WhatsApp phone photos (including 12 MP captures) remain supported;
 // oversized uploads fail closed and are answered by the webhook fallback.
 const MAX_INPUT_PIXELS = 16_000_000;
-const NORMALIZABLE_MIME_TYPES = new Set([
-  "image/jpeg",
-  "image/png",
-  "image/webp",
-]);
+// Media-format authority is the technical codec's actual output format,
+// not a separate membership list and encoding decision.
+const imageAnalysisFormatSchema = z.enum(["jpeg", "png", "webp"]);
+function imageAnalysisFormat(mimeType: string) {
+  const parsed = imageAnalysisFormatSchema.safeParse(
+    mimeType.startsWith("image/") ? mimeType.slice("image/".length) : null);
+  return parsed.success ? parsed.data : null;
+}
 
 type NormalizedImageForAnalysis = {
   buffer: Buffer;
@@ -49,7 +53,7 @@ export async function assertImageWithinAnalysisBudget(
   mimeType: string
 ): Promise<void> {
   const normalizedMimeType = normalizeMimeType(mimeType);
-  if (!NORMALIZABLE_MIME_TYPES.has(normalizedMimeType)) return;
+  if (!imageAnalysisFormat(normalizedMimeType)) return;
 
   try {
     await sharp(buffer, {
@@ -73,7 +77,8 @@ export async function normalizeImageForAnalysis(
   mimeType: string
 ): Promise<NormalizedImageForAnalysis> {
   const normalizedMimeType = normalizeMimeType(mimeType);
-  if (!NORMALIZABLE_MIME_TYPES.has(normalizedMimeType)) {
+  const format = imageAnalysisFormat(normalizedMimeType);
+  if (format === null) {
     return { buffer, mimeType, normalized: false };
   }
 
@@ -83,13 +88,7 @@ export async function normalizeImageForAnalysis(
       limitInputPixels: MAX_INPUT_PIXELS,
     })
       .rotate()
-      .toFormat(
-        normalizedMimeType === "image/png"
-          ? "png"
-          : normalizedMimeType === "image/webp"
-            ? "webp"
-            : "jpeg"
-      )
+      .toFormat(format)
       .toBuffer({ resolveWithObject: true });
 
     return {
@@ -152,11 +151,12 @@ function isStaticPngContainer(buffer: Buffer): boolean {
  * the declared MIME and fit the same bounded analysis codec. The existing
  * lenient WhatsApp fallback is not admissible in this lane. */
 export async function normalizeVerifiedInlineImage(buffer: Buffer, mimeType: string): Promise<NormalizedImageForAnalysis> {
-  if (!NORMALIZABLE_MIME_TYPES.has(mimeType) || buffer.length === 0 ||
-      mimeType === "image/png" && !isStaticPngContainer(buffer))
+  const format = imageAnalysisFormat(mimeType);
+  if (format === null || buffer.length === 0 ||
+      format === "png" && !isStaticPngContainer(buffer))
     throw new Error("invalid_inline_image");
   const metadata = await sharp(buffer, { failOn: "error", limitInputPixels: MAX_INPUT_PIXELS }).metadata();
-  if (!metadata.format || `image/${metadata.format}` !== mimeType ||
+  if (metadata.format !== format ||
       !metadata.width || !metadata.height || (metadata.pages ?? 1) !== 1)
     throw new Error("invalid_inline_image");
   const normalized = await normalizeImageForAnalysis(buffer, mimeType);
