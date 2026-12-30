@@ -21,6 +21,7 @@ export default defineConfig({
       "server/**/*.spec.ts",
       "client/**/*.test.ts",
       "client/**/*.test.tsx",
+      "scripts/integration/recentDiarySearchHandoff.test.tsx",
       "scripts/import-foods/*.test.ts",
       "scripts/food-intelligence-architecture.test.ts",
       "scripts/food-architecture-*.test.ts",
