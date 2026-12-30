@@ -44,6 +44,21 @@ export interface LinguisticLexiconStore {
   load(input: { locale: "pt-BR"; ownerUserId: number | null; revision: string; now: Date }): Promise<readonly GovernedLexiconEntry[]>;
 }
 
+/** One immutable caller-authorized lexical snapshot. This is a read view of
+ * actual governed entries, not a second dictionary or provider lookup. */
+export function createPinnedLinguisticReader(entries: readonly GovernedLexiconEntry[], authority: {
+  ownerUserId: number | null; revision: string; lexicalAtUtc: string;
+}): LinguisticLexiconStore {
+  const snapshot = structuredClone(entries);
+  const { ownerUserId, revision, lexicalAtUtc } = authority;
+  return { async load(request) {
+    if (request.ownerUserId !== ownerUserId || request.revision !== revision ||
+        request.now.toISOString() !== lexicalAtUtc || request.locale !== DEFAULT_FOOD_LOCALE)
+      throw new TypeError("Material lexical snapshot authority");
+    return structuredClone(snapshot);
+  } };
+}
+
 export type LinguisticRequest = {
   rawText: string;
   sourceRef: string;

@@ -1,0 +1,424 @@
+/** Opt-in R5 acquisition: original turns -> canonical source inventory -> R5
+ * -> existing C2. Not loaded by any productive handler. No V1 extraction,
+ * estimator, fallback, operation mutation or external nutrition lookup.
+ *
+ * The only non-local semantic transport is the pre-existing AI capability
+ * executor. In this inactive recut only the module-owned, data-only synthetic
+ * transport can enter that executor. No caller factory/credential/network
+ * callback and no V1 fallback or operation mutation is available.
+ */
+import { createHash } from "node:crypto";
+import { z } from "zod";
+import type { AiProviderTextRequest } from "../../_core/aiProvider";
+import type { AiProviderFactoryMap } from "../../_core/ai/providerResolver";
+import { resolveCapabilityConfig } from "../../_core/ai/configResolver";
+import { executeResolvedCapability, observeUnavailableResolvedCapability } from "../../_core/ai/capabilityExecutor";
+import { createDomainTextResponse } from "../../_core/ai/domainTextResponse";
+import { AiOperationalError, parseJsonOutput } from "../../_core/ai/policyExecutor";
+import { getAiUsageGate } from "../../_core/ai/usageGate";
+import { getCurrentAiUsageScope } from "../../_core/ai/usageContext";
+import { inferMealLabelByTime } from "../../mealLabelResolver";
+import { FOOD_CONTRACT_LIMITS, DEFAULT_FOOD_LOCALE, FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION } from "./contracts";
+import { foodAnchorSchema, opaqueId } from "./schemaShared";
+import { foodOperationEnvelopeSchema, parseFoodMultisourceMaterialObservationBatch,
+  type FoodAnchor, type FoodMaterialResolutionDecision, type FoodMaterialSourceContext,
+  type FoodMultisourceMaterialObservation, type FoodOperationEnvelope,
+} from "./schemas";
+import { availableSourceStatus, unavailableSourceStatus } from "./materialMultisourceSchemas";
+import { diagnoseFoodMaterialClarificationEvidence, createPinnedLinguisticReader, type LinguisticLexiconStore } from "./linguisticComprehension";
+import { isUnqualifiedSpoonUnit, readWrittenMetricPhrase } from "./linguisticSurface";
+import { resolveFoodObservations } from "./resolver";
+import type { FoodKnowledgeStore } from "./knowledgeRead";
+import { readMaterialContext, type MaterialContextReader } from "./materialAcquisitionContext";
+import { consumeMaterialSyntheticTransport, type MaterialSyntheticTransport } from "./materialAcquisitionSyntheticTransport";
+
+const operationSchema = foodOperationEnvelopeSchema.omit({ contextSources: true });
+const textInput = z.string().min(1).max(FOOD_CONTRACT_LIMITS.rawText).refine(value => value.trim().length > 0);
+const ownerSourceRef = opaqueId(160).refine(ref => !ref.includes("://"));
+const originalSourceDigestSchema = z.string().regex(/^[0-9a-f]{64}$/);
+const sourceTurnSchema = z.strictObject({
+  operation: operationSchema,
+  occurredAtUtc: z.iso.datetime(),
+  text: textInput.optional(),
+  audio: z.strictObject({
+    sourceRef: ownerSourceRef,
+    transcript: textInput.nullable(),
+    confidence: z.number().finite().min(0).max(1).nullable().optional(),
+  }).refine(audio => audio.transcript !== null || audio.confidence == null).optional(),
+  image: z.strictObject({
+    sourceRef: ownerSourceRef,
+    // Previous authenticated media admission supplies a normalized inline image;
+    // no upload, external URL retrieval, or byte-level OCR is done here.
+    analysisDataUrl: z.string().max(12_000_000)
+      .regex(/^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/u),
+  }).optional(),
+});
+type SourceTurn = z.infer<typeof sourceTurnSchema>;
+/** This reader is the external authenticated source boundary: it reads the
+ * original turn and its already recorded digest, not caller observations or
+ * declarations of authority. Until a real channel supplies this read, the
+ * inactive operation has no source admission. */
+export type MaterialOriginalTurnReader = Readonly<{
+  readOriginalTurn(scope: { ownerUserId: number; traceId: string; conversationRef: string; turnRef: string }):
+    Promise<{ original: unknown; sha256: string } | null>;
+}>;
+export function digestOriginalMaterialTurn(original: unknown): string {
+  const checked = sourceTurnSchema.parse(original);
+  // Shape-normalized property order only; no source-string rewrite, inferred
+  // value, media re-encoding or confidence omission. Includes all turn IDs,
+  // original source refs, raw text/transcript, inline image and confidence.
+  return createHash("sha256").update(JSON.stringify(checked)).digest("hex");
+}
+type Row = FoodMultisourceMaterialObservation;
+type Source = FoodMaterialSourceContext["sources"][number];
+type AcquisitionStatus = "prepared" | "quantity_clarification" | "source_unavailable" |
+  "source_conflict" | "provider_unavailable" | "empty_acquisition" | "invalid_acquisition";
+export type MaterialAcquisitionResult = {
+  status: AcquisitionStatus;
+  envelope: FoodOperationEnvelope;
+  sourceContext: FoodMaterialSourceContext;
+  observations: Row[];
+  decisions: FoodMaterialResolutionDecision[];
+  acquisition: { capability: "MEAL_TEXT" | "MEAL_VISION" | null; attempted: boolean };
+};
+
+/** Transport DTO only. A model reports locations, raw OCR and visual
+ * observations, never canonical ownership, context authority or nutrition.
+ * JSON-schema and local validation derive from the same strict wire shape.
+ */
+const spanSchema = foodAnchorSchema.shape.span.unwrap();
+const regionSchema = foodAnchorSchema.shape.region.unwrap();
+const reportSchema = z.strictObject({
+  textualOccurrences: z.array(z.strictObject({ sourceRef: z.string(), span: spanSchema })).max(100),
+  ocrBlocks: z.array(z.strictObject({
+    rawText: z.string(), region: regionSchema, identitySpan: spanSchema.nullable(),
+    // Explicitly a packaging report, not consumed. The adapter also checks
+    // its literal against canonical written metric grammar.
+    packageMeasureSpan: spanSchema.nullable(),
+    packageUnitSpan: spanSchema.nullable(),
+  })).max(100),
+  visualObservations: z.array(z.strictObject({
+    name: z.string(), region: regionSchema, count: z.number().int().positive().nullable(),
+  })).max(100),
+});
+const { $schema: _dialect, ...reportJsonSchema } = z.toJSONSchema(reportSchema, { target: "draft-7" });
+type Report = z.infer<typeof reportSchema>;
+type Capability = "MEAL_TEXT" | "MEAL_VISION";
+
+function ref(turn: SourceTurn, purpose: string) {
+  return `acq:${createHash("sha256").update(JSON.stringify([
+    turn.operation.ownerUserId, turn.operation.traceId, purpose,
+  ])).digest("hex")}`;
+}
+function textAnchor(sourceRef: string, rawText: string, region: FoodAnchor["region"] = null): FoodAnchor {
+  return { sourceRef, span: { start: 0, end: rawText.length }, region };
+}
+function unavailableRow(source: Source, modality: Row["modality"], lexiconRevision: string): Row {
+  return baseRow(source, { sourceRef: source.sourceRef, span: null, region: null }, modality, lexiconRevision);
+}
+function baseRow(source: Source, anchor: FoodAnchor, modality: Row["modality"], lexiconRevision: string): Row {
+  return {
+    schemaVersion: FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION, observationId: `${source.sourceRef}:observation`,
+    modality, rawInput: source.rawText, normalizedInput: null,
+    locale: { requested: null, effective: DEFAULT_FOOD_LOCALE, status: "defaulted" },
+    surfaceSpan: anchor, sourceScopes: [anchor], associationId: null,
+    identityHints: { foodName: null, brand: null, variant: null, preparation: [], qualifiers: [], barcode: null },
+    quantityHints: { value: null, unit: null, servingText: null, visiblePackageQuantity: null, visiblePackageUnit: null },
+    evidence: [], normalizationPath: [], alternatives: [],
+    materialClaims: [], clarificationEvidence: null, unresolvedReason: "unknown_surface",
+    lexiconRevision, interpreterVersion: null,
+  };
+}
+function literalAt(rawText: string, span: NonNullable<FoodAnchor["span"]>) {
+  // Shared schema subsequently rejects split UTF-16 boundaries. No rematching,
+  // case-fold location recovery, or scanning to find a plausible substring.
+  return span.end <= rawText.length && span.start < span.end ? rawText.slice(span.start, span.end) : null;
+}
+function reportEvidence(row: Row, field: string, value: string | number, unit: string | null,
+  origin: "vision" | "ocr", anchor: FoodAnchor) {
+  row.evidence.push({ evidenceId: `${row.observationId}:e:${row.evidence.length}`, field, value, unit,
+    origin, verified: false, confidence: null, sourceId: null, anchor });
+}
+function appendImageReports(turn: SourceTurn, imageRef: string, report: Report,
+  sources: Source[], rows: Row[]): boolean {
+  if (!report.ocrBlocks.length && !report.visualObservations.length) return false;
+  const imageSource: Source = { sourceRef: imageRef, origin: "vision", status: availableSourceStatus.value, rawText: null };
+  sources.push(imageSource);
+  for (const [index, block] of report.ocrBlocks.entries()) {
+    if (!block.rawText.trim() || block.rawText.length > FOOD_CONTRACT_LIMITS.rawText) return false;
+    const source: Source = {
+      sourceRef: ref(turn, `ocr:${index}:${imageRef}`), origin: "ocr", status: availableSourceStatus.value,
+      rawText: block.rawText, region: block.region, mediaSourceRef: imageRef,
+    };
+    sources.push(source);
+    const row = baseRow(source, textAnchor(source.sourceRef, block.rawText, block.region), "image", turn.operation.revisions.lexicon);
+    if (block.identitySpan) {
+      const name = literalAt(block.rawText, block.identitySpan);
+      if (!name?.trim() || name.length > FOOD_CONTRACT_LIMITS.nameText) return false;
+      row.identityHints.foodName = name;
+      reportEvidence(row, "identity.foodName", name, null, "ocr",
+        { sourceRef: source.sourceRef, span: block.identitySpan, region: block.region });
+    }
+    if (block.packageMeasureSpan || block.packageUnitSpan) {
+      if (!block.packageMeasureSpan || !block.packageUnitSpan) return false;
+      const written = literalAt(block.rawText, block.packageMeasureSpan);
+      const unitLiteral = literalAt(block.rawText, block.packageUnitSpan);
+      const metric = written && readWrittenMetricPhrase({
+        text: written, start: block.packageMeasureSpan.start, end: block.packageMeasureSpan.end,
+      }, []);
+      if (!metric || metric.writtenNominal !== null || unitLiteral !== metric.measure.unit ||
+          block.packageUnitSpan.start < block.packageMeasureSpan.start ||
+          block.packageUnitSpan.end !== block.packageMeasureSpan.end) return false;
+      row.quantityHints.visiblePackageQuantity = metric.measure.value;
+      row.quantityHints.visiblePackageUnit = metric.measure.unit;
+      reportEvidence(row, "quantity.visiblePackageQuantity", metric.measure.value, metric.measure.unit, "ocr",
+        { sourceRef: source.sourceRef, span: block.packageMeasureSpan, region: block.region });
+      reportEvidence(row, "quantity.visiblePackageUnit", metric.measure.unit, null, "ocr",
+        { sourceRef: source.sourceRef, span: block.packageUnitSpan, region: block.region });
+    }
+    rows.push(row);
+  }
+  for (const [index, item] of report.visualObservations.entries()) {
+    if (!item.name.trim() || item.name.length > FOOD_CONTRACT_LIMITS.nameText ||
+        item.count !== null && item.count > 5000) return false;
+    const anchor = { sourceRef: imageRef, span: null, region: item.region };
+    const row = baseRow(imageSource, anchor, "image", turn.operation.revisions.lexicon);
+    row.observationId = `${imageRef}:visual:${index}`;
+    row.identityHints.foodName = item.name;
+    reportEvidence(row, "identity.foodName", item.name, null, "vision", anchor);
+    if (item.count !== null) {
+      row.quantityHints.value = item.count;
+      row.quantityHints.unit = "un";
+      reportEvidence(row, "quantity.value", item.count, "un", "vision", anchor);
+    }
+    rows.push(row);
+  }
+  return true;
+}
+function completeTextReports(rows: Row[], report: Report): boolean {
+  // A provider cannot introduce or erase an occurrence. R4 owns material
+  // semantics and exact boundaries; the transport reports whole source scopes.
+  const scopes = rows.flatMap(row => row.surfaceSpan.span ? [{
+    sourceRef: row.surfaceSpan.sourceRef, span: row.surfaceSpan.span,
+  }] : []);
+  const keys = (items: typeof scopes) => items.map(item =>
+    JSON.stringify([item.sourceRef, item.span.start, item.span.end])).sort();
+  return JSON.stringify(keys(scopes)) === JSON.stringify(keys(report.textualOccurrences));
+}
+async function acquireReport(capability: Capability, input: AiProviderTextRequest["input"],
+  providerFactories: AiProviderFactoryMap, env: NodeJS.ProcessEnv): Promise<{ report: Report | null; attempted: boolean }> {
+  const config = resolveCapabilityConfig(capability, env);
+  const observability = { origin: "system" as const,
+    flow: capability === "MEAL_VISION" ? "meal_vision_extraction" as const : "meal_text_extraction" as const };
+  if (!config.primary || config.state === "disabled" || config.state === "invalid") {
+    await observeUnavailableResolvedCapability(config, observability, null);
+    return { report: null, attempted: false };
+  }
+  // Inactive preparation is not permitted to bypass live usage governance,
+  // submit billable requests, or persist telemetry via the default sink.
+  if (getAiUsageGate() || getCurrentAiUsageScope()) return { report: null, attempted: false };
+  let attempted = false;
+  try {
+    const result = await executeResolvedCapability(config, async attempt => {
+      attempted = true;
+      const response = await createDomainTextResponse(attempt.provider, {
+        model: attempt.model,
+        instructions: "Inventarie somente ocorrências nas fontes originais, sem calcular nutrição, inferir vínculos entre fontes ou usar memória como alimento. Retorne spans UTF-16 [start,end) por fonte textual, inclusive trechos pendentes. Para imagem reporte blocos OCR literais com região normalizada, spans de identidade e de medida de embalagem apenas quando legíveis, e observações visuais com região e contagem inteira somente quando visível. Sem fonte ou ocorrência identificável, use listas vazias. Não atribua consumo a embalagem.",
+        input,
+        format: { type: "json_schema", name: "material_acquisition_r5", schema: reportJsonSchema, strict: true },
+      }, { signal: attempt.signal });
+      const parsed = reportSchema.safeParse(parseJsonOutput(response));
+      if (!parsed.success) throw new AiOperationalError("Invalid material acquisition payload", undefined, "invalid_payload");
+      return parsed.data;
+    }, { providerFactories, observability, observabilitySink: null });
+    return { report: result.value, attempted };
+  } catch {
+    return { report: null, attempted };
+  }
+}
+
+/** Actual inactive product capability. All source and context reads are
+ * adapter-owned and read-only; no code short-circuits to V1. The return is
+ * a provisional R5 batch and domain decisions, never an accepted meal.
+ */
+export async function acquireMaterialTurn(
+  input: unknown,
+  authenticatedOwnerUserId: number,
+  deps: {
+    contextReader: MaterialContextReader;
+    lexicon: LinguisticLexiconStore;
+    knowledge: FoodKnowledgeStore;
+    sourceReader: MaterialOriginalTurnReader;
+    /** Module-owned data-only transport; never an arbitrary SDK factory. */
+    syntheticTransport: MaterialSyntheticTransport;
+    /** Authenticated operation clock, distinct from original event time. */
+    now: Date;
+    skipCommercialNutritionSearch?: boolean;
+  },
+): Promise<MaterialAcquisitionResult> {
+  const turn = sourceTurnSchema.parse(input);
+  if (!Number.isSafeInteger(authenticatedOwnerUserId) || authenticatedOwnerUserId <= 0 ||
+      turn.operation.ownerUserId !== authenticatedOwnerUserId ||
+      turn.operation.conversationRef === null || turn.operation.turnRef === null ||
+      !turn.text && !turn.audio && !turn.image) throw new TypeError("Material acquisition authority");
+  // Pin every reference before the first suspension, including the
+  // independently authenticated source reader. The data-only handle is
+  // consumable exactly once; an object shaped like a handle is insufficient.
+  const dispatch = consumeMaterialSyntheticTransport(deps.syntheticTransport);
+  if (!dispatch) throw new TypeError("Material acquisition transport authority");
+  const readOriginal = deps.sourceReader.readOriginalTurn.bind(deps.sourceReader);
+  const contextReader = { readSource: deps.contextReader.readSource.bind(deps.contextReader) };
+  const lexicalRead = deps.lexicon.load.bind(deps.lexicon);
+  const knowledge: FoodKnowledgeStore = {
+    readLocal: deps.knowledge.readLocal.bind(deps.knowledge), readPendingEvidence: deps.knowledge.readPendingEvidence.bind(deps.knowledge),
+    stagePendingEvidence: async () => false,
+  };
+  const skipCommercialNutritionSearch = deps.skipCommercialNutritionSearch ?? true;
+  if (typeof skipCommercialNutritionSearch !== "boolean") throw new TypeError("Material acquisition commercial policy");
+  const occurredAt = new Date(turn.occurredAtUtc);
+  const now = deps.now instanceof Date ? new Date(deps.now.getTime()) : new Date(NaN);
+  if (!Number.isFinite(now.getTime()) || occurredAt.getTime() > now.getTime())
+    throw new TypeError("Material acquisition clock authority");
+  const lexicalAtUtc = now.toISOString();
+  const scope = Object.freeze({ ownerUserId: authenticatedOwnerUserId, traceId: turn.operation.traceId,
+    conversationRef: turn.operation.conversationRef, turnRef: turn.operation.turnRef });
+  let admission: Awaited<ReturnType<MaterialOriginalTurnReader["readOriginalTurn"]>>;
+  try { admission = structuredClone(await readOriginal({ ...scope })); }
+  catch { throw new TypeError("Material original source unavailable"); }
+  // Check original reader bytes AND pre-existing digest AND the offered turn.
+  // No context, provider, lexical or governed lookup is reached on mismatch.
+  if (!admission || !originalSourceDigestSchema.safeParse(admission.sha256).success)
+    throw new TypeError("Material original source authority");
+  let originalDigest: string;
+  try { originalDigest = digestOriginalMaterialTurn(admission.original); }
+  catch { throw new TypeError("Material original source authority"); }
+  if (admission.sha256 !== originalDigest || originalDigest !== digestOriginalMaterialTurn(turn))
+    throw new TypeError("Material original source authority");
+  const context = await readMaterialContext(contextReader, scope, now, occurredAt);
+  const envelope = foodOperationEnvelopeSchema.parse({ ...turn.operation, contextSources: context.contextSources });
+  const sources: Source[] = [], rows: Row[] = [];
+  const sourceContext: FoodMaterialSourceContext = {
+    traceId: envelope.traceId, ownerUserId: authenticatedOwnerUserId, sources, associations: [], independence: [],
+  };
+  const imageRef = turn.image ? ref(turn, `image:${turn.image.sourceRef}`) : null;
+  const disposition = (status: AcquisitionStatus, capability: Capability | null, attempted: boolean,
+    decisions: FoodMaterialResolutionDecision[] = []): MaterialAcquisitionResult => ({
+    status, envelope, sourceContext, observations: rows, decisions, acquisition: { capability, attempted },
+  });
+  const missingImage = () => {
+    if (!imageRef) return;
+    const source: Source = { sourceRef: imageRef, origin: "vision", status: unavailableSourceStatus.value, rawText: null };
+    sources.push(source);
+    rows.push(unavailableRow(source, "image", envelope.revisions.lexicon));
+  };
+  if (turn.text) sources.push({ sourceRef: ref(turn, "text"), origin: "text", status: availableSourceStatus.value, rawText: turn.text });
+  if (turn.audio) sources.push(turn.audio.transcript?.trim() ?
+    { sourceRef: ref(turn, `transcript:${turn.audio.sourceRef}`), origin: "transcription", status: availableSourceStatus.value,
+      rawText: turn.audio.transcript, ...(turn.audio.confidence !== undefined ? { transcriptionConfidence: turn.audio.confidence } : {}) } :
+    { sourceRef: ref(turn, `transcript:${turn.audio.sourceRef}`), origin: "transcription", status: unavailableSourceStatus.value, rawText: null });
+  let entries: Awaited<ReturnType<LinguisticLexiconStore["load"]>>;
+  try {
+    entries = structuredClone(await lexicalRead({ locale: DEFAULT_FOOD_LOCALE, ownerUserId: authenticatedOwnerUserId,
+      revision: envelope.revisions.lexicon, now: new Date(now.getTime()) }));
+    if (entries.length > 5000) throw new TypeError("Material lexical snapshot limit");
+  } catch {
+    for (const source of sources) {
+      rows.push(baseRow(source, source.rawText === null ? { sourceRef: source.sourceRef, span: null, region: null } :
+        textAnchor(source.sourceRef, source.rawText), source.origin === "text" ? "text" : "audio_transcript", envelope.revisions.lexicon));
+    }
+    missingImage();
+    return disposition("source_unavailable", null, false);
+  }
+  const pinnedLexicon = createPinnedLinguisticReader(entries, {
+    ownerUserId: authenticatedOwnerUserId, revision: envelope.revisions.lexicon, lexicalAtUtc,
+  });
+  let textualUnproven = false, textualUnavailable = false;
+  for (const source of sources) {
+    if (source.origin !== "text" && source.origin !== "transcription") continue;
+    const modality = source.origin === "text" ? "text" : "audio_transcript";
+    if (source.status !== availableSourceStatus.value) {
+      rows.push(unavailableRow(source, modality, envelope.revisions.lexicon));
+      continue;
+    }
+    let produced: Awaited<ReturnType<typeof diagnoseFoodMaterialClarificationEvidence>>;
+    try { produced = await diagnoseFoodMaterialClarificationEvidence({
+      rawText: source.rawText, sourceRef: source.sourceRef, modality, ownerUserId: authenticatedOwnerUserId,
+      lexiconRevision: envelope.revisions.lexicon, now: new Date(now.getTime()),
+      ...(source.origin === "transcription" && source.transcriptionConfidence !== undefined
+        ? { transcriptionConfidence: source.transcriptionConfidence } : {}),
+    }, pinnedLexicon); } catch {
+      textualUnavailable = true;
+      rows.push(baseRow(source, textAnchor(source.sourceRef, source.rawText), modality, envelope.revisions.lexicon));
+      continue;
+    }
+    const proven = produced.ok ? produced.observations : "affected" in produced ?
+      [...produced.observations, ...produced.affected.flatMap(item => item.pendingObservation ? [item.pendingObservation] : [])] : [];
+    if (!produced.ok) textualUnproven = true;
+    rows.push(...proven.map((row): Row => ({ ...row, schemaVersion: FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION,
+      sourceScopes: [row.surfaceSpan], associationId: null })));
+    if (!proven.length) rows.push(baseRow(source, textAnchor(source.sourceRef, source.rawText), modality, envelope.revisions.lexicon));
+  }
+  if (textualUnavailable) {
+    missingImage();
+    return disposition("source_unavailable", null, false);
+  }
+  // Unqualified spoon has no safe size: stop BEFORE MEAL_TEXT/MEAL_VISION,
+  // including when a valid image is present. Preserve all original fields.
+  if (rows.some(row => isUnqualifiedSpoonUnit(row.quantityHints.unit))) {
+    missingImage();
+    return disposition("quantity_clarification", null, false);
+  }
+  const capability: Capability = turn.image ? "MEAL_VISION" : "MEAL_TEXT";
+  const content = [{
+    type: "input_text" as const,
+    text: JSON.stringify({
+      sources: sources.map(item => ({ sourceRef: item.sourceRef, origin: item.origin, status: item.status, rawText: item.rawText })),
+      contextSources: envelope.contextSources, contextGuidance: context.guidance,
+      clock: lexicalAtUtc, occurredAtUtc: turn.occurredAtUtc, timeZone: envelope.effectiveTimeZone,
+      suggestedMealLabel: envelope.mealOperation?.targetMeal ?? inferMealLabelByTime(occurredAt, envelope.effectiveTimeZone),
+      mealOperation: envelope.mealOperation,
+    }),
+  }, ...(turn.image ? [{ type: "input_image" as const, image_url: turn.image.analysisDataUrl, detail: "high" as const }] : [])];
+  const acquired = await acquireReport(capability, [{ role: "user", content }], dispatch.factories, dispatch.configuration);
+  if (!acquired.report) { missingImage(); return disposition("provider_unavailable", capability, acquired.attempted); }
+  const report = acquired.report;
+  if (!turn.image && (report.ocrBlocks.length || report.visualObservations.length)) {
+    return disposition("source_conflict", capability, acquired.attempted);
+  }
+  if (!completeTextReports(rows, report)) {
+    missingImage();
+    return disposition(report.textualOccurrences.length ? "source_conflict" : "empty_acquisition", capability, acquired.attempted);
+  }
+  const rewindImage = () => {
+    while (sources.some(item => item.origin === "ocr" || item.origin === "vision")) {
+      const last = sources[sources.length - 1];
+      if (last.origin !== "ocr" && last.origin !== "vision") break;
+      sources.pop();
+      for (let i = rows.length - 1; i >= 0; i--) if (rows[i].surfaceSpan.sourceRef === last.sourceRef) rows.splice(i, 1);
+    }
+    missingImage();
+  };
+  if (imageRef && !appendImageReports(turn, imageRef, report, sources, rows)) {
+    rewindImage();
+    return disposition(report.ocrBlocks.length || report.visualObservations.length ? "invalid_acquisition" :
+      "empty_acquisition", capability, acquired.attempted);
+  }
+  const checked = parseFoodMultisourceMaterialObservationBatch(rows, sourceContext);
+  if (!checked.ok) {
+    rewindImage();
+    return disposition("invalid_acquisition", capability, acquired.attempted);
+  }
+  if (sources.every(item => item.status === unavailableSourceStatus.value))
+    return disposition("source_unavailable", capability, acquired.attempted);
+  if (textualUnproven) return disposition("quantity_clarification", capability, acquired.attempted);
+  // No provider-produced authority or raw source roles are promoted. Existing
+  // C2's exact original-source proof determines eligible scalar outcomes;
+  // media is held and no external provisional lookup is permitted here.
+  const decisions = await resolveFoodObservations(checked.value,
+    { sourceContext, envelope, authenticatedOwnerUserId }, knowledge, {
+      materialContractVersion: FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION,
+      scalarAuthority: { now, lexicon: pinnedLexicon },
+      skipCommercialNutritionSearch, externalLookup: dispatch.externalLookup,
+    });
+  return disposition("prepared", capability, acquired.attempted, decisions);
+}

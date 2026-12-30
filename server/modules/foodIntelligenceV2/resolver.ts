@@ -899,6 +899,8 @@ async function canonicalScalarProof(
       const produced = await diagnoseFoodMaterialClarificationEvidence({
         rawText: source.rawText, sourceRef: source.sourceRef, ownerUserId: inventory.ownerUserId,
         modality: source.origin === "text" ? "text" : "audio_transcript",
+        ...(source.origin === "transcription" && source.transcriptionConfidence !== undefined
+          ? { transcriptionConfidence: source.transcriptionConfidence } : {}),
         lexiconRevision, now: new Date(now.getTime()),
       }, { load: async request => {
         if (request.ownerUserId !== inventory.ownerUserId || request.revision !== lexiconRevision ||
