@@ -2,7 +2,7 @@
 
 - **Status:** PROPOSED / EM EVOLUÇÃO
 - **Data inicial:** 2026-10-02
-- **Versão da especificação (`specification_version`):** `2026-12-29-revisao-1308-1`; acrescenta exclusivamente a preparação inativa de procedência material multissource em §4 e a decisão material compatível em §5. Preserva a tentativa de continuação (`2026-11-24-revisao-1305-1`), a observação material (`2026-11-24-revisao-1341-1`) e a separação entre prontidão técnica e aprovação operacional de #1307/#1308/#1335 (`2026-11-05-revisao-1307-1`). As revisões anteriores permanecem estritas; snapshots afetados exigem nova avaliação.
+- **Versão da especificação (`specification_version`):** `2026-12-29-revisao-1297-v2-unica-1`; revisão do plano de migração e operação aprovada pelo proprietário em 29/12/2026: V2 como único resolvedor operacional de destino, sem obrigação de manter V1 ativa ou comparar tráfego V1×V2. Preserva integralmente os contratos R2/R3/R4/R5, a preparação inativa multissource (`2026-12-29-revisao-1308-1`), a tentativa de continuação e as garantias semânticas, nutricionais e históricas. A separação entre prontidão técnica e autorização operacional continua obrigatória; snapshots de critérios/avaliação afetados exigem reconciliação e nova avaliação, nunca crédito automático.
 - **Branch de discussão:** `docs/food-intelligence-v2-adr`
 - **Base:** `develop`
 - **Escopo:** reconhecimento, resolução e governança de alimentos em entradas textuais, áudio/transcrição, imagem/OCR, rótulo nutricional e fluxos multimodais
@@ -41,9 +41,9 @@ Considerar contexto não significa inventar informações nem usar o histórico 
 
 ### 1.3. Rollout e Observabilidade
 
-A ativação do resolvedor deve ocorrer **obrigatoriamente via feature flag**, com monitoramento em tempo real das taxas de pareamento, fallback e divergência de macros e gatilhos claros para rollback. Shadow mode, canário e expansão progressiva seguem §19.9 e §20, sem dispensar a flag nem os critérios de sucesso de §1.1.
+A ativação do resolvedor deve ocorrer **obrigatoriamente via feature flag**, com monitoramento em tempo real das taxas de pareamento, fallback e divergência de macros e gatilhos claros para rollback. Homologação direta V2, canário controlado e expansão conforme §19.9 e §20 não dispensam a flag nem os critérios de sucesso de §1.1. O canário delimita a exposição da V2, não exige uma coorte V1.
 
-O monitoramento deve distinguir taxa de resolução de taxa de pareamento correto: acurácia exige resultado esperado ou evidência de verificação, não pode ser inferida apenas do status `resolved`. Para produção, devem ser declaradas a amostra verificada e sua cobertura; casos ainda não verificados não contam como acertos comprovados. As métricas devem separar modalidade/entrypoint, versão e coorte, registrar contexto ausente/indisponível e diferenciar fallback declarado de fallback silencioso. Divergência de macros deve ser comparada entre entradas efetivamente equivalentes; diferença V1 x V2 é sinal para avaliação, não prova isolada de erro do V2.
+O monitoramento deve distinguir taxa de resolução de taxa de pareamento correto: acurácia exige resultado esperado ou evidência de verificação, não pode ser inferida apenas do status `resolved`. Para produção, devem ser declaradas a amostra verificada e sua cobertura; casos ainda não verificados não contam como acertos comprovados. As métricas devem separar modalidade/entrypoint, versão e coorte, registrar contexto ausente/indisponível e diferenciar fallback declarado de fallback silencioso. Divergência de macros deve ser comparada entre entradas efetivamente equivalentes; diferença V1 x V2, quando disponível em diagnóstico histórico, é sinal para avaliação, não critério de aceite nem prova isolada de erro do V2.
 
 Gatilhos mínimos:
 
@@ -55,7 +55,7 @@ Gatilhos mínimos:
 
 Limiares operacionais de pareamento, janelas de observação, amostragem, tolerâncias, latência máxima de atualização da telemetria e responsáveis pela execução devem ser documentados e aprovados **antes da ativação produtiva**. O que ainda não estiver definido permanece `OPEN` (§25) e bloqueia essa ativação; não deve ser preenchido com números arbitrários. O limite zero de fallback silencioso e a meta de teste de ≥95% já estão definidos e não são questões abertas.
 
-O rollback deve permitir desativar o novo resolvedor pela feature flag e retornar ao caminho de leitura/decisão previamente validado, **sem perda dos registros alimentares, snapshots e evidências V2 já persistidos**. Desativar a flag não executa downgrade destrutivo nem recalcula histórico. O caminho de retorno deve preservar as mesmas garantias de transparência e segurança; se não houver caminho seguro, aplica-se a falha explícita controlada (§19.6), não a reintrodução de fallback silencioso. A reversibilidade precisa ser exercitada antes da promoção e da remoção do legado (§8.13 e §19.9).
+O rollback deve interromper novas admissões pela feature flag, tratar operações em andamento por drenagem/cancelamento seguro conforme runbook e preservar leitura, registros, snapshots e evidências V2 já persistidos. Retornar apenas a uma release/configuração V2 previamente validada e compatível com os dados e a versão fixada da operação; na primeira ativação, ou se não houver versão segura, suspender novas decisões/escritas alimentares com falha explícita recuperável (§19.6), mantendo leitura do histórico. Não redirecionar a V1, trocar resolvedor no meio da operação, recalcular histórico, executar downgrade destrutivo ou reintroduzir fallback silencioso. Exercitar a reversibilidade antes do primeiro canário e novamente antes da retirada definitiva (§8.13 e §19.9).
 
 ## 2. Decisão principal
 
@@ -930,7 +930,7 @@ Um nome desta lista pode mudar ou desaparecer antes da issue de remoção. O cri
 
 ### 8.6. Estratégia de migração
 
-A preferência é por uma migração controlada e curta, aproveitando o volume atual reduzido.
+A preferência é por uma migração controlada e curta, aproveitando o volume atual reduzido, sem manter dois motores decisórios operacionais. Seguir a homologação direta da V2 e as autorizações de §20.
 
 Ordem alvo:
 
@@ -938,12 +938,12 @@ Ordem alvo:
 2. migrar `foods`, `foodCatalog`, aliases, porções, códigos e evidências;
 3. gerar relatório de reconciliação com contagens e conflitos;
 4. migrar referências de `mealItems` preservando snapshots;
-5. rodar Golden Food Corpus e replay de dados reais sanitizados;
-6. ativar leitura V2;
-7. impedir novas escritas no legado;
-8. observar canário;
-9. remover bridges e tabelas legadas somente após comprovação;
-10. manter rollback por backup/migration reversível até o corte ser aceito.
+5. rodar Golden Food Corpus e replay de dados reais sanitizados após deploy técnico e autorização, cumprindo Gate A/B;
+6. comprovar leitura V2, reconciliação e rollback não destrutivo;
+7. impedir novas escritas decisórias no legado e resolver pendências versionadas;
+8. ativar V2 em canário controlado somente após os gates de §20; observar e expandir conforme §19.9;
+9. remover bridges e tabelas legadas somente após comprovação de consumidores e reversibilidade;
+10. manter backup/migration reversível e caminho seguro V2 ou suspensão controlada até o corte ser aceito.
 
 Não manter dual-write indefinido.
 
@@ -1479,10 +1479,10 @@ Evidência do risco: o catálogo TACO embarcado possui 616 itens nomeados na gra
 
 | Gate                       | Momento                                    | Comportamento                                                                              |
 | -------------------------- | ------------------------------------------ | ------------------------------------------------------------------------------------------ |
-| **A — base mínima viável** | antes da primeira comparação shadow com dados reais, após o deploy técnico (§20; #1335) | **bloqueia** nos critérios de cobertura do consumo real e de corpus; **reporta** os demais |
-| **B — base completa**      | antes da remoção do legado (§8.13, Fase F) | bloqueia todos os critérios                                                                |
+| **A — base mínima viável** | antes da avaliação operacional ampliada V2 com dados reais, após o deploy técnico (§20; #1335) | **bloqueia** os quatro critérios de §8.12.3 (cobertura do consumo real, corpus, não-recorrência e zero placeholder/fallback oculto); **reporta** somente os critérios de §8.12.4 |
+| **B — base completa**      | antes do primeiro canário e da remoção do legado (§8.13, §20, Fase F) | bloqueia todos os critérios                                                                |
 
-A assimetria é deliberada: sem cobertura do consumo real e sem passar o corpus, o shadow com dados reais mediria a base e não o resolvedor, produzindo conclusão errada sobre o V2. Por outro lado, exigir pureza total antes do shadow mode paralisa o programa por um problema que só os dados do shadow mode resolvem. Preparação de código, testes sintéticos e CI podem ocorrer antes, mas não satisfazem Gate A nem constituem evidência de baseline real.
+A assimetria é deliberada: sem cumprir os quatro critérios bloqueantes de §8.12.3, a avaliação operacional V2 não pode começar; a cobertura do consumo real e o corpus são necessários para não medir a base em vez do resolvedor, e a não-recorrência e o limite zero de placeholder/fallback oculto preservam a qualidade. Depois do Gate A, aferir os demais critérios com V2 em replay controlado dos dados autorizados e, quando necessário, observação autorizada sem efeitos no usuário, sem depender de tráfego V1. Antes do canário, Gate B bloqueia todos os critérios, não apenas os do Gate A. Preparação de código, testes sintéticos e CI podem ocorrer antes, mas não satisfazem Gate A nem constituem evidência de baseline real.
 
 #### 8.12.3. Critérios bloqueantes do Gate A
 
@@ -1641,7 +1641,7 @@ A distinção é deliberada: reclassificar retroativamente às vezes é desejado
 
 Grupos por papel: escrita do catálogo (9 arquivos), resolução e registro (8), leitura de identidade no tempo de leitura (5), agregação e exibição (4), contrato e schema (6).
 
-O grupo de leitura é o mais urgente: os cinco arquivos precisam estar migrados **antes** do shadow mode, porque o shadow mode mede os leitores, não apenas o resolvedor.
+O grupo de leitura é o mais urgente: os cinco arquivos precisam estar migrados **antes** da avaliação operacional ampliada, porque a homologação direta mede os leitores, não apenas o resolvedor.
 
 #### 8.14.5. Gate 19 — contrato de leitura
 
@@ -1767,7 +1767,7 @@ O histórico do domínio alimentar acumulou classes de falha que se repetem. Est
 | A. Interpretação de linguagem livre       | `#120`, `#168`, `#311`, `#332`, `#427`, `#522`, `#717`, `#719`, `#720`, `#742`, `#769`, `#1224`, `#1287`                                       | LCL única com S1/S2/S3, léxico governado e papel semântico (§4.1)                                          | Gate de normalizador por canal; equivalência de superfície no corpus            |
 | B. Identidade comercial e marca           | `#401`, `#407`, `#660`, `#661`, `#742`, `#903`, `#987`, `#1072`, `#1088`, `#1158`, `#1214`, `#1215`, `#1243`                                   | Variante como identidade resolvível; fail-closed comercial; pesquisa por marca com evidência (§8.3, §19.4) | Casos de marca no corpus; proibição de fallback genérico para produto de marca  |
 | C. Quantidade, medida caseira e porção    | `#182`–`#187`, `#332`, `#544`, `#684`, `#1016`, `#1037`, `#1043`, `#1047`, `#1054`, `#1057`, `#1181`, `#1196`, `#1269`, `#1273`, `#1278`       | Porção como conhecimento da variante/família com precedência formal e conversão física explícita (§8.3)    | Matriz de medidas caseiras e metamórficos de quantidade                         |
-| D. Fallback genérico e nutrição inventada | `#307`, `#402`, `#903`, `#956`, `#982`, `#997`, `#1194`, `#1195`, `#1256`, `#1282`                                                             | Invariante de cobertura com procedência declarada (§9.2)                                                   | Proibição de placeholder numérico; divergência V1×V2 no shadow mode             |
+| D. Fallback genérico e nutrição inventada | `#307`, `#402`, `#903`, `#956`, `#982`, `#997`, `#1194`, `#1195`, `#1256`, `#1282`                                                             | Invariante de cobertura com procedência declarada (§9.2)                                                   | Proibição de placeholder numérico; decisão V2 contra referência independente e evidência governada             |
 | E. Imagem, rótulo e associação de mídia   | `#159`, `#250`, `#346`, `#357`, `#367`, `#496`, `#758`, `#874`, `#986`, `#1174`, `#1177`, `#1191`, `#1210`, `#1215`, `#1235`, `#1243`, `#1251` | Adapters produzem evidência; identidade visual e rótulo entram no mesmo resolvedor (§3)                    | Casos de visão/rótulo no corpus; multimodal obrigado a atravessar a API pública |
 | F. Operação: data, destino e comando      | `#421`, `#512`, `#541`, `#721`, `#856`, `#899`, `#1006`, `#1271`, `#1278`, `#1291`                                                             | Owner único de `MealOperation` (§7.1)                                                                      | Corpus de operação; gate que impede handler reconstituir data/destino           |
 | G. Multi-item, lote e multi-ação          | `#169`, `#189`, `#247`, `#271`, `#422`, `#559`, `#578`, `#918`, `#1177`, `#1287`                                                               | Persistência em lote com exclusão apenas do item inconsistente (§7.2)                                      | Casos de lote no corpus; proibição de erro genérico com item válido             |
@@ -2348,7 +2348,7 @@ Os dezoito gates deste capítulo **não são homogêneos**. Eles exigem três t�
 
 O gate 12 possui verificador estático complementar (direção de dependência) além do verificador de propriedade (origem da decisão).
 
-Os gates 6, 8 e 15 **não podem ser provados estaticamente**. Persistência sem proveniência pode ter aparência textual correta e ainda gravar sem procedência; por isso a camada 3 é asserção em runtime, ativa em teste e desenvolvimento e convertida em telemetria no shadow mode.
+Os gates 6, 8 e 15 **não podem ser provados estaticamente**. Persistência sem proveniência pode ter aparência textual correta e ainda gravar sem procedência; por isso a camada 3 é asserção em runtime, ativa em teste e desenvolvimento e convertida em telemetria na avaliação observável sem efeitos (§20 e §25.3).
 
 ### 19.0.2. Estrutura de regras
 
@@ -2519,7 +2519,7 @@ Regras obrigatórias:
 - uma mesma evidência ou pesquisa equivalente dentro da mesma resolução não deve ser executada repetidamente;
 - degradação de custo nunca pode substituir uma fonte comprovada por informação nutricional menos confiável sem marcar a decisão e aplicar a política de incerteza.
 
-Os valores exatos de SLO, timeout, quantidade máxima de chamadas e orçamento econômico permanecem `OPEN` até medição do shadow mode e corpus.
+Os valores exatos de SLO, timeout, quantidade máxima de chamadas e orçamento econômico permanecem `OPEN` até medição do corpus e avaliação operacional direta V2 de §20.
 
 O ciclo padrão de resolução é **cache-through**: consultar primeiro o conhecimento governado e a evidência exata; recorrer à IA ou à pesquisa externa somente no miss; persistir o resultado como conhecimento provisório com evidência; e não repetir a mesma consulta dentro da mesma resolução nem nas seguintes enquanto ela for válida.
 
@@ -2618,7 +2618,7 @@ Métricas mínimas, sempre sanitizadas:
 - incidência de fallback silencioso e divergência de macros entre entradas equivalentes (§1.1);
 - disponibilidade de mensagem anterior, preferências e histórico recente, com motivo explícito de ausência/indisponibilidade (§1.2);
 - uso de fonte local, rótulo, fonte externa e IA;
-- divergência V1 x V2 durante shadow mode;
+- divergência V2 frente a referência independente, baseline V2 versionado e entradas equivalentes; comparação V1 x V2 apenas diagnóstica quando houver dados históricos comparáveis;
 - quantidade de chamadas externas, retries e custo estimado por resolução/capacidade;
 - taxa de conflitos entre fontes;
 - criação, aprovação, rejeição, revogação e tempo de fila de review cases;
@@ -2627,7 +2627,7 @@ Métricas mínimas, sempre sanitizadas:
 
 Telemetria não deve conter texto cru, transcrição, imagem, rótulo integral, prompt, resposta de provider, telefone, URL assinada ou dado pessoal desnecessário. Correlação deve usar IDs internos, hashes sanitizados ou agregados conforme `PRIVACY_LGPD.md` e `SECURITY.md`.
 
-Os critérios mínimos de §1.1 já estão definidos. SLOs e demais limites operacionais que bloqueiam rollout permanecem `OPEN`; devem ser calibrados com baseline do fluxo atual e dados do shadow mode e aprovados antes da ativação produtiva, conforme §1.3.
+Os critérios mínimos de §1.1 já estão definidos. SLOs e demais limites operacionais que bloqueiam rollout permanecem `OPEN`; devem ser calibrados com corpus e baseline V2 direto em dados reais governados, sem depender de tráfego V1, e aprovados antes da ativação produtiva, conforme §1.3.
 
 Métricas adicionais obrigatórias:
 
@@ -2695,7 +2695,7 @@ Cada avanço de rollout deve verificar pelo menos:
 
 - critérios de sucesso, contexto explícito e gatilhos de rollback de §1.1–§1.3 atendidos;
 - Golden Food Corpus e testes metamórficos verdes;
-- divergência V1 x V2 dentro do limite aceito por classe de cenário;
+- qualidade V2 frente ao oráculo independente e baseline V2 versionado dentro dos limites aprovados por classe de cenário; comparação histórica V1 x V2, se disponível, é apenas diagnóstico;
 - ausência de regressão relevante em clarificação, fallback e erro nutricional;
 - latência e custo dentro do orçamento aprovado;
 - nenhuma regressão de privacidade, idempotência ou integridade;
@@ -2704,21 +2704,25 @@ Cada avanço de rollout deve verificar pelo menos:
 
 - baseline de qualidade da base inicial (§8.12) como referência de comparação e de bloqueio.
 
-O rollout deve ser controlado por feature flag, conforme §1.3, podendo combinar shadow mode e percentuais/cortes progressivos por entrypoint. O rollback deve permitir desativar o V2 e retornar leitura/decisão ao caminho anterior validado, preservando registros, snapshots, dados e evidências V2, sem downgrade destrutivo nem reintrodução de fallback silencioso.
+O rollout deve ser controlado por feature flag, conforme §1.3, usando coorte/entrypoints controlados V2 e expansão observável, sem exigir V1 ativa em paralelo. O desligamento suspende admissões, trata as tarefas já iniciadas e retorna somente a versão/configuração V2 validada e compatível ou ao modo seguro de leitura e falha explícita de §1.3. Preservar registros, snapshots, dados e evidências V2, sem downgrade destrutivo nem reintrodução da V1.
 
-Percentuais, janelas, amostragem e limites operacionais de divergência/qualidade permanecem `OPEN` até calibração com dados do shadow mode. Sua aprovação é obrigatória antes da ativação produtiva; isso não reabre o limite zero de fallback silencioso nem a meta de teste de ≥95% (§1.1).
+Percentuais, janelas, amostragem e limites operacionais de divergência/qualidade permanecem `OPEN` até calibração com dados reais governados da própria V2 na avaliação de §20. Sua aprovação é obrigatória antes da ativação produtiva; isso não reabre o limite zero de fallback silencioso nem a meta de teste de ≥95% (§1.1).
 
 ## 20. Migração
 
 A migração deve ser incremental e observável.
 
+**Decisão de produto — 29/12/2026 (#1297).** A V1 está em desuso por atribuição alimentar incorreta e esclarecimentos inconsistentes. A V2 é o único destino operacional: fica dispensada a manutenção funcional da V1, a coexistência como requisito, a paridade de saídas com a V1 e o shadow comparativo obrigatório. Esses mecanismos são substituídos por avaliação direta da V2 contra referência independente e baseline V2 versionado. A V1 pode ser fonte histórica de incidentes e snapshots, não oráculo nem fallback automático. Nenhuma operação, flag, deploy ou retirada destrutiva é autorizada por esta revisão documental. Enquanto V2 estiver inativa, não é necessário manter ou religar V1 para produzir evidência; se o registro alimentar estiver indisponível, preservar a leitura e falhar explicitamente até ativação autorizada.
+
+A preparação **inativa** dos adapters e da aquisição nas fronteiras reais (#1308) pode preceder o aceite da #1341 quando estritamente necessária à prova, inclusive H01–H06 e R5. Reutilizar o contrato canônico e os módulos existentes; sem executar tráfego real ou decisão produtiva. A conclusão semântica auditada e a disposição das lacunas da #1341 continuam bloqueantes para o aceite D1/ativação. Regressões rastreáveis da #1339 devem passar na cadeia V2 frente ao oráculo independente do comportamento material, com a fronteira e controles originais; preservar resultados V1 históricos e F34 incompleto. Não exigir reexecução V1 ou igualdade de resultados legados como critério novo. A prova prospectiva reservada A3, independência dos rótulos, controles, cobertura, ausência de omissão/vínculo falso e auditoria permanecem obrigatórios. Não refazer ou substituir reserva para ajustar denominadores.
+
 ### Separação entre prontidão técnica e aprovação operacional
 
 O programa distingue três estados que não podem ser inferidos um do outro:
 
-- **Prontidão técnica (`TECHNICAL_READY`)**: contratos, código, adapters, migrações e controles do recorte técnico estão implementados; testes sintéticos discriminantes e checks remotos passaram no SHA exato; houve auditoria independente do recorte. Todas as flags de decisão V2, shadow e canário permanecem desativadas, e V1 continua como único owner produtivo. Esse estado não autoriza processamento de dados reais, comparação real V1×V2, alegação de baseline/acurácia/SLO operacional nem ativação.
-- **Avaliação operacional pós-deploy (`POST_DEPLOY_EVALUATION`)**: somente após a migração técnica integral e o deploy técnico em produção com as flags ainda desativadas, começa o work item #1335, sujeito a autorização/governança dos dados reais, corpus/base versionados, thresholds e método aprovados, oráculo independente e evidência auditável. A avaliação inclui Gate A offline; enquanto estiver pendente/em andamento, não equivale a aprovação e não autoriza shadow real. Gate A deve ser aprovado antes da primeira comparação shadow com dados reais.
-- **Aprovação operacional (`OPERATIONALLY_APPROVED`)**: resultado terminal para o escopo e a tupla imutável avaliados (SHA de código, ambiente/configuração, corpus/base, thresholds e método), emitido somente com evidência e revisão independentes. Autoriza apenas a transição explicitamente coberta pelo gate aprovado: Gate A pode liberar shadow real sem efeito no usuário, mas Gate B e os demais gates continuam obrigatórios antes de canário, cutover ou remoção do V1. Mudança material na tupla invalida a aprovação e exige nova avaliação; o rótulo nunca constitui autorização geral de rollout.
+- **Prontidão técnica (`TECHNICAL_READY`)**: contratos, código, adapters, migrações e controles do recorte técnico implementados; testes sintéticos discriminantes e checks remotos passaram no SHA exato; houve auditoria independente do recorte. Todas as flags de decisão V2, shadow e canário permanecem desativadas; V1 não precisa estar operacional. Esse estado não autoriza processamento de dados reais, alegação de baseline/acurácia/SLO operacional nem ativação.
+- **Avaliação operacional pós-deploy (`POST_DEPLOY_EVALUATION`)**: somente após a migração técnica integral e o deploy técnico em produção com as flags ainda desativadas, começa #1335, sujeito a autorização/governança dos dados reais, corpus/base versionados, thresholds e método pré-fixados, oráculo independente e evidência auditável. Gate A é aferido offline; até aprovação independente não há avaliação ampliada nem coleta real adicional. Depois de aprovado, permite somente replay/avaliação V2 controlada e autorizada, sem efeito no usuário, escrita ou promoção produtiva; não exige V1 nem shadow de tráfego.
+- **Aprovação operacional (`OPERATIONALLY_APPROVED`)**: resultado terminal para o escopo e a tupla imutável avaliados (SHA de código, ambiente/configuração, corpus/base, thresholds e método), emitido somente com evidência e revisão independentes. Autoriza apenas a transição explicitamente coberta: Gate A libera avaliação ampliada controlada; Gate B, demonstração de rollback, aprovações operacionais e demais gates continuam obrigatórios antes do primeiro canário/cutover ou remoção irreversível do legado. Mudança material na tupla invalida a aprovação afetada e exige nova avaliação; o rótulo nunca é autorização geral de rollout.
 
 Uma issue ou PR de escopo exclusivamente técnico pode concluir `TECHNICAL_READY` após seus critérios, checks exact-SHA e auditoria independente. Merge/fechamento não inicia automaticamente `POST_DEPLOY_EVALUATION`; o deploy com flags desativadas pode satisfazer apenas a pré-condição técnica dessa avaliação. Nenhuma dessas etapas equivale a `OPERATIONALLY_APPROVED`, marca Gate A/B como aprovados ou libera tráfego real, troca de owner, canário ou cutover. Os três estados e suas evidências devem permanecer registrados separadamente.
 
@@ -2739,15 +2743,15 @@ Uma issue ou PR de escopo exclusivamente técnico pode concluir `TECHNICAL_READY
 
 - quitar as entradas do livro de dívida arquitetural (§19.0.3) alcançadas por esta fase.
 
-### Fase C — preparação técnica do comparador shadow (desativado)
+### Fase C — preparação técnica da avaliação V2 (inativa)
 
-Preparar o comparador e a telemetria e exercitá-los somente com fixtures sintéticas/dados de teste controlados, sem ler tráfego real nem mudar a persistência produtiva. V1 continua como único owner produtivo; shadow real permanece desativado.
+Preparar harness, leitura e telemetria reutilizando o comparador/infraestrutura #1307 quando aplicável, somente com fixtures sintéticas/dados de teste controlados, sem ler tráfego real nem alterar persistência produtiva. A comparação V1×V2 histórica é opcional; a evidência obrigatória é V2 contra a referência independente, com negativos e denominadores íntegros.
 
-- Gate A de §8.12 é obrigatório antes da primeira comparação com dados reais/ativação do shadow real. Isso somente pode ocorrer após a migração técnica integral e o deploy com flags desativadas, conforme #1335; testes sintéticos anteriores não satisfazem Gate A;
+- Gate A de §8.12 é obrigatório antes da avaliação ampliada com dados reais. Isso somente pode ocorrer após a migração técnica integral e o deploy com flags desativadas, conforme #1335; testes sintéticos anteriores não satisfazem Gate A;
 
 - migrar os cinco arquivos do grupo de leitura de §8.14.4 como preparação técnica; leitores não recalculam histórico e sua validação pré-operacional usa somente dados sintéticos/controlados;
 
-Comparar nos testes sintéticos desta fase (a comparação real fica condicionada ao Gate A e ao fluxo pós-deploy de #1335):
+Avaliar diretamente V2 contra referência independente nos testes sintéticos desta fase (avaliação real ampliada condicionada ao Gate A e ao fluxo pós-deploy #1335):
 
 - identidade;
 - quantidade;
@@ -2759,7 +2763,7 @@ Comparar nos testes sintéticos desta fase (a comparação real fica condicionad
 
 ### Fase D — migração de entrypoints
 
-A migração dos entrypoints é prontidão técnica: manter todas as flags de decisão V2, shadow e canário desativadas e V1 como único owner produtivo. A conclusão desta fase não aprova Gate A/B nem permite comparação com tráfego real. Migrar progressivamente:
+A migração dos entrypoints é prontidão técnica para um único resolvedor V2: manter todas as flags de decisão V2, shadow e canário desativadas. Preparar adapters inativos e testes de fronteira necessários à #1341 sem depender de seu aceite prévio; concluir D1 apenas após prova #1341 auditada e lacunas tratadas. Não exigir manter o V1 ativo nem preservar sua saída incorreta; preservar contratos históricos, segurança e lifecycle. A conclusão desta fase não aprova Gate A/B nem autoriza tráfego real. Migrar progressivamente:
 
 1. registro textual;
 2. áudio/transcrição;
@@ -2773,9 +2777,9 @@ A migração dos entrypoints é prontidão técnica: manter todas as flags de de
 
 10. consumidores de leitura classificados em §8.14.4.
 
-### Gate operacional pós-deploy — Gate A/B e shadow real (#1335)
+### Gate operacional pós-deploy — Gate A/B e homologação V2 direta (#1335)
 
-Somente depois da migração técnica integral e do deploy técnico em produção, mantendo V2/shadow/canário desativados, pode começar a avaliação operacional com dados reais. Aplicar as pré-condições e evidências de #1335: autorização de dados e privacidade, dataset governado e versionado, thresholds/amostragem e oráculo independente. Executar Gate A offline primeiro; qualquer falha mantém o shadow real desativado. Após aprovação independente do Gate A, pode-se autorizar o shadow real, sem efeito no usuário, sem escrita/promoção V2 e com sink/retention aprovados. Gate B, rollback e as demais aprovações continuam bloqueando canário, cutover e remoção do V1.
+Somente depois da migração técnica integral e do deploy técnico em produção, mantendo V2/shadow/canário desativados, começa a avaliação operacional com dados reais autorizados (#1335). Pré-registrar dataset governado, janela, cobertura, amostragem, versão da base e método/oráculo independente, sem usar holdout para ajuste. Executar Gate A offline primeiro, sobre a mesma base, preservando seus quatro critérios bloqueantes (§8.12.3). Após aprovação independente, avaliar V2 diretamente em replay controlado de dados reais autorizados, representativo por classe, entrypoint e modalidade, e observação sem efeitos se necessária; medir identidade, quantidade, macros, fonte, clarificação necessária/desnecessária, fallback, custo, latência, cobertura, fila e demais métricas com denominador íntegro, sem ler tráfego V1 ativo nem simular realidade. Respeitar a autorização de fonte/dataset, isolamento, política de sink, retenção e privacidade. Confrontar com oráculo independente, Golden Food Corpus e não-recorrência, calibrar limites com separação de amostras, verificar reconciliação e quarentena e aprovar **todos** os critérios do Gate B. Comprovar rollback e demais parâmetros de #1311 antes do primeiro canário da #1312. A ativação controlada V2 é a única rota decisória nova; manter desativadas coortes/entrypoints não aprovados, com indisponibilidade explícita em vez de fallback V1. Não derivar conclusão de produção a partir de dados sintéticos, fixtures, execução pública diagnóstica ou simples estado de flag.
 
 ### Fase E — governança e aprendizado
 
@@ -2788,6 +2792,8 @@ Somente depois da migração técnica integral e do deploy técnico em produçã
 - implementar a onda 2 de gates (§19.0.5).
 
 ### Fase F — remoção do legado
+
+Planejar e preparar a retirada antecipadamente. Remover componente legado isolado antes do cutover somente quando inventário repository-wide no SHA comprovar ausência de consumidor/pendência dependente, preservação de dados, capacidade V2 ou histórico correspondente e reversibilidade; remover a dívida nominal junto com a violação real, sem prorrogar ou enfraquecer o gate. A remoção do motor restante, bridges necessários e tabelas legadas exige Gate B, canário/estabilização, rollback e inventário final de §8.13–§8.14, sem perdas.
 
 Somente depois do corpus/gates aprovados:
 
@@ -2821,11 +2827,11 @@ Até a migração:
 | Texto/transcrição/imagem novos          | Adapter produz §4 antes da decisão e preserva origem por campo. Não chamar V1 para fabricar uma decisão usada como entrada do V2.                                                                                                                                                                     |
 | Consumidor público V1 ainda não migrado | Preservar sua assinatura e semântica. Projeção V2 para DTO V1 somente quando representar fielmente estado, quantidade, fonte e provisoriedade; não converter incompatibilidade para zeros/`verified` ou reinferir texto. Migrar o consumidor antes de habilitar caso que ele não consiga representar. |
 | Histórico com/sem `semanticContract`    | Ler snapshot pela versão conhecida, sem novas inferências, macros recalculados, evidência fabricada ou backfill destrutivo. Ausência histórica não vira permissão de omitir o contrato em nova execução.                                                                                              |
-| Pendência V1 ativa, inclusive rótulo    | Guardar versão do contrato/resolvedor com a pendência, alvo e fatos originais; manter handler compatível até consumo/cancelamento/expiração. Migração explícita somente com equivalência comprovada, sem reinterpretar pergunta anterior ou reaplicar efeito.                                         |
+| Pendência V1 ativa, inclusive rótulo    | Guardar versão do contrato/resolvedor com a pendência, alvo e fatos originais; inventariar e resolver por conclusão segura, cancelamento/expiração conforme política ou migração explícita com equivalência comprovada; não admitir nova operação V1. Se a execução antiga não for segura, cancelar/retomar autorizadamente sem trocar versão, reinterpretar pergunta anterior ou reaplicar efeito.                                         |
 | Simulador e entrypoint produtivo        | Mesmo adapter/serviço e fixtures de contrato; resultado no simulador não substitui teste pelo entrypoint público real.                                                                                                                                                                                |
 | Feature flag/rollback                   | Fixar a versão na operação; retry/continuação não troca de resolvedor no meio. Rollback preserva leitura de snapshots V2 e bloqueia novas decisões incompatíveis sem apagar dados.                                                                                                                    |
 
-`modality=audio` do exemplo conceitual anterior se torna `audio_transcript`, alinhado ao baseline; áudio bruto permanece mídia/evidência. `variant` V2 corresponde a `productVariant` no DTO V1; `foodEntityId` não pode ser confundido com `foodCatalogId`. Base `ml` não pode ser projetada para `estimatedGrams` sem conversão comprovada. Mensagem explicativa continua apresentação, não fonte de estado. Pendência antiga sem tag de versão continua no handler legado identificado pelo seu contrato persistido; não inferir V2 por data ou texto. Fixar versão não reautoriza comportamento inseguro: revogação, perda de acesso ou contenção invalidam a execução e exigem falha explícita/retomada autorizada, não migração silenciosa.
+`modality=audio` do exemplo conceitual anterior se torna `audio_transcript`, alinhado ao baseline; áudio bruto permanece mídia/evidência. `variant` V2 corresponde a `productVariant` no DTO V1; `foodEntityId` não pode ser confundido com `foodCatalogId`. Base `ml` não pode ser projetada para `estimatedGrams` sem conversão comprovada. Mensagem explicativa continua apresentação, não fonte de estado. Pendência antiga sem tag de versão é identificada pelo seu contrato persistido e tratada conforme a disposição de pendências da tabela, sem inferir V2 por data ou texto nem obrigar manter o motor V1 ativo. Fixar versão não reautoriza comportamento inseguro: revogação, perda de acesso ou contenção invalidam a execução e exigem falha explícita/retomada autorizada, não migração silenciosa.
 
 Primeira entrega autorizável após este pacote: schemas/validação de §4/§5, contratos dos adapters, fixtures sintéticas, testes de precedência/monotonicidade/serialização e harness de corpus/calibração sem servir decisões produtivas. Reutilizar `pnpm check`, testes relacionados, `pnpm architecture:check`, `pnpm docs:check` e o gate aplicável de `CONTRIBUTING.md`; nomes de novos comandos só se tornam obrigatórios quando implementados.
 
@@ -2870,7 +2876,7 @@ O programa só pode ser considerado concluído quando houver evidência de que:
 - retries/concorrência não criam conhecimento ou review cases duplicados;
 - indisponibilidade externa produz degradação explícita e nunca fallback nutricional oculto;
 - métricas sanitizadas demonstram qualidade funcional, custo e operação do resolver;
-- critérios de rollout e rollback foram exercitados antes da remoção do legado.
+- critérios de homologação direta V2, rollout e rollback foram exercitados antes da remoção do legado; nenhuma nova decisão alimentar depende de motor V1.
 - aprendizado/generalização passa pelo gate de §16.1; queda de curadoria isolada não constitui comprovação;
 - máquina de governança e política operacional da fila foram fechadas e verificadas nos critérios de §14.3–§14.8 antes dos respectivos recortes produtivos.
 
@@ -2902,7 +2908,7 @@ As seguintes decisões são consideradas parte estável deste ADR, salvo revisã
 - indisponibilidade externa terá modo degradado determinístico e fail-closed quando registrar exigiria inventar fatos;
 - observabilidade funcional e econômica do V2 será sanitizada e fará parte do gate de rollout;
 - evidências seguirão minimização e retenção intencional, sem duplicação indiscriminada de mídia ou texto bruto;
-- rollout será progressivo, mensurável e reversível sem downgrade destrutivo.
+- rollout será controlado, mensurável e reversível sem downgrade destrutivo, com V2 como único motor decisório operacional de destino e validação direta contra referência independente; não exige V1 ativa.
 - qualificadores alimentares relevantes devem preservar papel semântico estruturado, evitando reclassificação downstream por listas léxicas específicas;
 - suficiência de identidade/nutrição é política do resolvedor sobre dados/evidências governados, não regra lexical por canal;
 - a remoção do legado será guiada por inventário repository-wide de owners concorrentes, não apenas por uma lista fixa de arquivos.
@@ -2922,7 +2928,7 @@ As seguintes decisões são consideradas parte estável deste ADR, salvo revisã
 - materialidade provisória pode declarar um atributo como material, nunca como imaterial, enquanto a imaterialidade não for verificada.
 
 - a base inicial passa por gate de aceite próprio: estrutura derivada do consumo real, perfil derivado de fonte, cauda longa em quarentena governada;
-- o Gate A bloqueia apenas cobertura do consumo real e corpus, e reporta os demais critérios; o Gate B, antes da remoção do legado, bloqueia todos.
+- o Gate A bloqueia os quatro critérios de §8.12.3 (cobertura, corpus, não-recorrência e nenhum fallback oculto), e reporta os demais; o Gate B, antes do primeiro canário e da remoção do legado, bloqueia todos.
 
 - os gates arquiteturais são classificados por camada de verificação, e é proibido declarar um gate em camada incapaz de verificá-lo (§19.0.1);
 - a dívida arquitetural é declarada em `architecture-debt.json` com expiração máxima de 90 dias e issue proprietária obrigatória; violação nova e entrada vencida falham a verificação (§19.0.3);
@@ -2994,10 +3000,10 @@ Cada item ainda aberto tem ownership pelo papel abaixo. Antes de iniciar seu rec
 | 5                    | Interface                  | Produto e design                   | Console administrativa correspondente                        | Fluxos, navegação, estados e verificação responsiva/acessível aprovados.                                                                   |
 | 8                    | Calibração/seleção técnica | Busca e domínio alimentar          | Uso decisório de busca aproximada/semântica                  | Estratégia de §9.5 preservada; comparar algoritmo/limites no protocolo de §16.2 e aprovar evidência antes do uso.                          |
 | 9, 21                | Privacidade/fontes         | Privacidade e governança de fontes | Retenção nova e redistribuição de cada fonte                 | Finalidades, períodos, anonimização/exclusão e licença/atribuição verificadas por fonte.                                                   |
-| 10                   | Calibração operacional     | Engenharia e operações             | Chamadas/execução externa correspondente                     | Orçamentos, limites e timeouts iniciais controlados para avaliação, medidos em corpus/shadow e aprovados antes de servir produção.         |
+| 10                   | Calibração operacional     | Engenharia e operações             | Chamadas/execução externa correspondente                     | Orçamentos, limites e timeouts iniciais controlados para avaliação, medidos em corpus e avaliação operacional direta V2 e aprovados antes de servir produção.         |
 | 11                   | Ativação                   | Qualidade e operações              | Canário produtivo e sua expansão                             | Amostra/janelas/limites aprovados, responsáveis nominais, telemetria e rollback exercitados.                                               |
 | 13, 20               | Retirada                   | Arquitetura e persistência         | Remoção dos owners/bridges                                   | Inventário final por SHA, consumidores migrados e gates de corte/rollback aprovados.                                                       |
-| 23, 24               | Calibração/corte           | Dados e domínio alimentar          | Gate A/shadow e Gate B/retirada, respectivamente             | Cobertura/janela/amostra aprovadas e política de quarentena com reconciliação.                                                             |
+| 23, 24               | Calibração/corte           | Dados e domínio alimentar          | Gate A/avaliação ampliada V2 e Gate B/canário-retirada, respectivamente             | Cobertura/janela/amostra aprovadas e política de quarentena com reconciliação.                                                             |
 | 25, 26               | **Política decidida**      | Arquitetura e qualidade            | Aplicar §25.2 ao verificador; runtime só após homologação     | Escopo decidido; gates estáticos com testes de positivos/negativos; runtime: observação, responsáveis nominais, aprovação e rollback por gate (§25.3).                 |
 | 27                   | Contrato                   | Produto e persistência             | Operação de reclassificação retroativa                       | Autorização, conjunto afetado, visibilidade e reversão verificáveis.                                                                       |
 | 28, 29               | Calibração                 | Governança alimentar e operações   | Alegar calibração ou alterar parâmetros da fila              | Baseline de gravidade, alcance, frequência, envelhecimento e capacidade; política inicial de §14 permanece explícita até revisão aprovada. |
@@ -3027,11 +3033,11 @@ Aplica-se **somente aos gates da camada 3: 6, 8 e 15** (§19.0.1). Não adia o b
 
 A passagem por gate segue este contrato:
 
-1. Ativar guarda observável em teste, desenvolvimento e `shadow mode`, com métricas por entrypoint, trace e cenários de violação explícitos; não interromper escrita produtiva durante a observação.
+1. Ativar guarda observável em teste, desenvolvimento e avaliação V2 autorizada sem efeitos (§20), com métricas por entrypoint, trace e cenários de violação explícitos; não exigir tráfego V1 ativo nem interromper escrita produtiva durante a observação.
 2. Demonstrar cobertura dos caminhos relevantes (texto, áudio, imagem, WhatsApp e web conforme aplicável), testes positivos/negativos e ausência de violações não justificadas por **sete dias consecutivos completos** de observação válida após a instrumentação e correções. Lacunas de telemetria ou regressão relevante reiniciam a janela para o gate afetado.
 3. Homologar o comportamento seguro de erro/clarificação e exercitar a reversão por feature flag sem perda nem corrupção de dados, evitando fallback silencioso.
 4. Exigir aprovação **explícita por gate** de Arquitetura e Qualidade, com pessoa responsável, evidência, janela observada, data efetiva, plano de rollback e registro versionado. A data é definida após a aprovação: transcorrerem sete dias **não ativa nada automaticamente**.
-5. Habilitar o bloqueio gradualmente com telemetria, canário e rollback. Se houver regressão, retornar a `warning/shadow` e recomeçar a homologação.
+5. Habilitar o bloqueio gradualmente com telemetria, canário e rollback. Se houver regressão, retornar a guarda observável (`warning`/avaliação sem efeitos) e recomeçar a homologação, sem reativar V1.
 
 Essa política define os critérios e o **mínimo de observação**, não antecipa o rollout V2, não substitui o Gate A/B nem modifica as questões de ativação ainda abertas (§25 item 11).
 

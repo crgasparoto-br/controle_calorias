@@ -1,5 +1,7 @@
 # Issue #1307 — shadow V1×V2, telemetria e prontidão
 
+> **Registro técnico histórico.** A revisão `2026-12-29-revisao-1297-v2-unica-1` da ADR §20 substitui a obrigatoriedade de shadow comparativo real e manutenção da V1 por homologação direta V2. A evidência da implementação inativa C4 abaixo permanece válida apenas no recorte avaliado; reutilizar métricas, harness, controles de admissão e leitores quando aplicáveis, sem exigir reativação V1, sem creditar diagnósticos sintéticos como homologação. Gate A/B, isolamento, autorização de dados e auditoria continuam obrigatórios.
+
 **Estado: infraestrutura preparada, sem ativação produtiva.** Base inicial:
 `develop@4ff6202ec7e0b9a895791c3f930cefdc43b97e3e`. A issue #1307 pode ser
 concluída somente como `TECHNICAL_READY`, depois de cumprir seus critérios
