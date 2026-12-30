@@ -1484,7 +1484,11 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
     const { createHmac } = await import("node:crypto");
     const { getWhatsAppPhoneNumberVariants } = await import("./dbImplementation");
     const { createDrizzleWhatsAppRepository } = await import("./repositories/whatsappRepository");
-    const { withInactiveVerifiedWhatsAppText } = await import("./modules/foodIntelligenceV2/materialAcquisitionWhatsApp");
+    const { withInactiveVerifiedWhatsAppText, withInactiveVerifiedWhatsAppPost } = await import("./modules/foodIntelligenceV2/materialAcquisitionWhatsApp");
+    const { createInactiveVerifiedHttpIngress } = await import("./modules/whatsapp/verifiedTextIngress");
+    const { registerWhatsAppPublicPostRoute } = await import("./whatsappPublicRoute");
+    const { default: express } = await import("express");
+    const { createServer } = await import("node:http");
     const { acquireMaterialTurn } = await import("./modules/foodIntelligenceV2/materialAcquisition");
     const { createMaterialSyntheticTransport } = await import("./modules/foodIntelligenceV2/materialAcquisitionSyntheticTransport");
     const lifecycle = await import("./modules/whatsapp/messageLifecycle");
@@ -1564,15 +1568,17 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
       }));
       return { rawBody, signature: "sha256=" + createHmac("sha256", key).update(rawBody).digest("hex"), messageId: id };
     };
-    const run = async (input: ReturnType<typeof makePayload>, token: string, beforeExecution?: () => Promise<void>) => {
+    const run = async (input: ReturnType<typeof makePayload>, token: string, beforeExecution?: () => Promise<void>,
+      throughHttp = false) => {
       const service = createMessageLifecycleService({ conversationRepository: messages, processingClaimRepository: nativeClaims,
         processingHeartbeatTimeoutMs: 30_000, processingHeartbeatIntervalMs: 120_000, ownerTokenFactory: () => token });
-      return withMessageLifecycleService(service, () => withInactiveVerifiedWhatsAppText(input, {
+      const deps = {
         now: new Date(), expectedChannelId: channel, syntheticSigningKey: key, connections, messages,
         policy: { effectiveTimeZone: "America/Sao_Paulo",
           revisions: { code: "synthetic", knowledge: "kb", lexicon: "lex", policy: "policy", resolver: "c2" } },
         contextReader: { readSource: async () => ({ entries: [] }) },
-      }, lifecycle, async admitted => {
+      };
+      const consume = async (admitted: import("./modules/foodIntelligenceV2/materialAcquisitionSource").AdmittedMaterialTurn) => {
         record("acquisition", "entered");
         if (beforeExecution) await beforeExecution();
         const ref = "acq:" + createHash("sha256").update(JSON.stringify([
@@ -1601,7 +1607,36 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
           record("acquisition", failureCode(error));
           throw error;
         } finally { dispatches.push(transport.observedRequests()); }
-      }));
+      };
+      const direct = () => withMessageLifecycleService(service, () => withInactiveVerifiedWhatsAppText(input, deps, lifecycle, consume));
+      if (!throughHttp) return direct();
+      // Actual public route and parser, exact signed raw bytes, same native
+      // lifecycle and existing disposable TiDB fixture. No production handler.
+      const ingress = createInactiveVerifiedHttpIngress();
+      const outcomes: Array<Awaited<ReturnType<typeof direct>>> = [];
+      const app = express();
+      registerWhatsAppPublicPostRoute(app, { runtimeBootId: "synthetic-r5-native-tidb-post",
+        observeIngress: (_req, _res, next) => next(), webhookRateLimit: (_req, _res, next) => next(),
+        inactiveVerifiedIngress: ingress,
+        async handle(req, res) {
+          outcomes.push(await withMessageLifecycleService(service, () =>
+            withInactiveVerifiedWhatsAppPost({ ingress, request: req }, deps, lifecycle, consume)));
+          res.status(204).end();
+        },
+      });
+      const server = createServer(app);
+      await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+      try {
+        const address = server.address();
+        if (!address || typeof address === "string") throw Error("synthetic HTTP route unavailable");
+        const response = await fetch(`http://127.0.0.1:${address.port}/api/whatsapp/webhook`, {
+          method: "POST", headers: { "content-type": "application/json", "x-hub-signature-256": input.signature },
+          body: new Uint8Array(input.rawBody),
+        });
+        expect(response.status).toBe(204);
+        expect(outcomes).toHaveLength(1);
+        return outcomes[0];
+      } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
     };
     const seed = async () => {
       const fixture = await createPersistedQuestionFixture(sql);
@@ -1629,7 +1664,13 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
       const firstId = firstOwner.messageId + ".r5-first", secondId = firstOwner.messageId + ".r5-second";
       const firstInput = makePayload(firstOwner.phoneNumber, firstId, body, eventBase);
       const secondInput = makePayload(firstOwner.phoneNumber, secondId, body, eventBase + 1000);
-      const first = await run(firstInput, "native-first");
+      // Wrong HMAC at the real POST cannot create a durable source or enter
+      // the existing claim/extraction. The valid signed request below does.
+      const rejectedPost = await run({ ...firstInput, signature: "sha256=" + "0".repeat(64) }, "native-invalid-post", undefined, true);
+      expect(rejectedPost).toEqual({ status: "blocked", reason: "invalid_ingress" });
+      expect(await read(firstId)).toHaveLength(0);
+      expect(dispatches).toHaveLength(0);
+      const first = await run(firstInput, "native-first", undefined, true);
       expect(first.status, diagnosticMessage(first)).toBe("diagnostic");
       if (first.status !== "diagnostic") throw Error("first native source unavailable");
       expect(first.result.decisions[0].nutrition.consumed?.calories).toBe(60);

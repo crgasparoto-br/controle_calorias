@@ -4,12 +4,64 @@
  */
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { TextDecoder } from "node:util";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import { extractIndexedWhatsAppWebhookMessages } from "./webhookEnvelope";
 import type { WhatsAppMaterialConnectionRepository } from "../../repositories/whatsappRepository";
 import type { AppendMessageResult, VerifiedWhatsAppInboundOrigin } from "../../repositories/whatsappConversationRepository";
 
-export type SignedTextIngressInput = { rawBody: Uint8Array; signature: string | null; messageId: string };
+const MAX_SIGNED_BODY_BYTES = 1_000_000;
+type SignedBody = { rawBody: Uint8Array; signature: string | null };
+export type SignedTextIngressInput = SignedBody & { messageId: string };
+
+/** Explicit isolated HTTP composition. The actual JSON parser owns the
+ * request-byte capture; neither a parsed body nor a caller-supplied id is
+ * original-source authority. No default production route uses this handle. */
+export type InactiveVerifiedHttpIngress = Readonly<{ kind: "inactive-verified-http-ingress" }>;
+type HttpIngressState = {
+  bound: boolean;
+  seen: WeakSet<IncomingMessage>;
+  requests: WeakMap<IncomingMessage, SignedBody>;
+};
+const httpIngress = new WeakMap<InactiveVerifiedHttpIngress, HttpIngressState>();
+export function createInactiveVerifiedHttpIngress(): InactiveVerifiedHttpIngress {
+  const handle: InactiveVerifiedHttpIngress = Object.freeze({ kind: "inactive-verified-http-ingress" });
+  httpIngress.set(handle, { bound: false, seen: new WeakSet(), requests: new WeakMap() });
+  return handle;
+}
+
+/** Bound once by registerWhatsAppPublicPostRoute's opt-in express.json
+ * verify hook, with inflate:false. Capture is private, request-bound,
+ * exact bytes, and consumed before any native verifier or repository call. */
+export function bindInactiveVerifiedHttpIngress(handle: InactiveVerifiedHttpIngress) {
+  const state = httpIngress.get(handle);
+  if (!state || state.bound) throw new TypeError("inactive HTTP ingress unavailable");
+  state.bound = true;
+  return (req: IncomingMessage, _res: ServerResponse, raw: Buffer, encoding: string) => {
+    if (state.seen.has(req)) {
+      state.requests.delete(req);
+      throw new TypeError("inactive HTTP ingress repeated");
+    }
+    state.seen.add(req);
+    if (req.headers["content-encoding"] !== undefined && req.headers["content-encoding"] !== "identity" ||
+        encoding.toLowerCase() !== "utf-8" || raw.length < 1 || raw.length > MAX_SIGNED_BODY_BYTES)
+      throw new TypeError("inactive HTTP ingress invalid");
+    const signatures: string[] = [];
+    for (let i = 0; i < req.rawHeaders.length; i += 2) {
+      if (req.rawHeaders[i]?.toLowerCase() === "x-hub-signature-256")
+        signatures.push(req.rawHeaders[i + 1] ?? "");
+    }
+    if (signatures.length !== 1) return;
+    state.requests.set(req, { rawBody: Buffer.from(raw), signature: signatures[0] });
+  };
+}
+function consumeInactiveHttpIngress(handle: InactiveVerifiedHttpIngress, req: IncomingMessage): SignedBody | null {
+  const state = httpIngress.get(handle);
+  if (!state?.bound) return null;
+  const captured = state.requests.get(req);
+  state.requests.delete(req);
+  return captured ?? null;
+}
 type IngressBlocked = { status: "blocked"; reason: "invalid_ingress" | "media_authority_unavailable" | "connection_unavailable" };
 const fail = (reason: IngressBlocked["reason"]): IngressBlocked => ({ status: "blocked", reason });
 export type VerifiedInboundOriginGrant = Readonly<{ kind: "verified-wa-inbound-origin" }>;
@@ -81,7 +133,7 @@ function safeId(value: unknown, limit = 128): value is string {
 }
 function positive(value: number) { return Number.isSafeInteger(value) && value > 0; }
 function verifiedPayload(raw: Uint8Array, signature: string | null, key: Uint8Array) {
-  if (!(raw instanceof Uint8Array) || raw.byteLength < 1 || raw.byteLength > 1_000_000 ||
+  if (!(raw instanceof Uint8Array) || raw.byteLength < 1 || raw.byteLength > MAX_SIGNED_BODY_BYTES ||
     !(key instanceof Uint8Array) || key.byteLength < 32 || key.byteLength > 128 ||
     typeof signature !== "string" || !/^sha256=[a-f0-9]{64}$/u.test(signature)) return null;
   const bytes = Buffer.from(raw), signingKey = Buffer.from(key);
@@ -96,21 +148,41 @@ function verifiedPayload(raw: Uint8Array, signature: string | null, key: Uint8Ar
 function validAt(value: Date, at: number) {
   return value instanceof Date && value.getTime() <= at;
 }
-export async function verifySignedWhatsAppText(input: SignedTextIngressInput, deps: {
+type TextIngressDependencies = {
   now: Date; expectedChannelId: string; syntheticSigningKey: Uint8Array; maximumTextLength: number;
   findConnections: WhatsAppMaterialConnectionRepository["findMaterialActiveConnections"];
-}) {
+};
+type MessageSelection = { mode: "explicit"; messageId: string } | { mode: "single_channel" };
+export async function verifySignedWhatsAppText(input: SignedTextIngressInput, deps: TextIngressDependencies) {
+  return verifySignedText(input, deps, { mode: "explicit", messageId: input.messageId });
+}
+export async function verifyCapturedWhatsAppText(handle: InactiveVerifiedHttpIngress, request: IncomingMessage, deps: TextIngressDependencies) {
+  const captured = consumeInactiveHttpIngress(handle, request);
+  if (!captured) return fail("invalid_ingress");
+  return verifySignedText(captured, deps, { mode: "single_channel" });
+}
+
+async function verifySignedText(input: SignedBody, deps: TextIngressDependencies, selection: MessageSelection) {
   const at = deps.now.getTime();
   if (!positive(deps.maximumTextLength) || deps.maximumTextLength > 1_000_000) return fail("invalid_ingress");
   const monotonicNow = performance.now.bind(performance);
   const preparedAt = monotonicNow();
   const currentAt = () => at + Math.max(0, Math.floor(monotonicNow() - preparedAt));
-  const channel = deps.expectedChannelId, messageId = input.messageId;
+  const channel = deps.expectedChannelId;
   const payload = verifiedPayload(input.rawBody, input.signature, deps.syntheticSigningKey);
-  if (!payload || !safeId(channel) || !safeId(messageId) || !Number.isFinite(at)) return fail("invalid_ingress");
+  if (!payload || !safeId(channel) || !Number.isFinite(at) ||
+      selection.mode === "explicit" && !safeId(selection.messageId)) return fail("invalid_ingress");
   const envelope = payload as { object?: unknown; entry?: Array<{ changes?: Array<{ field?: unknown; value?: { messages?: unknown[] } }> }> };
   if (envelope.object !== "whatsapp_business_account" || !Array.isArray(envelope.entry)) return fail("invalid_ingress");
   const indexed = extractIndexedWhatsAppWebhookMessages(payload);
+  // The isolated HTTP lane admits exactly one canonical candidate for its
+  // configured channel, selected only from authenticated bytes. It is not
+  // a multi-message processing/replay policy.
+  const inChannel = selection.mode === "single_channel" ?
+    indexed.filter(item => item.message.channelPhoneNumberId === channel) : [];
+  const messageId = selection.mode === "explicit" ? selection.messageId :
+    inChannel.length === 1 ? inChannel[0].message.id : null;
+  if (!safeId(messageId)) return fail("invalid_ingress");
   const selected = indexed.filter(item => item.message.id === messageId);
   // Duplicate provider ids anywhere in the actual hierarchy are ambiguous.
   if (selected.length !== 1) return fail("invalid_ingress");

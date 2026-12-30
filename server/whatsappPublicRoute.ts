@@ -4,12 +4,16 @@ import { PAYLOAD_LIMITS } from "./_core/rateLimit";
 import { resolveWhatsAppWebhookCorrelation } from "./modules/whatsapp/webhookCorrelation";
 import { safeLogDetail } from "./privacy";
 import { handleWhatsAppPersistentContextWebhook } from "./whatsappPersistentContextWebhook";
+import { bindInactiveVerifiedHttpIngress, type InactiveVerifiedHttpIngress } from "./modules/whatsapp/verifiedTextIngress";
 
 export type WhatsAppPublicRouteOptions = {
   observeIngress?: RequestHandler;
   webhookRateLimit: RequestHandler;
   runtimeBootId: string;
   runtimeCommit?: string | null;
+  /** Only the explicit isolated handler composition captures signed raw
+   * JSON. Production registration omits this one-shot handle. */
+  inactiveVerifiedIngress?: InactiveVerifiedHttpIngress;
   handle?: (
     req: express.Request,
     res: express.Response
@@ -41,12 +45,18 @@ export function registerWhatsAppPublicPostRoute(
     options.observeIngress ??
     createWhatsAppIngressObserver(options.runtimeBootId);
   const handle = options.handle ?? handleWhatsAppPersistentContextWebhook;
+  if (options.inactiveVerifiedIngress && !options.handle)
+    throw new TypeError("inactive HTTP ingress requires explicit isolated handler");
+  const parseJson = options.inactiveVerifiedIngress ?
+    express.json({ limit: PAYLOAD_LIMITS.webhookJson, inflate: false,
+      verify: bindInactiveVerifiedHttpIngress(options.inactiveVerifiedIngress) }) :
+    express.json({ limit: PAYLOAD_LIMITS.webhookJson });
 
   app.post(
     "/api/whatsapp/webhook",
     observeIngress,
     options.webhookRateLimit,
-    express.json({ limit: PAYLOAD_LIMITS.webhookJson }),
+    parseJson,
     express.urlencoded({
       limit: PAYLOAD_LIMITS.webhookJson,
       extended: true,

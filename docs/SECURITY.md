@@ -106,8 +106,8 @@ A preparação inativa de admissão textual WhatsApp em
 `materialAcquisitionWhatsApp.ts` exige HMAC SHA-256 dos bytes originais,
 canal, conexão ativa unívoca e correspondência literal com turno inbound
 retido, antes de enviar qualquer contexto à aquisição V2. A chave é fornecida
-apenas ao ensaio sintético; a rota ativa não é modificada nem recebe novos
-consumidores. Falta ou divergência de autoridade interrompe a cadeia, não usa
+apenas ao ensaio sintético; a composição padrão da rota ativa permanece
+inalterada, sem novo consumidor. Falta ou divergência de autoridade interrompe a cadeia, não usa
 a V1. A leitura de turnos anteriores é limitada ao dono/conversa e ao corte
 anterior, sem consulta global do dono ou gravação. A ligação futura da
 autenticação/controle de replay produtivos e da autoridade de áudio/imagem
@@ -126,6 +126,17 @@ material. Perda observada de propriedade interrompe aquisição/consultas
 subsequentes e nenhum dry-run marca processado ou grava efeitos de refeição
 ou envio. A liberação do lease não garante unicidade permanente de execução.
 Nenhuma credencial, integração produtiva, política de retenção ou flag mudou.
+
+O POST existente pode ser composto exclusivamente no ensaio inativo com um
+handler explícito e captura efêmera de uso único no `verify` do parser JSON
+(limitado e sem descompressão). Captura ligada à identidade do request,
+assinatura única, bytes sem reserialização; nenhum corpo bruto é registrado ou
+persistido. O mesmo verificador HMAC seleciona uma única mensagem canônica do
+canal configurado nos bytes assinados; múltiplos candidatos, ID ambíguo,
+hierarquia ou autoridade incompatíveis não chegam ao repositório/extrator.
+O handler padrão não usa a captura, não é um novo endpoint e não ativa Meta/V2.
+A composição prova somente o recorte técnico H06, sem unicidade durável após
+liberação de claim, continuidade de operação ou aceite A3.
 
 A preparação Web de texto, áudio, imagem inline ou conjuntos autorizados (#1308) reutiliza a própria procedure protegida
 `nutrition.meals.processDraft` em composição isolada, sem registrar um endpoint

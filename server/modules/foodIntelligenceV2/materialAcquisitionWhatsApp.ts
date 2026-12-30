@@ -4,7 +4,10 @@
  * Supplies only the original-source and context ports; execution remains in
  * the canonical acquisition module. */
 import { createHash } from "node:crypto";
-import { bindVerifiedSourceReader, consumeVerifiedSourceBinding, invalidateVerifiedInboundOrigin, verifySignedWhatsAppText, type SignedTextIngressInput } from "../whatsapp/verifiedTextIngress";
+import type { IncomingMessage } from "node:http";
+import { bindVerifiedSourceReader, consumeVerifiedSourceBinding, invalidateVerifiedInboundOrigin,
+  verifySignedWhatsAppText, verifyCapturedWhatsAppText, type SignedTextIngressInput,
+  type InactiveVerifiedHttpIngress } from "../whatsapp/verifiedTextIngress";
 import type { WhatsAppMaterialConnectionRepository } from "../../repositories/whatsappRepository";
 import type { WhatsAppMaterialSourceRepository, WhatsAppVerifiedMaterialSourceRepository, WhatsAppConversationMessageRecord } from "../../repositories/whatsappConversationRepository";
 import { digestOriginalMaterialTurn, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
@@ -24,6 +27,8 @@ type Dependencies = {
   policy: Policy;
 };
 type Input = SignedTextIngressInput;
+type HttpInput = { ingress: InactiveVerifiedHttpIngress; request: IncomingMessage };
+type NativeIngress = { mode: "direct"; input: Input } | { mode: "http"; input: HttpInput };
 type Blocked = { status: "blocked"; reason: "invalid_ingress" | "media_authority_unavailable" | "connection_unavailable" |
     "turn_unavailable" | "turn_conflict" | "already_processed" | "claim_unavailable" | "claim_inflight" };
 type Result = AdmittedMaterialTurn | Blocked;
@@ -68,17 +73,19 @@ function admittedPrevious(row: WhatsAppConversationMessageRecord, current: Whats
     (sanitizedProjection ? retainedSanitizedProjection(row, now) : retainedText(row, now));
 }
 
-async function verifyInactiveWhatsAppIngress(input: Input, deps: Dependencies) {
+async function verifyInactiveWhatsAppIngress(incoming: NativeIngress, deps: Dependencies) {
   // Pin policy and all trusted references before the signed verification awaits.
   const { effectiveTimeZone, revisions } = structuredClone(deps.policy);
   const findConnections = deps.connections.findMaterialActiveConnections.bind(deps.connections);
   const findOriginal = deps.messages.findMaterialSource.bind(deps.messages);
   const findPrevious = deps.messages.findMaterialPreviousMessages.bind(deps.messages);
   const readContext = deps.contextReader.readSource.bind(deps.contextReader);
-  const verified = await verifySignedWhatsAppText(input, {
+  const verification = {
     now: new Date(deps.now.getTime()), expectedChannelId: deps.expectedChannelId, syntheticSigningKey: deps.syntheticSigningKey,
     maximumTextLength: FOOD_CONTRACT_LIMITS.rawText, findConnections,
-  });
+  };
+  const verified = incoming.mode === "direct" ? await verifySignedWhatsAppText(incoming.input, verification) :
+    await verifyCapturedWhatsAppText(incoming.input.ingress, incoming.input.request, verification);
   if (verified.status === "blocked") return verified;
   return { status: "verified" as const, snapshot: Object.freeze({ ...verified.snapshot,
     effectiveTimeZone, revisions, findConnections, findOriginal, findPrevious, readContext }) };
@@ -207,7 +214,7 @@ async function prepareVerifiedWhatsAppText(verified: VerifiedIngress, at: number
 
 /** Read-only lane retained: no origin creation or claim occurs here. */
 export async function prepareInactiveWhatsAppText(input: Input, deps: Dependencies): Promise<Result> {
-  const verified = await verifyInactiveWhatsAppIngress(input, deps);
+  const verified = await verifyInactiveWhatsAppIngress({ mode: "direct", input }, deps);
   if (verified.status === "blocked") return verified;
   return prepareVerifiedWhatsAppText(verified.snapshot, verified.snapshot.at);
 }
@@ -218,8 +225,25 @@ export async function prepareInactiveWhatsAppText(input: Input, deps: Dependenci
  * the canonical acquireMaterialTurn inside that scope; this module does not
  * create an executor, mark processed, persist meals or send replies.
  */
+type LifecycleDependencies = Dependencies & { messages: WhatsAppMaterialSourceRepository & WhatsAppVerifiedMaterialSourceRepository };
 export async function withInactiveVerifiedWhatsAppText<T>(
-  input: Input, deps: Dependencies & { messages: WhatsAppMaterialSourceRepository & WhatsAppVerifiedMaterialSourceRepository }, lifecycle: NativeLifecycle,
+  input: Input, deps: LifecycleDependencies, lifecycle: NativeLifecycle,
+  consume: (source: AdmittedMaterialTurn) => Promise<T>,
+): Promise<Blocked | { status: "diagnostic"; result: T }> {
+  return withVerifiedNativeIngress({ mode: "direct", input }, deps, lifecycle, consume);
+}
+
+/** Real isolated POST composition reuses the exact same native lifecycle.
+ * Only the request-bound parser capture can enter; no caller message id. */
+export async function withInactiveVerifiedWhatsAppPost<T>(
+  input: HttpInput, deps: LifecycleDependencies, lifecycle: NativeLifecycle,
+  consume: (source: AdmittedMaterialTurn) => Promise<T>,
+): Promise<Blocked | { status: "diagnostic"; result: T }> {
+  return withVerifiedNativeIngress({ mode: "http", input }, deps, lifecycle, consume);
+}
+
+async function withVerifiedNativeIngress<T>(
+  incoming: NativeIngress, deps: LifecycleDependencies, lifecycle: NativeLifecycle,
   consume: (source: AdmittedMaterialTurn) => Promise<T>,
 ): Promise<Blocked | { status: "diagnostic"; result: T }> {
   const begin = lifecycle.beginVerifiedInboundMessage.bind(lifecycle);
@@ -228,7 +252,7 @@ export async function withInactiveVerifiedWhatsAppText<T>(
   const release = lifecycle.releaseVerifiedMessageForRetry.bind(lifecycle);
   const verifiedRead = deps.messages.findVerifiedMaterialSource.bind(deps.messages);
   const verifiedPrevious = deps.messages.findVerifiedMaterialPreviousMessages.bind(deps.messages);
-  const verified = await verifyInactiveWhatsAppIngress(input, deps);
+  const verified = await verifyInactiveWhatsAppIngress(incoming, deps);
   if (verified.status === "blocked") return verified;
   const source = verified.snapshot;
   try {
