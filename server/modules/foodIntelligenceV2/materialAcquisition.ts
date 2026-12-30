@@ -33,7 +33,7 @@ import { isUnqualifiedSpoonUnit, readWrittenMetricPhrase, readQuantity, type Foo
 import { resolveFoodObservations } from "./resolver";
 import type { FoodKnowledgeStore } from "./knowledgeRead";
 import { ensureCurrentVerifiedSourceAllowed, isCurrentVerifiedSourceScopeActive } from "../../_core/effectFenceContext";
-import { verifiedGrantForSourceReader, verifiedReaderAdmitsInlineAudio } from "../whatsapp/verifiedTextIngress";
+import { verifiedGrantForSourceReader, verifiedReaderAdmitsInlineAudio, verifiedReaderAdmitsInlineImage } from "../whatsapp/verifiedTextIngress";
 import { isNativeWebDraftGrantActive, isNativeWebDraftScopeActive, type NativeWebDraftGrant } from "../meals/processDraftHandler";
 import { nativeWebBindingForReader } from "./materialAcquisitionWeb";
 import { readMaterialContext, type MaterialContextReader } from "./materialAcquisitionContext";
@@ -259,13 +259,9 @@ async function acquireReport(capability: Capability, input: AiProviderTextReques
  * analysis codec. This stage supplies bytes, never semantic observations. */
 async function prepareNativeImage(
   inline: NonNullable<NonNullable<SourceTurn["image"]>["inline"]>,
-  sourceRef: string, originalSha256: string, webGrant: NativeWebDraftGrant, ownerUserId: number,
+  sourceRef: string, originalSha256: string, assertActive: () => void | Promise<void>,
 ): Promise<NativeImagePreparationResult> {
-  const assertActive = () => {
-    if (!isNativeWebDraftGrantActive(webGrant, ownerUserId) || getAiUsageGate())
-      throw new TypeError("Native Web image authority lost");
-  };
-  assertActive();
+  await assertActive();
   const invalid = { sourceRef, originalSha256, bytesSha256: null, normalizedSha256: null,
     mimeType: null, status: "invalid_input" } as const;
   const prefix = `data:${inline.mimeType};base64,`;
@@ -275,14 +271,14 @@ async function prepareNativeImage(
   const inspected = { ...invalid, bytesSha256: createHash("sha256").update(bytes).digest("hex") };
   try {
     const normalized = await normalizeVerifiedInlineImage(bytes, inline.mimeType);
-    assertActive();
+    await assertActive();
     const analysisDataUrl = `data:${normalized.mimeType};base64,${normalized.buffer.toString("base64")}`;
     if (analysisDataUrl.length > 12_000_000)
       return { analysisDataUrl: null, evidence: inspected };
     return { analysisDataUrl, evidence: { ...inspected, mimeType: normalized.mimeType,
       normalizedSha256: createHash("sha256").update(normalized.buffer).digest("hex"), status: "normalized" } };
   } catch {
-    assertActive();
+    await assertActive();
     return { analysisDataUrl: null, evidence: inspected };
   }
 }
@@ -368,12 +364,15 @@ export async function acquireMaterialTurn(
   const verifiedAudioAdmitted = verifiedGrant !== null && verifiedReaderAdmitsInlineAudio(deps.sourceReader);
   const nativeImage = turn.image?.inline;
   const nativeImageAdmitted = webBinding?.admitsInlineImage === true;
+  const verifiedImageAdmitted = verifiedGrant !== null && verifiedReaderAdmitsInlineImage(deps.sourceReader);
   if (nativeInline && !(webGrant && nativeAudioAdmitted || verifiedAudioAdmitted))
     throw new TypeError("Native audio source required");
   if (verifiedAudioAdmitted && (!nativeInline || turn.text || turn.image || getAiUsageGate() || getCurrentAiUsageScope()))
     throw new TypeError("Native WhatsApp audio source conflict");
-  if (nativeImage && (!webGrant || !nativeImageAdmitted))
-    throw new TypeError("Native Web image source required");
+  if (nativeImage && !(webGrant && nativeImageAdmitted || verifiedImageAdmitted))
+    throw new TypeError("Native image source required");
+  if (verifiedImageAdmitted && (!nativeImage || turn.audio || getAiUsageGate() || getCurrentAiUsageScope()))
+    throw new TypeError("Native WhatsApp image source conflict");
   if (webGrant && (verifiedGrant || webBinding?.contextReader !== deps.contextReader ||
       (turn.text !== undefined) !== webBinding?.admitsText ||
       (turn.audio !== undefined) !== nativeAudioAdmitted || (nativeInline !== undefined) !== nativeAudioAdmitted ||
@@ -499,9 +498,17 @@ export async function acquireMaterialTurn(
     { sourceRef: ref(turn, `transcript:${turn.audio.sourceRef}`), origin: "transcription", status: availableSourceStatus.value,
       rawText: turn.audio.transcript, ...(turn.audio.confidence !== undefined ? { transcriptionConfidence: turn.audio.confidence } : {}) } :
     { sourceRef: ref(turn, `transcript:${turn.audio.sourceRef}`), origin: "transcription", status: unavailableSourceStatus.value, rawText: null });
-  if (nativeImage && webGrant && imageRef) {
-    const prepared = await prepareNativeImage(nativeImage, imageRef, originalDigest, webGrant, authenticatedOwnerUserId);
-    assertWeb();
+  if (nativeImage && (webGrant || verifiedImageAdmitted) && imageRef) {
+    const assertImage = async () => {
+      if (getAiUsageGate()) throw new TypeError("Native image authority lost");
+      assertWeb();
+      if (verifiedGrant) {
+        if (getCurrentAiUsageScope()) throw new TypeError("Native WhatsApp image scope conflict");
+        await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+      }
+    };
+    const prepared = await prepareNativeImage(nativeImage, imageRef, originalDigest, assertImage);
+    await assertImage();
     imagePreparation = prepared.evidence;
     if (prepared.analysisDataUrl === null) return mediaFailure("invalid_acquisition");
     analysisDataUrl = prepared.analysisDataUrl;

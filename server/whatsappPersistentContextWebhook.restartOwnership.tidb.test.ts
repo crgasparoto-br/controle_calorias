@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import sharp from "sharp";
 import mysql, {
   type ResultSetHeader,
   type RowDataPacket,
@@ -1559,6 +1560,7 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
     const eventBase = Math.floor(Date.now() / 1000) * 1000 - 4000;
     const body = "120 g de pera";
     const dispatches: unknown[][] = [], audioDispatches: unknown[][] = [];
+    let imageLookups = 0;
     const legacyBefore = controls.processMealInput.mock.calls.length;
     const makePayload = (phone: string, id: string, text: string, occurredAtMs: number) => {
       const rawBody = Buffer.from(JSON.stringify({
@@ -1570,7 +1572,9 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
     };
     const run = async (input: ReturnType<typeof makePayload>, token: string, beforeExecution?: () => Promise<void>,
       throughHttp = false, syntheticAudio?: import("./modules/whatsapp/verifiedTextIngress").SyntheticAudioAsset,
-      transcript: string = body) => {
+      transcript: string = body,
+      syntheticImage?: import("./modules/whatsapp/verifiedTextIngress").SyntheticImageAsset,
+      emptyImageReport = false) => {
       const service = createMessageLifecycleService({ conversationRepository: messages, processingClaimRepository: nativeClaims,
         processingHeartbeatTimeoutMs: 30_000, processingHeartbeatIntervalMs: 120_000, ownerTokenFactory: () => token });
       const deps = {
@@ -1588,22 +1592,24 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
         ])).digest("hex");
         const transport = createMaterialSyntheticTransport({
           selectors: { AI_MEAL_TEXT_PROVIDER: "openai", AI_MEAL_TEXT_MODEL: "gpt-4.1-mini",
+            ...(syntheticImage ? { AI_MEAL_VISION_PROVIDER: "gemini" as const, AI_MEAL_VISION_MODEL: "gemini-2.5-flash" } : {}),
             ...(syntheticAudio ? { AI_TRANSCRIPTION_PROVIDER: "openai" as const, AI_TRANSCRIPTION_MODEL: "whisper-1" } : {}) },
           ...(syntheticAudio ? { transcripts: [transcript] } : {}),
-          reports: [JSON.stringify({ textualOccurrences: [{ sourceRef: ref, span: { start: 0, end: transcript.length } }],
-            ocrBlocks: [], visualObservations: [] })],
+          reports: [JSON.stringify({ textualOccurrences: syntheticImage && !admitted.original.text ? [] :
+            [{ sourceRef: ref, span: { start: 0, end: transcript.length } }],
+            ocrBlocks: [], visualObservations: syntheticImage && !emptyImageReport ? [{ name: "pera", region: { x: 0.1, y: 0.1, width: 0.8, height: 0.8 }, count: null }] : [] })],
         });
         try {
           return await acquireMaterialTurn(admitted.original, admitted.authenticatedOwnerUserId, {
             sourceReader: admitted.sourceReader, contextReader: admitted.contextReader, now: admitted.now,
             syntheticTransport: transport.handle, lexicon: { load: async () => [] },
             knowledge: {
-              readLocal: async () => ({ kind: "match", matchingEvidence: "exact_variant", foodId: 101,
+              readLocal: async () => { if (syntheticImage) imageLookups++; return ({ kind: "match", matchingEvidence: "exact_variant", foodId: 101,
                 variantId: 102, profileId: 103, variantName: "Pera", sourceId: 104, sourceVersion: "source-1",
                 sourceReference: "https://example.org/pera", nutrition: { caloriesKcal: 50, proteinG: 1,
                   carbG: 12, fatG: 0.2, basisQuantity: 100, basisUnit: "g" },
-                governanceStatus: "verified", portions: [] }),
-              readPendingEvidence: async () => null,
+                governanceStatus: "verified", portions: [] }); },
+              readPendingEvidence: async () => { if (syntheticImage) imageLookups++; return null; },
               stagePendingEvidence: async () => { throw Error("no diagnostic write"); },
             },
           });
@@ -1624,7 +1630,7 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
         inactiveVerifiedIngress: ingress,
         async handle(req, res) {
           outcomes.push(await withMessageLifecycleService(service, () =>
-            withInactiveVerifiedWhatsAppPost({ ingress, request: req, ...(syntheticAudio ? { syntheticAudio } : {}) }, deps, lifecycle, consume)));
+            withInactiveVerifiedWhatsAppPost({ ingress, request: req, ...(syntheticAudio ? { syntheticAudio } : {}), ...(syntheticImage ? { syntheticImage } : {}) }, deps, lifecycle, consume)));
           res.status(204).end();
         },
       });
@@ -1821,6 +1827,120 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
       expect(audioDispatches.flat()).toHaveLength(2);
       expect(dispatches.flat()).toHaveLength(4);
       expect((await read(lostId))[0].processedAt).toBeNull();
+      // Same signed POST, native metadata writer, one-shot grant and claim.
+      // The image is generated locally; the report is a synthetic transport
+      // fixture, not recognition accuracy or consumed quantity evidence.
+      const imageOwner = await seed();
+      const region = { x: 0.1, y: 0.1, width: 0.8, height: 0.8 };
+      const imageBytes = await sharp({ create: { width: 64, height: 64, channels: 3, background: "green" } }).png().toBuffer();
+      const jpegBytes = await sharp(imageBytes).jpeg().toBuffer();
+      const imageAsset = { mediaId: "synthetic-r5-image", mimeType: "image/png", bytes: imageBytes };
+      const imageDescriptor = { id: imageAsset.mediaId, mime_type: imageAsset.mimeType,
+        sha256: createHash("sha256").update(imageBytes).digest("base64") };
+      const signedImage = (id: string, descriptor: Record<string, unknown>, phone = imageOwner.phoneNumber) => {
+        const rawBody = Buffer.from(JSON.stringify({ object: "whatsapp_business_account",
+          entry: [{ changes: [{ field: "messages", value: { metadata: { phone_number_id: channel },
+            messages: [{ id, from: phone, timestamp: String(eventBase / 1000), type: "image", image: descriptor }] } }] }] }));
+        return { rawBody, signature: "sha256=" + createHmac("sha256", key).update(rawBody).digest("hex"), messageId: id };
+      };
+      const imageId = imageOwner.messageId + ".r5-image";
+      const imageInput = signedImage(imageId, imageDescriptor);
+      for (const invalid of [
+        { input: signedImage(imageId, { ...imageDescriptor, sha256: undefined }), asset: imageAsset },
+        { input: imageInput, asset: { ...imageAsset, bytes: jpegBytes } },
+        { input: imageInput, asset: { ...imageAsset, mediaId: "wrong-media" } },
+        { input: imageInput, asset: { ...imageAsset, mimeType: "image/jpeg" } },
+      ]) {
+        expect((await run(invalid.input, "image-invalid", undefined, true, undefined, body, invalid.asset)).status).toBe("blocked");
+        expect(await read(imageId)).toHaveLength(0);
+        expect(dispatches.flat()).toHaveLength(4);
+      }
+      const imageResult = await run(imageInput, "image-native", undefined, true, undefined, body, imageAsset);
+      expect(imageResult.status, diagnosticMessage(imageResult)).toBe("diagnostic");
+      if (imageResult.status !== "diagnostic") throw Error("image source unavailable");
+      expect(imageResult.result.acquisition).toEqual({ capability: "MEAL_VISION", attempted: true });
+      expect(imageResult.result.imagePreparation).toMatchObject({ status: "normalized",
+        bytesSha256: createHash("sha256").update(imageBytes).digest("hex") });
+      expect(imageResult.result.observations).toHaveLength(1);
+      expect(imageResult.result.observations[0].surfaceSpan.region).toEqual(region);
+      expect(imageResult.result.decisions).toHaveLength(1);
+      expect(imageResult.result.decisions[0]).toMatchObject({ materialState: "held", quantity: { grams: null },
+        nutrition: { consumed: null } });
+      expect(dispatches.flat()).toHaveLength(5);
+      const imageRows = await read(imageId);
+      expect(imageRows).toHaveLength(1);
+      expect(imageRows[0]).toMatchObject({ userId: imageOwner.userId, contentType: "image", rawTextStored: 0,
+        text: null, sanitizedText: null, transcript: null, sanitizedTranscript: null, captionText: null,
+        mediaStorageKey: null, mediaMimeType: "image/png", processedAt: null });
+      expect(new Date(imageRows[0].retentionExpiresAt).getTime()).toBe(eventBase + 7 * 86400_000);
+      expect((await run(imageInput, "image-retry", undefined, true, undefined, body, imageAsset)).status).toBe("blocked");
+      expect((await run(signedImage(imageId, imageDescriptor, foreign.phoneNumber), "image-foreign",
+        undefined, true, undefined, body, imageAsset)).status).toBe("blocked");
+      expect(await read(imageId)).toEqual(imageRows);
+      // A signed caption is the only textual authority, ephemeral and
+      // literal. A JPEG supplies a separate visual origin; neither becomes
+      // a consumed-measure assertion for the mixed batch.
+      const captionId = imageOwner.messageId + ".r5-caption";
+      const captionAsset = { ...imageAsset, mimeType: "image/jpeg", bytes: jpegBytes };
+      const captionDescriptor = { ...imageDescriptor, mime_type: captionAsset.mimeType,
+        sha256: createHash("sha256").update(jpegBytes).digest("base64"), caption: body };
+      const captionResult = await run(signedImage(captionId, captionDescriptor), "caption-native",
+        undefined, true, undefined, body, captionAsset);
+      expect(captionResult.status, diagnosticMessage(captionResult)).toBe("diagnostic");
+      if (captionResult.status !== "diagnostic") throw Error("caption source unavailable");
+      expect(captionResult.result.acquisition).toEqual({ capability: "MEAL_VISION", attempted: true });
+      expect(captionResult.result.sourceContext.sources).toHaveLength(2);
+      expect(captionResult.result.sourceContext.sources[0]).toMatchObject({ origin: "text", rawText: body });
+      expect(captionResult.result.decisions).toHaveLength(2);
+      expect(captionResult.result.decisions.every(row => row.materialState === "held" && row.nutrition.consumed === null)).toBe(true);
+      expect((await read(captionId))[0]).toMatchObject({ contentType: "image", rawTextStored: 0, text: null,
+        sanitizedText: null, captionText: null, mediaStorageKey: null, processedAt: null });
+      const spoonId = imageOwner.messageId + ".r5-caption-spoon";
+      const spoon = "1 colher de pera";
+      const spoonResult = await run(signedImage(spoonId, { ...captionDescriptor, caption: spoon }), "image-spoon",
+        undefined, true, undefined, spoon, captionAsset);
+      expect(spoonResult.status, diagnosticMessage(spoonResult)).toBe("diagnostic");
+      if (spoonResult.status !== "diagnostic") throw Error("caption spoon unavailable");
+      expect(spoonResult.result.status).toBe("quantity_clarification");
+      expect(spoonResult.result.decisions).toHaveLength(0);
+      expect(dispatches.flat()).toHaveLength(6);
+      const badBytes = Buffer.from("not a decodable PNG");
+      const badAsset = { ...imageAsset, bytes: badBytes };
+      const badId = imageOwner.messageId + ".r5-bad-image";
+      const badResult = await run(signedImage(badId, { ...imageDescriptor,
+        sha256: createHash("sha256").update(badBytes).digest("base64") }), "image-codec",
+        undefined, true, undefined, body, badAsset);
+      expect(badResult.status, diagnosticMessage(badResult)).toBe("diagnostic");
+      if (badResult.status !== "diagnostic") throw Error("image codec unavailable");
+      expect(badResult.result.status).toBe("invalid_acquisition");
+      expect(badResult.result.decisions).toHaveLength(0);
+      expect(dispatches.flat()).toHaveLength(6);
+      expect(audioDispatches.flat()).toHaveLength(2);
+      const emptyImageId = imageOwner.messageId + ".r5-empty-image";
+      const emptyImage = await run(signedImage(emptyImageId, imageDescriptor), "image-empty",
+        undefined, true, undefined, body, imageAsset, true);
+      expect(emptyImage.status, diagnosticMessage(emptyImage)).toBe("diagnostic");
+      if (emptyImage.status !== "diagnostic") throw Error("empty image result unavailable");
+      expect(emptyImage.result.status).toBe("empty_acquisition");
+      expect(emptyImage.result.decisions).toHaveLength(0);
+      expect(emptyImage.result.sourceContext.sources).toHaveLength(1);
+      expect(emptyImage.result.sourceContext.sources[0]).toMatchObject({ origin: "vision", status: "unavailable" });
+      expect(dispatches.flat()).toHaveLength(7);
+      const lostImageId = imageOwner.messageId + ".r5-image-lost";
+      const lostImage = await run(signedImage(lostImageId, imageDescriptor), "image-owner-lost", async () => {
+        const row = (await read(lostImageId))[0];
+        await sql.execute("UPDATE whatsappMessageProcessingClaims SET ownerToken=? WHERE messageId=?",
+          ["synthetic-new-owner", row.id]);
+      }, true, undefined, body, imageAsset);
+      expect(lostImage.status).toBe("blocked");
+      expect(dispatches.flat()).toHaveLength(7);
+      expect((await read(lostImageId))[0].processedAt).toBeNull();
+      const [imageClaims] = await sql.execute<RowDataPacket[]>(
+        "SELECT messageId FROM whatsappMessageProcessingClaims WHERE messageId IN (?,?,?,?,?)",
+        [imageRows[0].id, (await read(captionId))[0].id, (await read(spoonId))[0].id,
+          (await read(badId))[0].id, (await read(emptyImageId))[0].id]);
+      expect(imageClaims).toHaveLength(0);
+      expect(imageLookups).toBe(0);
       expect(controls.processMealInput.mock.calls.length).toBe(legacyBefore);
     } finally {
       transactionSpy.mockRestore();

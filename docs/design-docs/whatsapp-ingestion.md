@@ -425,6 +425,21 @@ MEAL_TEXT/C2 com transcrição útil. O teste não mede reconhecimento acústico
 não altera hooks/rotas produtivos, não chama provedor nem grava domínio.
 O resultado não prova continuidade, H01–H06 integrais ou aceite A3.
 
+O mesmo POST/grant/claim inativo admite também uma imagem nova JPEG ou PNG
+com identificador, MIME e SHA-256 Base64 canônico no descritor assinado,
+conforme [referência Meta de imagem](https://developers.facebook.com/documentation/business-messaging/whatsapp/webhooks/reference/messages/image).
+A legenda opcional vem exclusivamente da mesma mensagem assinada, sem
+normalização textual ou reconstrução do histórico. O registro é somente
+metadata-only do tipo imagem; nem a legenda, nem bytes, digest, identificador
+de mídia ou chave de armazenamento são persistidos. Reentrega e reinício não
+recuperam a fonte. O codec estático existente valida/decode a imagem e
+rejeita formato não comprovado, incluindo animação; a execução sintética
+MEAL_VISION conserva a imagem e a legenda como fontes separadas no R5, retém
+a quantidade sem prova e a colher não delimitada antes da extração. O
+transporte não prova acurácia de OCR/visão, consumo, continuidade, nem
+homologação de H01/H03 ou A3. Nenhum download, provider real, efeito de
+refeição, resposta, rota padrão ou flag é introduzido.
+
 A faixa de admissão somente leitura anterior usa conexões existentes: a política de variantes
 serve apenas para descobrir conflitos de identidade, não para substituir o
 telefone literal. Exige uma única conexão ativa exata e a FK de conexão da conversa não nula
