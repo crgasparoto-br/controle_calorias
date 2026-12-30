@@ -10,7 +10,7 @@ import { sdk } from "../../_core/sdk";
 import { router } from "../../_core/trpc";
 import { getAiUsageGate, setAiUsageGate } from "../../_core/ai/usageGate";
 import { getCurrentAiUsageScope, runWithAiUsageScope } from "../../_core/ai/usageContext";
-import { createNutritionRouter } from "../../nutritionRouter";
+import { createProcessDraftProcedure } from "../../nutritionRouter";
 import { createMemoryLocalUser, purgeMemoryLocalUser } from "../../repositories/localAuthMemoryStore";
 import { createProcessMealDraftHandler, type NativeWebDraftGrant } from "../meals/processDraftHandler";
 import { acquireMaterialTurn } from "./materialAcquisition";
@@ -105,7 +105,7 @@ async function withNativeRoute<T, R>(consume: (grant: NativeWebDraftGrant) => Pr
 ) => Promise<R>) {
   const app = express();
   app.use(express.json());
-  const actualRouter = router({ nutrition: createNutritionRouter(consume) });
+  const actualRouter = router({ nutrition: router({ meals: router({ processDraft: createProcessDraftProcedure(consume) }) }) });
   app.use("/api/trpc", createExpressMiddleware({ router: actualRouter, createContext }));
   const server = createServer(app);
   await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
@@ -264,7 +264,7 @@ describe("inactive native authenticated Web text, actual processDraft protected 
   it("fabricated createCaller context, arbitrary scope, malicious construction verifier without matching signed cookie cannot mint", async () => {
     const account = await syntheticUser("fabricated"), foreign = await syntheticUser("foreign");
     const consume = vi.fn(async (_grant: NativeWebDraftGrant) => { throw Error("unexpected admission"); });
-    const actual = createNutritionRouter(consume);
+    const actual = router({ meals: router({ processDraft: createProcessDraftProcedure(consume) }) });
     const fabricated = { req: { headers: { cookie: `${COOKIE_NAME}=${account.token}` }, aborted: false },
       res: {}, user: account.user } as never;
     await expect(actual.createCaller(fabricated).meals.processDraft({ text })).rejects.toThrow();

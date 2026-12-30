@@ -65,7 +65,7 @@ function readRequiredFile(filePath: string) {
   return readFileSync(filePath, "utf8");
 }
 
-function findMatchingBrace(source: string, start: number) {
+function findMatchingBrace(source: string, start: number, open = "{", close = "}") {
   let depth = 0;
   let quote: string | null = null;
   let escaped = false;
@@ -82,9 +82,9 @@ function findMatchingBrace(source: string, start: number) {
       quote = char;
       continue;
     }
-    if (char === "{") depth += 1;
-    if (char === "}") depth -= 1;
-    if (depth === 0 && char === "}") return index;
+    if (char === open) depth += 1;
+    if (char === close) depth -= 1;
+    if (depth === 0 && char === close) return index;
   }
 
   throw new Error(`Bloco sem fechamento em ${start}.`);
@@ -132,15 +132,43 @@ function normalizeProcedureScope(
   return "unknown";
 }
 
+/** The one shared native processDraft procedure is registered with no
+ * arguments. Recognize that explicit registration only after inspecting its
+ * local definition, rather than inferring scope/operation from a name. */
+function parseNativeDraftProcedure(source: string): ProcedureInfo {
+  const declarations = Array.from(source.matchAll(/^export function createProcessDraftProcedure\b/gm));
+  if (declarations.length !== 1) throw new Error("Factory processDraft ausente ou ambígua.");
+  const braceStart = source.indexOf("{", declarations[0].index ?? 0);
+  const braceEnd = findMatchingBrace(source, braceStart);
+  const body = source.slice(braceStart + 1, braceEnd);
+  const invalid = () => new Error("Factory processDraft não é mutation protegida com input.");
+  const input = /^\s*return protectedProcedure\s*\.input\(/.exec(body);
+  if (!input) throw invalid();
+  const inputEnd = findMatchingBrace(body, input[0].length - 1, "(", ")");
+  const remaining = body.slice(inputEnd + 1);
+  const mutation = /^\s*\.mutation\(/.exec(remaining);
+  if (!mutation) throw invalid();
+  const mutationEnd = findMatchingBrace(remaining, mutation[0].length - 1, "(", ")");
+  if (!/^\s*;\s*$/.test(remaining.slice(mutationEnd + 1))) throw invalid();
+  return { name: "processDraft", scope: "protected", operation: "mutation" };
+}
+
 function parseProcedures(
   groupName: string,
-  groupSource: string
+  groupSource: string,
+  localSource?: string
 ): ProcedureInfo[] {
   const procedureRegex =
-    /^\s{2,6}(\w+):\s*(protectedProcedure|adminProcedure|professional\w+Procedure)/gm;
+    /^\s{2,6}(\w+):\s*(protectedProcedure|adminProcedure|professional\w+Procedure|createProcessDraftProcedure\(\)(?=,?\s*$))/gm;
   const matches = Array.from(groupSource.matchAll(procedureRegex));
 
   return matches.map((match, index) => {
+    if (match[2] === "createProcessDraftProcedure()") {
+      if (!localSource || groupName !== "meals" || match[1] !== "processDraft") {
+        throw new Error("Registro inesperado da factory processDraft.");
+      }
+      return parseNativeDraftProcedure(localSource);
+    }
     const start = match.index ?? 0;
     const end =
       index + 1 < matches.length
@@ -164,7 +192,7 @@ function parseGroups(source: string): GroupInfo[] {
     const braceStart = source.indexOf("{", match.index ?? 0);
     const braceEnd = findMatchingBrace(source, braceStart);
     const groupSource = source.slice(braceStart + 1, braceEnd);
-    groups.push({ name, procedures: parseProcedures(name, groupSource) });
+    groups.push({ name, procedures: parseProcedures(name, groupSource, source) });
   }
 
   return groups;

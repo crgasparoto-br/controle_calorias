@@ -330,10 +330,21 @@ function toOwnerOccurredAt(dateTimeLocal: string, timeZone: string) {
   }
 }
 
-/** The production registration uses the default existing handler. The
- * isolated native Web preparation shares this exact protected procedure;
- * no route, flag or runtime V2 consumer is registered. */
-export const createNutritionRouter = <Inactive = never>(consumeInactiveWebText?: (grant: NativeWebDraftGrant) => Promise<Inactive>) => router({
+/** The default route and isolated preparation share this one native
+ * protected procedure. Only the isolated fixture supplies an inactive consumer. */
+export function createProcessDraftProcedure<Inactive = never>(
+  consumeInactiveWebText?: (grant: NativeWebDraftGrant) => Promise<Inactive>
+) {
+  return protectedProcedure
+    .input(consumeInactiveWebText ? processMealDraftSchema.strict() : processMealDraftSchema)
+    .mutation(createProcessMealDraftHandler({
+      readTimeZone: getEffectiveUserTimeZone,
+      legacy: processMealDraft,
+      hasNativeContext: hasSdkAuthenticatedRequest,
+    }, consumeInactiveWebText));
+}
+
+export const nutritionRouter = router({
   privacy: router({
     exportData: protectedProcedure.query(async ({ ctx }) =>
       exportUserPrivacyData(ctx.user.id)
@@ -948,13 +959,7 @@ export const createNutritionRouter = <Inactive = never>(consumeInactiveWebText?:
     removeGroup: protectedProcedure
       .input(removeMealGroupSchema)
       .mutation(async ({ ctx, input }) => removeMealGroup(ctx.user.id, input)),
-    processDraft: protectedProcedure
-      .input(consumeInactiveWebText ? processMealDraftSchema.strict() : processMealDraftSchema)
-      .mutation(createProcessMealDraftHandler({
-        readTimeZone: getEffectiveUserTimeZone,
-        legacy: processMealDraft,
-        hasNativeContext: hasSdkAuthenticatedRequest,
-      }, consumeInactiveWebText)),
+    processDraft: createProcessDraftProcedure(),
     confirm: protectedProcedure
       .input(confirmMealMutationSchema)
       .mutation(async ({ ctx, input }) => {
@@ -1244,5 +1249,3 @@ export const createNutritionRouter = <Inactive = never>(consumeInactiveWebText?:
       ),
   }),
 });
-
-export const nutritionRouter = createNutritionRouter();
