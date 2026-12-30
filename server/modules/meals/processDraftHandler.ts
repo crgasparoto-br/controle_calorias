@@ -1,0 +1,122 @@
+/** Native processDraft handoff. The registered handler remains unchanged;
+ * only the isolated composition may admit a one-shot Web text source.
+ * No caller input chooses the inactive composition or an account/turn. */
+import { randomUUID } from "node:crypto";
+import { TRPCError } from "@trpc/server";
+import type { TrpcContext } from "../../_core/context";
+import { getCurrentAiUsageScope } from "../../_core/ai/usageContext";
+import { getAiUsageGate } from "../../_core/ai/usageGate";
+import { readLocalSessionCookie, verifyLocalSession } from "../../_core/sessionToken";
+import type { ProcessMealDraftInput } from "./schemas";
+
+type AuthenticatedContext = TrpcContext & { user: NonNullable<TrpcContext["user"]> };
+type NativeScope = NonNullable<ReturnType<typeof getCurrentAiUsageScope>>;
+export type NativeWebDraftGrant = Readonly<{ kind: "native-web-draft-text" }>;
+type OriginalWebDraft = Readonly<{
+  ownerUserId: number;
+  requestRef: string;
+  text: string;
+  timeZone: string;
+  receivedAtMs: number;
+}>;
+type ActiveSource = {
+  original: OriginalWebDraft;
+  scope: NativeScope;
+  contextProven: () => boolean;
+  consumed: boolean;
+  lost: boolean;
+};
+
+// The only mint is inside the protected native handler after both the SDK
+// context proof and its signed cookie are independently checked. The
+// construction-time context verifier is a trusted server composition
+// dependency, never an argument from the request or a source-reader callback.
+const sources = new WeakMap<NativeWebDraftGrant, ActiveSource>();
+const currentByScope = new WeakMap<NativeScope, NativeWebDraftGrant>();
+
+function isActive(grant: NativeWebDraftGrant, ownerUserId: number) {
+  const active = sources.get(grant);
+  if (!active || active.lost) return false;
+  try {
+    const allowed = !getAiUsageGate() && active.original.ownerUserId === ownerUserId &&
+      active.scope === getCurrentAiUsageScope() && active.scope.userId === ownerUserId &&
+      currentByScope.get(active.scope) === grant && active.contextProven();
+    if (!allowed) active.lost = true;
+    return allowed;
+  } catch {
+    active.lost = true;
+    return false;
+  }
+}
+
+export function readNativeWebDraftGrant(grant: NativeWebDraftGrant): OriginalWebDraft | null {
+  const active = sources.get(grant);
+  if (!active || active.consumed || !isActive(grant, active.original.ownerUserId)) return null;
+  active.consumed = true;
+  return active.original;
+}
+
+export function isNativeWebDraftGrantActive(grant: NativeWebDraftGrant, ownerUserId: number) {
+  return isActive(grant, ownerUserId) && sources.get(grant)?.consumed === true;
+}
+
+export function isNativeWebDraftScopeActive() {
+  const scope = getCurrentAiUsageScope();
+  return scope !== null && currentByScope.has(scope);
+}
+
+function deny(): never {
+  throw new TRPCError({ code: "FORBIDDEN", message: "Web text admission unavailable." });
+}
+
+export function createProcessMealDraftHandler<Legacy, Inactive = never>(deps: {
+  readTimeZone: (ownerUserId: number) => Promise<string>;
+  legacy: (ownerUserId: number, input: ProcessMealDraftInput, timeZone: string) => Promise<Legacy>;
+  hasNativeContext: (ctx: TrpcContext) => boolean;
+}, consumeInactive?: (grant: NativeWebDraftGrant) => Promise<Inactive>) {
+  const readTimeZone = deps.readTimeZone;
+  const legacy = deps.legacy;
+  const hasNativeContext = deps.hasNativeContext;
+  return async ({ ctx, input }: { ctx: AuthenticatedContext; input: ProcessMealDraftInput }) => {
+    if (!consumeInactive) {
+      // The existing public route's default behavior and arguments.
+      const timeZone = await readTimeZone(ctx.user.id);
+      return legacy(ctx.user.id, input, timeZone);
+    }
+    const ownerUserId = ctx.user.id;
+    const scope = getCurrentAiUsageScope();
+    // The context and scope are owned by the real protected procedure, not
+    // by a body field. Copy exact text before the first suspension.
+    const text = input.text;
+    if (getAiUsageGate() || !Number.isSafeInteger(ownerUserId) || ownerUserId <= 0 ||
+        scope === null || scope.userId !== ownerUserId || scope.conversationId !== null ||
+        !hasNativeContext(ctx) || currentByScope.has(scope) ||
+        input.source !== "web" || input.image !== undefined || input.audio !== undefined ||
+        typeof text !== "string" || !text.trim() || Buffer.from(text, "utf8").toString("utf8") !== text) deny();
+    const receivedAtMs = Date.now();
+    const requestRef = randomUUID();
+    // Reuse the SDK's exact session codec independently of the composition
+    // verifier. An arbitrary verifier alone cannot grant an unsigned,
+    // expired or other-owner context. The real composer additionally requires
+    // the private SDK-backed context proof (including current user lookup).
+    const session = await verifyLocalSession(readLocalSessionCookie(ctx.req.headers.cookie));
+    if (getAiUsageGate() || !session || session.userId !== ownerUserId || !hasNativeContext(ctx) ||
+        scope !== getCurrentAiUsageScope() || scope.userId !== ownerUserId) deny();
+    const timeZone = await readTimeZone(ownerUserId);
+    const contextProven = () => !getAiUsageGate() && hasNativeContext(ctx) && ctx.user.id === ownerUserId &&
+      scope === getCurrentAiUsageScope() && scope.userId === ownerUserId && scope.conversationId === null;
+    if (!contextProven() || currentByScope.has(scope)) deny();
+    const grant: NativeWebDraftGrant = Object.freeze({ kind: "native-web-draft-text" });
+    const original = Object.freeze({ ownerUserId, requestRef, text, timeZone, receivedAtMs });
+    sources.set(grant, { original, scope, contextProven, consumed: false, lost: false });
+    currentByScope.set(scope, grant);
+    try {
+      const result = await consumeInactive(grant);
+      if (!isActive(grant, ownerUserId)) deny();
+      return result;
+    } finally {
+      sources.delete(grant);
+      if (currentByScope.get(scope) === grant) currentByScope.delete(scope);
+    }
+  };
+}

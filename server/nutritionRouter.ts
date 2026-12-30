@@ -2,6 +2,8 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { getDateKeyInTimeZone } from "../shared/timeZone";
 import { adminProcedure, protectedProcedure, router } from "./_core/trpc";
+import { hasSdkAuthenticatedRequest } from "./_core/context";
+import { createProcessMealDraftHandler, type NativeWebDraftGrant } from "./modules/meals/processDraftHandler";
 import {
   listNutritionLabelCandidates,
   listNutritionLabelReviewQueue,
@@ -326,6 +328,20 @@ function toOwnerOccurredAt(dateTimeLocal: string, timeZone: string) {
     }
     throw error;
   }
+}
+
+/** The default route and isolated preparation share this one native
+ * protected procedure. Only the isolated fixture supplies an inactive consumer. */
+export function createProcessDraftProcedure<Inactive = never>(
+  consumeInactiveWebText?: (grant: NativeWebDraftGrant) => Promise<Inactive>
+) {
+  return protectedProcedure
+    .input(consumeInactiveWebText ? processMealDraftSchema.strict() : processMealDraftSchema)
+    .mutation(createProcessMealDraftHandler({
+      readTimeZone: getEffectiveUserTimeZone,
+      legacy: processMealDraft,
+      hasNativeContext: hasSdkAuthenticatedRequest,
+    }, consumeInactiveWebText));
 }
 
 export const nutritionRouter = router({
@@ -943,12 +959,7 @@ export const nutritionRouter = router({
     removeGroup: protectedProcedure
       .input(removeMealGroupSchema)
       .mutation(async ({ ctx, input }) => removeMealGroup(ctx.user.id, input)),
-    processDraft: protectedProcedure
-      .input(processMealDraftSchema)
-      .mutation(async ({ ctx, input }) => {
-        const timeZone = await getEffectiveUserTimeZone(ctx.user.id);
-        return processMealDraft(ctx.user.id, input, timeZone);
-      }),
+    processDraft: createProcessDraftProcedure(),
     confirm: protectedProcedure
       .input(confirmMealMutationSchema)
       .mutation(async ({ ctx, input }) => {
