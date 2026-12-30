@@ -1,6 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 import { createHash, createHmac } from "node:crypto";
-import { prepareInactiveWhatsAppText, withInactiveVerifiedWhatsAppText } from "./materialAcquisitionWhatsApp";
+import { prepareInactiveWhatsAppText, withInactiveVerifiedWhatsAppText, withInactiveVerifiedWhatsAppPost } from "./materialAcquisitionWhatsApp";
+import { createServer, request as httpRequest } from "node:http";
+import { gzipSync } from "node:zlib";
+import type { AddressInfo } from "node:net";
+import express from "express";
+import { registerWhatsAppPublicPostRoute } from "../../whatsappPublicRoute";
 import { acquireMaterialTurn } from "./materialAcquisition";
 import { getWhatsAppPhoneNumberVariants } from "../../dbImplementation";
 import { createMaterialSyntheticTransport } from "./materialAcquisitionSyntheticTransport";
@@ -9,7 +14,8 @@ import type { WhatsAppConnectionRecord } from "../../repositories/whatsappReposi
 import { createDrizzleWhatsAppRepository } from "../../repositories/whatsappRepository";
 import { createDrizzleWhatsAppConversationRepository } from "../../repositories/whatsappConversationRepository";
 import { whatsappConnections, whatsappConversations, whatsappConversationMessages } from "../../../drizzle/schema";
-import { bindVerifiedInboundOrigin, consumeVerifiedInboundOrigin, type VerifiedInboundOriginGrant } from "../whatsapp/verifiedTextIngress";
+import { bindVerifiedInboundOrigin, consumeVerifiedInboundOrigin, createInactiveVerifiedHttpIngress,
+  type VerifiedInboundOriginGrant } from "../whatsapp/verifiedTextIngress";
 import { sanitizeSampleForLearning } from "../aiLearningPrivacy";
 import { beginVerifiedInboundMessage, claimVerifiedMessageForProcessingState, ensureVerifiedMessageProcessingOwnership,
   releaseVerifiedMessageForRetry, createMessageLifecycleService, withMessageLifecycleService } from "../whatsapp/messageLifecycle";
@@ -583,5 +589,119 @@ describe("native verified lifecycle to canonical C2 (synthetic persistence bound
     expect(next.state.deps.contextReader.readSource).not.toHaveBeenCalled();
     expect(next.state.deps.lexicon.load).not.toHaveBeenCalled();
     expect(next.state.transport.observedRequests()).toHaveLength(0);
+  });
+});
+
+
+describe("H06: isolated real POST to native verified source", () => {
+  it("uses exact signed JSON bytes and canonical channel hierarchy before native lifecycle, never body reconstruction", async () => {
+    const fixture = nativeFixture(), ingress = createInactiveVerifiedHttpIngress();
+    const observed: Array<{ status: string; reason?: string }> = [];
+    const accepted: Array<Awaited<ReturnType<typeof consumePrepared>>> = [];
+    const app = express();
+    registerWhatsAppPublicPostRoute(app, {
+      runtimeBootId: "synthetic-r5-native-post",
+      observeIngress: (_req, _res, next) => next(),
+      webhookRateLimit: (_req, _res, next) => next(),
+      inactiveVerifiedIngress: ingress,
+      async handle(req, res) {
+        const run = () => withMessageLifecycleService(fixture.service, () =>
+          withInactiveVerifiedWhatsAppPost({ ingress, request: req }, fixture.verifiedDeps, nativeLifecycle,
+            admission => consumePrepared(admission, fixture.state)));
+        const result = await run();
+        observed.push(result.status === "blocked" ? result : { status: result.status });
+        if (result.status === "diagnostic") {
+          accepted.push(result.result);
+          // The same physical parser capture cannot be consumed twice.
+          const replay = await run();
+          expect(replay).toEqual({ status: "blocked", reason: "invalid_ingress" });
+        }
+        res.status(204).end();
+      },
+    });
+    const server = createServer(app);
+    await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+    try {
+      const address = server.address() as AddressInfo;
+      const url = `http://127.0.0.1:${address.port}/api/whatsapp/webhook`;
+      const canonical = payload(), base = Buffer.from(JSON.stringify(canonical));
+      const signature = (raw: Buffer) => "sha256=" + createHmac("sha256", key).update(raw).digest("hex");
+      const post = (raw: Buffer, signatures: string[] = [signature(raw)], extra: string[] = []) => new Promise<number>((resolve, reject) => {
+        // Raw header arrays preserve physical duplicate signature lines.
+        // Node does not synthesize Host for this form; HTTP/1.1 needs it.
+        const headers = ["Host", `127.0.0.1:${address.port}`, "Content-Type", "application/json",
+          "Content-Length", String(raw.length),
+          ...signatures.flatMap(value => ["X-Hub-Signature-256", value]), ...extra];
+        const req = httpRequest(url, { method: "POST", headers }, res => {
+          res.resume(); res.once("end", () => resolve(res.statusCode!));
+        });
+        req.once("error", reject); req.end(raw);
+      });
+      const validChange = canonical.entry[0].changes[0];
+      const other = { ...validChange, value: { metadata: { phone_number_id: "foreign-synthetic-channel" },
+        messages: [message({ id: "foreign-event", from: "5511999990001", text: { body: "80 g de ameixa" } })] } };
+      const neg = [
+        // Historical indexing is distinct from native signed authority.
+        { entry: canonical.entry },
+        { ...canonical, entry: [], messages: [message()] },
+        { ...canonical, entry: [{ payload: { changes: [validChange] } }] },
+        { ...canonical, entry: "not-an-entry-array" },
+        { ...canonical, entry: [{ changes: [{ ...validChange, value: { ...validChange.value, messages: "not-an-array" } }] }] },
+        { ...canonical, entry: [], debug: JSON.stringify(canonical) },
+        { ...canonical, metadata: { phone_number_id: channel }, entry: [{ changes: [other] }] },
+        payload([message(), message()]),
+        payload([message(), message({ id: "other-same-channel" })]),
+        { ...canonical, entry: [{ changes: [{ ...other, value: { ...other.value, messages: [message()] } }, validChange] }] },
+      ];
+      for (const body of neg) {
+        expect(await post(Buffer.from(JSON.stringify(body)))).toBe(204);
+        expect(observed.at(-1)).toEqual({ status: "blocked", reason: "invalid_ingress" });
+      }
+      const pretty = Buffer.from(JSON.stringify(canonical, null, 2) + "\n");
+      expect(await post(pretty, [signature(base)])).toBe(204);
+      expect(observed.at(-1)?.status).toBe("blocked");
+      expect(await post(base, [])).toBe(204);
+      expect(observed.at(-1)?.status).toBe("blocked");
+      expect(await post(base, [signature(base), signature(base)])).toBe(204);
+      expect(observed.at(-1)?.status).toBe("blocked");
+      const compressed = gzipSync(base), beforeCompressed = observed.length;
+      expect(await post(compressed, [signature(compressed)], ["Content-Encoding", "gzip"])).toBe(415);
+      expect(observed).toHaveLength(beforeCompressed);
+      fixture.state.noAcquisition();
+      expect(fixture.verifiedDeps.connections.findMaterialActiveConnections).not.toHaveBeenCalled();
+      expect(fixture.repository.beginVerifiedInboundMessage).not.toHaveBeenCalled();
+      expect(fixture.claims.claimUnprocessedMessage).not.toHaveBeenCalled();
+      expect(fixture.verifiedDeps.messages.findVerifiedMaterialSource).not.toHaveBeenCalled();
+
+      // Same canonical message in a later entry/change, with distinct
+      // foreign channel and nested decoys. Exact whitespace is HMAC-bound;
+      // reserializing req.body would fail this positive.
+      const anotherForeign = { ...other, value: { ...other.value,
+        messages: [message({ id: "another-foreign", from: "5511999990001" })] } };
+      const reordered = { ...canonical, entry: [
+        { changes: [other] },
+        { metadata: { phone_number_id: "decoy-root" }, changes: [anotherForeign, validChange] },
+      ], debug: { messages: [message({ from: "5511999990001" })] } };
+      const raw = Buffer.from(JSON.stringify(reordered, null, 2) + "\n");
+      expect(await post(raw)).toBe(204);
+      expect(observed.at(-1)).toEqual({ status: "diagnostic" });
+      expect(accepted).toHaveLength(1);
+      const material = accepted[0];
+      expect(material.sourceContext.sources[0].rawText).toBe(bodyText);
+      expect(material.decisions).toHaveLength(1);
+      expect(material.decisions[0].nutrition.consumed?.calories).toBe(60);
+      expect(material.decisions[0].scalarProof?.profile).toBe("r4-source-exact");
+      expect(fixture.repository.beginVerifiedInboundMessage).toHaveBeenCalledTimes(1);
+      expect(fixture.claims.claimUnprocessedMessage).toHaveBeenCalledTimes(1);
+      expect(fixture.claims.releaseOwnedUnprocessedMessage).toHaveBeenCalledTimes(1);
+      expect(fixture.state.transport.observedRequests()).toHaveLength(1);
+      expect(JSON.stringify(fixture.state.transport.observedRequests())).not.toContain("ameixa");
+      expect(fixture.repository.markProcessed).not.toHaveBeenCalled();
+      expect(fixture.repository.linkDomainRecord).not.toHaveBeenCalled();
+      expect(fixture.repository.linkResponse).not.toHaveBeenCalled();
+      expect(legacy).not.toHaveBeenCalled();
+    } finally {
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
   });
 });
