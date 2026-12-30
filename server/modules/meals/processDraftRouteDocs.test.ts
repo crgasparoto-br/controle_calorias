@@ -1,11 +1,16 @@
 import { spawnSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const root = process.cwd();
 const generator = path.join(root, "scripts/generate-trpc-routes-doc.ts");
+// CI runs Node 20. The repository's locked tsx loader must resolve from
+// this checkout, not from the temporary fixture working directory.
+const tsxLoader = pathToFileURL(createRequire(import.meta.url).resolve("tsx")).href;
 const routerPath = "server/nutritionRouter.ts";
 const original = readFileSync(path.join(root, routerPath), "utf8");
 const docSources = [
@@ -30,7 +35,7 @@ function checkDocs(source: string) {
       copyFileSync(path.join(root, relative), file);
     }
     writeFileSync(path.join(cwd, routerPath), source, "utf8");
-    return spawnSync(process.execPath, [generator, "--check"], { cwd, encoding: "utf8" });
+    return spawnSync(process.execPath, ["--import", tsxLoader, generator, "--check"], { cwd, encoding: "utf8" });
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
