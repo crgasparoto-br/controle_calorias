@@ -129,6 +129,8 @@ export type FoodQuantitySourceSpans = {
   writtenNominalProven?: true;
   // A literal nominal slot, not a selected unit or measured amount.
   nameAfterConflictingUnit?: Span;
+  // Candidate only: an exact raw name after an unresolved serving.
+  nameAfterUncertainServing?: Span;
   // The governed production reached the end before any nominal slot.
   orphanedGovernedUnit?: true;
 };
@@ -348,6 +350,17 @@ export function readQuantity(
   );
   if (uncertainServing.test(foldFoodSurface(source)) ||
       /\b(tiquinho|punhado|prat[aã]o|prato grande|bastante)\b/iu.test(source)) {
+    // Record a raw candidate only when the existing serving production
+    // consumes a complete prefix and the original connector is explicit.
+    // This does not establish a nominal role or change the quantity parse.
+    const rawPrefix = sourceSpans ? uncertainServing.exec(source) : null;
+    const tail = rawPrefix && /^[ \t]+de[ \t]+/iu.exec(source.slice(rawPrefix[0].length));
+    if (rawPrefix && tail && sourceSpans) {
+      const start = rawPrefix[0].length + tail[0].length;
+      if (start < source.length) {
+        sourceSpans.nameAfterUncertainServing = { start: sourceStart + start, end: sourceStart + source.length };
+      }
+    }
     return unresolved();
   }
   const halfAfterFood = new RegExp(
