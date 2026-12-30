@@ -374,9 +374,9 @@ export async function acquireMaterialTurn(
   if (nativeImage && (!webGrant || !nativeImageAdmitted))
     throw new TypeError("Native Web image source required");
   if (webGrant && (verifiedGrant || webBinding?.contextReader !== deps.contextReader ||
-      (nativeAudioAdmitted ? !nativeInline || turn.text || turn.image :
-        nativeImageAdmitted ? !nativeImage || turn.text || turn.audio :
-          !turn.text || turn.audio || turn.image)))
+      (turn.text !== undefined) !== webBinding?.admitsText ||
+      (turn.audio !== undefined) !== nativeAudioAdmitted || (nativeInline !== undefined) !== nativeAudioAdmitted ||
+      (turn.image !== undefined) !== nativeImageAdmitted || (nativeImage !== undefined) !== nativeImageAdmitted))
     throw new TypeError("Native Web draft source conflict");
   const assertWeb = () => {
     if (webGrant && !isNativeWebDraftGrantActive(webGrant, authenticatedOwnerUserId))
@@ -458,6 +458,22 @@ export async function acquireMaterialTurn(
     sources.push(source);
     rows.push(unavailableRow(source, "image", envelope.revisions.lexicon));
   };
+  // A failed native media stage must not erase another admitted source.
+  // Keep its literal scope pending without inferring a fact or using an
+  // absent derivative. This is still before R4 and meal extraction.
+  const retainUnresolvedScalarSources = () => {
+    for (const source of sources) {
+      const modality = source.origin === "text" ? "text" : "audio_transcript";
+      rows.push(baseRow(source, source.rawText === null ? { sourceRef: source.sourceRef, span: null, region: null } :
+        textAnchor(source.sourceRef, source.rawText), modality, envelope.revisions.lexicon));
+    }
+  };
+  const mediaFailure = (status: AcquisitionStatus) => {
+    retainUnresolvedScalarSources();
+    missingImage();
+    return disposition(parseFoodMultisourceMaterialObservationBatch(rows, sourceContext).ok ? status :
+      "invalid_acquisition", null, false);
+  };
   if (turn.text) sources.push({ sourceRef: ref(turn, "text"), origin: "text", status: availableSourceStatus.value, rawText: turn.text });
   if (nativeInline && webGrant && turn.audio) {
     const sourceRef = ref(turn, `transcript:${turn.audio.sourceRef}`);
@@ -469,10 +485,7 @@ export async function acquireMaterialTurn(
       ? { sourceRef, origin: "transcription", status: unavailableSourceStatus.value, rawText: null }
       : { sourceRef, origin: "transcription", status: availableSourceStatus.value, rawText: acquired.text };
     sources.push(source);
-    if (acquired.text === null) {
-      rows.push(unavailableRow(source, "audio_transcript", envelope.revisions.lexicon));
-      return disposition(acquired.failureStatus, null, false);
-    }
+    if (acquired.text === null) return mediaFailure(acquired.failureStatus);
   } else if (turn.audio) sources.push(turn.audio.transcript?.trim() ?
     { sourceRef: ref(turn, `transcript:${turn.audio.sourceRef}`), origin: "transcription", status: availableSourceStatus.value,
       rawText: turn.audio.transcript, ...(turn.audio.confidence !== undefined ? { transcriptionConfidence: turn.audio.confidence } : {}) } :
@@ -481,10 +494,7 @@ export async function acquireMaterialTurn(
     const prepared = await prepareNativeImage(nativeImage, imageRef, originalDigest, webGrant, authenticatedOwnerUserId);
     assertWeb();
     imagePreparation = prepared.evidence;
-    if (prepared.analysisDataUrl === null) {
-      missingImage();
-      return disposition("invalid_acquisition", null, false);
-    }
+    if (prepared.analysisDataUrl === null) return mediaFailure("invalid_acquisition");
     analysisDataUrl = prepared.analysisDataUrl;
   }
   let entries: Awaited<ReturnType<LinguisticLexiconStore["load"]>>;
@@ -494,10 +504,7 @@ export async function acquireMaterialTurn(
     if (entries.length > 5000) throw new TypeError("Material lexical snapshot limit");
   } catch {
     assertWeb();
-    for (const source of sources) {
-      rows.push(baseRow(source, source.rawText === null ? { sourceRef: source.sourceRef, span: null, region: null } :
-        textAnchor(source.sourceRef, source.rawText), source.origin === "text" ? "text" : "audio_transcript", envelope.revisions.lexicon));
-    }
+    retainUnresolvedScalarSources();
     missingImage();
     return disposition("source_unavailable", null, false);
   }

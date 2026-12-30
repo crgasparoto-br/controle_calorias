@@ -31,7 +31,7 @@ A faixa inativa Web reutiliza a mesma definição protegida de `meals.processDra
 em composição isolada do router, mantendo a composição padrão e a assinatura
 produtiva. A autenticação real do SDK liga a sessão ao usuário atual; o handler
 inativo revalida o mesmo codec, a prova privada do contexto e o escopo nativo
-antes de admitir uma única fonte de texto exato, áudio inline ou imagem inline, com referências efêmeras do servidor. O leitor
+antes de admitir texto exato, áudio inline, imagem inline, legenda com imagem ou conjunto texto/áudio/imagem, com referências efêmeras do servidor. O leitor
 e seu contexto são ligados ao grant de uso único até o fim do handler. Não
 existe histórico de conversa Web demonstrado nessa submissão; não consulta
 memória global do dono como mensagem anterior. A execução R5/MEAL_TEXT/MEAL_VISION/C2
@@ -48,15 +48,22 @@ MEAL_TEXT/R5 se houver transcrição útil. O resultado derivado é ligado à
 fonte de áudio admitida, preserva texto Unicode representável e não inventa
 confiança observacional. Entrada inválida,
 capacidade indisponível ou transcrição ausente encerra sem extração de refeição.
-Na imagem inline exclusiva, o mesmo grant vincula base64 original, MIME, nome
+Na imagem inline, isolada ou admitida no mesmo conjunto, o mesmo grant vincula base64 original, MIME, nome
 opcional e digest antes de derivar a cópia de análise pelo codec existente.
 O decoder estrito, o limite de entrada, o tipo físico e a inspeção estrutural
 de PNG recusam formato inválido, animação e fallback não normalizado; nenhum
 upload ou mídia é persistido. A cópia de análise tem digest separado do
 original. MEAL_VISION só recebe essa derivação com transporte sintético de
 dados: retorno vazio encerra sem inventar itens; relato visual ancorado fica
-retido (HELD), sem crédito nutricional ou busca externa. Combinações de fontes
-Web permanecem fora desta admissão. Trata-se de preparação parcial H02/H03
+retido (HELD), sem crédito nutricional ou busca externa. As demais combinações de fontes Web permanecem fora desta admissão.
+O grant único vincula simultaneamente as fontes admitidas e seus digests antes
+da derivação: legenda/imagem ou texto/áudio/imagem. A transcrição é derivada
+uma vez, texto e transcrição passam por R4 separadamente, e MEAL_VISION recebe
+ambos os escopos sem concatenar/provar associação. Falha em qualquer mídia
+retém todas as origens com disposição explícita, sem extração de refeição nem
+decisão. Colher ambígua na legenda também bloqueia MEAL_VISION antes da
+extração. A cadeia Web isolada não inventa contexto de operação/continuação
+ou autoridade de memória. Trata-se de preparação parcial H01/H02/H03/H04
 (bytes e cadeia técnica, não acurácia de ASR ou reconhecimento visual), sem
 extrapolação sobre H01–H06 integrais, homologação ou critérios de aceite A3.
 

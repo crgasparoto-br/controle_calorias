@@ -15,11 +15,14 @@ import { createProcessDraftProcedure } from "../../nutritionRouter";
 import { createMemoryLocalUser, purgeMemoryLocalUser } from "../../repositories/localAuthMemoryStore";
 import { createProcessMealDraftHandler, type NativeWebDraftGrant } from "../meals/processDraftHandler";
 import { acquireMaterialTurn } from "./materialAcquisition";
-import { nativeWebBindingForReader, prepareInactiveNativeWebAudio, prepareInactiveNativeWebImage, prepareInactiveNativeWebText } from "./materialAcquisitionWeb";
+import { nativeWebBindingForReader, prepareInactiveNativeWebAudio, prepareInactiveNativeWebImage, prepareInactiveNativeWebMixed, prepareInactiveNativeWebText } from "./materialAcquisitionWeb";
 import { createMaterialSyntheticTransport } from "./materialAcquisitionSyntheticTransport";
 import { digestOriginalMaterialTurn, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
 import type { FoodKnowledgeStore } from "./knowledgeRead";
 import { parseFoodMultisourceMaterialObservationBatch } from "./schemas";
+import { createMaterialContextReader, type MaterialContextReader } from "./materialAcquisitionContext";
+import { isUnqualifiedSpoonUnit } from "./linguisticSurface";
+import { pairs, roles } from "./linguisticLocalIngredientPolarity.preview.fixture";
 import { normalizeImageForAnalysis } from "../whatsapp/imageAnalysisNormalization";
 
 const sentinels = vi.hoisted(() => {
@@ -63,7 +66,8 @@ const match = {
 } as const;
 
 function fixture() {
-  const context = { readSource: vi.fn(async (..._args: Parameters<Parameters<typeof prepareInactiveNativeWebText>[1]["contextReader"]["readSource"]>) => ({ entries: [] })) };
+  const context = { readSource: vi.fn(async (..._args: Parameters<MaterialContextReader["readSource"]>):
+    ReturnType<MaterialContextReader["readSource"]> => ({ entries: [] })) };
   const lexical = { load: vi.fn(async () => []) };
   const knowledge: FoodKnowledgeStore = {
     readLocal: vi.fn(async () => match),
@@ -79,6 +83,20 @@ function fixture() {
   }
   function prepareImage(grant: NativeWebDraftGrant) {
     return prepareInactiveNativeWebImage(grant, { revisions, contextReader: context });
+  }
+  function prepareMixed(grant: NativeWebDraftGrant) {
+    return prepareInactiveNativeWebMixed(grant, { revisions, contextReader: context });
+  }
+  function mixedDependencies(admission: AdmittedMaterialTurn, report: unknown, transcript?: string) {
+    const transport = createMaterialSyntheticTransport({
+      selectors: { AI_MEAL_VISION_PROVIDER: "gemini", AI_MEAL_VISION_MODEL: "gemini-2.5-flash",
+        AI_TRANSCRIPTION_PROVIDER: "openai", AI_TRANSCRIPTION_MODEL: "whisper-1" },
+      ...(transcript !== undefined ? { transcripts: [transcript] } : {}),
+      provisionalMiss: true, reports: [JSON.stringify(report)],
+    });
+    transports.push(transport);
+    return { sourceReader: admission.sourceReader, contextReader: admission.contextReader,
+      now: admission.now, lexicon: lexical, knowledge, syntheticTransport: transport.handle };
   }
   function imageDependencies(admission: AdmittedMaterialTurn, report: unknown = empty) {
     const transport = createMaterialSyntheticTransport({
@@ -121,7 +139,7 @@ function fixture() {
     expect(transports.flatMap(value => value.observedRequests())).toHaveLength(0);
     expect(transports.flatMap(value => value.observedAudioRequests())).toHaveLength(0);
   }
-  return { context, lexical, knowledge, prepare, prepareAudio, prepareImage, imageDependencies,
+  return { context, lexical, knowledge, prepare, prepareAudio, prepareImage, prepareMixed, mixedDependencies, imageDependencies,
     dependencies, transports, noAcquisition };
 }
 
@@ -278,7 +296,7 @@ describe("inactive native authenticated Web text, actual processDraft protected 
       for (const input of [
         { text, source: "whatsapp" }, { text: "   " }, { text: "\ud800" },
         { text, ownerUserId: deleted.user.id }, { text, turnRef: "forged" },
-        { text, image: { base64: "ZmFrZQ==", mimeType: "image/png" } },
+        { text: " ", image: { base64: "ZmFrZQ==", mimeType: "image/png" } },
         { text, audio: { base64: "ZmFrZQ==", mimeType: "audio/webm" } },
       ]) expect((await request(input, account.token)).status).toBeGreaterThanOrEqual(400);
     });
@@ -860,7 +878,7 @@ describe("inactive native Web image-only acquisition, actual H03 extraction boun
     },
   );
 
-  it("refuses unsigned/mixed images and post-scope or forged original authority", async () => {
+  it("refuses unsigned/unsupported image combinations and post-scope or forged original authority", async () => {
     const account = await syntheticUser("image-scope"), state = fixture();
     const { input } = await imageFixture();
     const retained: AdmittedMaterialTurn[] = [];
@@ -869,7 +887,7 @@ describe("inactive native Web image-only acquisition, actual H03 extraction boun
       return { status: "admitted" };
     }, async request => {
       expect((await request({ image: input })).status).toBeGreaterThanOrEqual(400);
-      expect((await request({ image: input, text }, account.token)).status).toBeGreaterThanOrEqual(400);
+      expect((await request({ image: input, text: " " }, account.token)).status).toBeGreaterThanOrEqual(400);
       expect((await request({ image: input, audio }, account.token)).status).toBeGreaterThanOrEqual(400);
       expect((await request({ image: input }, account.token)).status).toBe(200);
     });
@@ -881,6 +899,257 @@ describe("inactive native Web image-only acquisition, actual H03 extraction boun
     await expect(acquireMaterialTurn(original, account.user.id, forged)).rejects.toThrow();
     expect(forged.sourceReader.readOriginalTurn).not.toHaveBeenCalled();
     await expect(acquireMaterialTurn(original, account.user.id, state.imageDependencies(admission))).rejects.toThrow();
+    state.noAcquisition();
+  });
+});
+
+// H01 requires three simultaneous original channels in the mixed mode.
+// Caption+image is also the native historical H04 pre-extraction boundary.
+const narrated = "40 g de manga";
+function mixedReport(admitted: AdmittedMaterialTurn, rawText: string, transcript?: string) {
+  const sourceRef = (purpose: string) => "acq:" + createHash("sha256").update(JSON.stringify([
+    admitted.authenticatedOwnerUserId, admitted.original.operation.traceId, purpose,
+  ])).digest("hex");
+  const transcription = admitted.original.audio;
+  return { ...empty, textualOccurrences: [
+    { sourceRef: sourceRef("text"), span: { start: 0, end: rawText.length } },
+    ...(transcription && transcript !== undefined ? [{
+      sourceRef: sourceRef("transcript:" + transcription.sourceRef), span: { start: 0, end: transcript.length },
+    }] : []),
+  ], visualObservations: [{ name: "pera", region: imageRegion, count: null }] };
+}
+
+describe("inactive native Web caption and full multisource turns", () => {
+  it.each([false, true])("authenticated caption/image, audio present=%s: separate origins and one actual vision extraction", async full => {
+    const account = await syntheticUser("mixed-positive-" + full), state = fixture();
+    const { input } = await imageFixture();
+    const habit = "synthetic-context-habit";
+    const history = vi.fn(async (ownerUserId: number) => [{
+      id: 701, userId: ownerUserId, foodName: habit, occurrenceCount: 7,
+      typicalMealLabel: null, preferredPortionGrams: null, notes: null,
+      lastSeenAt: new Date("2026-01-01T00:00:00Z"), createdAt: new Date("2026-01-01T00:00:00Z"),
+      updatedAt: new Date("2026-01-01T00:00:00Z"),
+    }]);
+    const prior = vi.fn(async () => { throw Error("Standalone native Web must not read a prior turn"); });
+    const reader = createMaterialContextReader({ habits: { findRawByUserId: history },
+      async loadPreferences() { return []; }, readPreviousTurn: prior });
+    state.context.readSource.mockImplementation(reader.readSource);
+    await withNativeRoute(async grant => {
+      const admitted = state.prepareMixed(grant);
+      expect(admitted.original.text).toBe(text);
+      expect(admitted.original.audio?.inline).toEqual(full ? audio : undefined);
+      expect(admitted.original.image?.inline).toEqual(input);
+      expect(admitted.original.operation.mealOperation).toBeNull();
+      const result = await acquireMaterialTurn(admitted.original, account.user.id,
+        state.mixedDependencies(admitted, mixedReport(admitted, text, full ? narrated : undefined), full ? narrated : undefined));
+      expect(result.status).toBe("prepared");
+      expect(result.acquisition).toEqual({ capability: "MEAL_VISION", attempted: true });
+      expect(result.imagePreparation).toMatchObject({ status: "normalized",
+        originalSha256: digestOriginalMaterialTurn(admitted.original) });
+      if (full) {
+        expect(result.transcription).toMatchObject({ status: "transcribed", attempted: true,
+          originalSha256: digestOriginalMaterialTurn(admitted.original), transcriptSha256: createHash("sha256").update(narrated).digest("hex") });
+      } else expect(result.transcription).toBeUndefined();
+      const sources = result.sourceContext.sources;
+      expect(sources.map(source => [source.origin, source.rawText])).toEqual(full ?
+        [["text", text], ["transcription", narrated], ["vision", null]] :
+        [["text", text], ["vision", null]]);
+      expect(new Set(sources.map(source => source.sourceRef)).size).toBe(sources.length);
+      expect(result.sourceContext.associations).toEqual([]);
+      expect(result.sourceContext.independence).toEqual([]);
+      expect(result.observations).toHaveLength(sources.length);
+      expect(result.observations.map(row => row.surfaceSpan)).toEqual([
+        { sourceRef: sources[0].sourceRef, span: { start: 0, end: text.length }, region: null },
+        ...(full ? [{ sourceRef: sources[1].sourceRef, span: { start: 0, end: narrated.length }, region: null }] : []),
+        { sourceRef: sources.at(-1)!.sourceRef, span: null, region: imageRegion },
+      ]);
+      expect(result.observations[0].quantityHints).toMatchObject({ value: 120, unit: "g" });
+      expect(result.observations[0].evidence).toContainEqual(expect.objectContaining({
+        field: "quantity.value", origin: "text", value: 120, verified: false }));
+      if (full) {
+        expect(result.observations[1].quantityHints).toMatchObject({ value: 40, unit: "g" });
+        expect(result.observations[1].evidence).toContainEqual(expect.objectContaining({
+          field: "quantity.value", origin: "transcription", value: 40, verified: false, confidence: null }));
+      }
+      expect(result.observations.at(-1)!.evidence[0]).toMatchObject({ origin: "vision", verified: false });
+      expect(parseFoodMultisourceMaterialObservationBatch(result.observations, result.sourceContext).ok).toBe(true);
+      expect(result.decisions).toHaveLength(sources.length);
+      expect(result.decisions.flatMap(item => item.observationIds).sort()).toEqual(result.observations.map(item => item.observationId).sort());
+      for (const decision of result.decisions) expect(decision).toMatchObject({ materialState: "held",
+        nutrition: { consumed: null }, quantity: { grams: null } });
+      const request = state.transports[0].observedRequests();
+      expect(request).toHaveLength(1);
+      const content = (request[0].request.input as { content: { type: string; text?: string; image_url?: string }[] }[])[0].content;
+      const provided = JSON.parse(content[0].text!);
+      expect(provided.sources.map((row: { sourceRef: string; origin: string; rawText: string }) => [row.sourceRef, row.origin, row.rawText]))
+        .toEqual(sources.filter(source => source.origin !== "vision").map(source => [source.sourceRef, source.origin, source.rawText]));
+      expect(provided.mealOperation).toBeNull();
+      expect(provided.contextSources.recentHistory).toMatchObject({ status: "available", sourceRef: "habit:701" });
+      expect(provided.contextSources.previousMessage).toMatchObject({ status: "not_applicable", sourceRef: null });
+      expect(provided.contextGuidance).toContainEqual({ source: "recentHistory", sourceRef: "habit:701",
+        content: habit + " | frequência: 7" });
+      expect(result.observations.flatMap(row => row.evidence).some(item => item.value === habit)).toBe(false);
+      expect(history).toHaveBeenCalledTimes(1);
+      expect(history).toHaveBeenCalledWith(account.user.id);
+      expect(prior).not.toHaveBeenCalled();
+      expect(content.filter(part => part.type === "input_image")).toHaveLength(1);
+      expect(provided.occurredAtUtc).toBe(admitted.original.occurredAtUtc);
+      expect(provided.timeZone).toBe(admitted.original.operation.effectiveTimeZone);
+      expect(state.context.readSource.mock.calls.every(([, scope]) =>
+        scope.ownerUserId === account.user.id && scope.turnRef === admitted.original.operation.turnRef)).toBe(true);
+      expect(state.context.readSource.mock.calls.length).toBeGreaterThan(0);
+      await expect(acquireMaterialTurn(admitted.original, account.user.id,
+        state.mixedDependencies(admitted, empty, full ? narrated : undefined))).rejects.toThrow();
+      return { status: result.status };
+    }, async request => {
+      const response = await request({ text, image: input, ...(full ? { audio } : {}) }, account.token);
+      expect(response.status).toBe(200);
+      expect(response.body.result.data.json.status).toBe("prepared");
+    });
+    expect(state.transports.flatMap(value => value.observedRequests())).toHaveLength(1);
+    expect(state.transports.flatMap(value => value.observedAudioRequests())).toHaveLength(full ? 1 : 0);
+    expect(state.transports[0].observedProvisionalCalls()).toBe(0);
+    expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+    expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+    expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+  });
+
+  it.each(["invalid-audio", "empty-transcript", "invalid-image", "empty-vision"] as const)(
+    "%s preserves all admitted origins and stops without a decision or fallback", async mode => {
+      const account = await syntheticUser("mixed-failure-" + mode), state = fixture();
+      const { input } = await imageFixture();
+      const submittedAudio = mode === "invalid-audio" ? { ...audio, base64: "%%" } : audio;
+      const submittedImage = mode === "invalid-image" ? { ...input, base64: "%%" } : input;
+      await withNativeRoute(async grant => {
+        const admitted = state.prepareMixed(grant);
+        const result = await acquireMaterialTurn(admitted.original, account.user.id,
+          state.mixedDependencies(admitted, empty, mode === "empty-transcript" ? "" : narrated));
+        expect(result.status).toBe(mode === "empty-transcript" ? "source_unavailable" :
+          mode === "empty-vision" ? "empty_acquisition" : "invalid_acquisition");
+        expect(result.acquisition).toEqual(mode === "empty-vision" ?
+          { capability: "MEAL_VISION", attempted: true } : { capability: null, attempted: false });
+        const sources = result.sourceContext.sources;
+        expect(sources.map(source => source.origin)).toEqual(["text", "transcription", "vision"]);
+        expect(sources[0]).toMatchObject({ rawText: text, status: "available" });
+        expect(sources[1]).toMatchObject(mode === "invalid-audio" || mode === "empty-transcript" ?
+          { rawText: null, status: "unavailable" } : { rawText: narrated, status: "available" });
+        expect(sources[2]).toMatchObject({ rawText: null, status: "unavailable" });
+        expect(result.observations.map(row => row.surfaceSpan.sourceRef)).toEqual(sources.map(source => source.sourceRef));
+        expect(result.observations).toHaveLength(3);
+        if (mode !== "empty-vision") for (const row of result.observations)
+          expect(row).toMatchObject({ identityHints: { foodName: null }, quantityHints: { value: null, unit: null },
+            unresolvedReason: "unknown_surface", materialClaims: [], evidence: [] });
+        expect(parseFoodMultisourceMaterialObservationBatch(result.observations, result.sourceContext).ok).toBe(true);
+        expect(result.decisions).toEqual([]);
+        return { status: result.status };
+      }, async request => {
+        expect((await request({ text, audio: submittedAudio, image: submittedImage }, account.token)).status).toBe(200);
+      });
+      expect(state.transports[0].observedAudioRequests()).toHaveLength(mode === "invalid-audio" ? 0 : 1);
+      expect(state.transports[0].observedRequests()).toHaveLength(mode === "empty-vision" ? 1 : 0);
+      expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+      expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+      expect(state.transports[0].observedProvisionalCalls()).toBe(0);
+    },
+  );
+
+  it("native caption with a bare spoon stops before MEAL_VISION even with authenticated valid image", async () => {
+    const account = await syntheticUser("caption-spoon"), state = fixture();
+    const { input } = await imageFixture(), raw = "uma colher de arroz";
+    await withNativeRoute(async grant => {
+      const admitted = state.prepareMixed(grant);
+      const result = await acquireMaterialTurn(admitted.original, account.user.id, state.mixedDependencies(admitted, mixedReport(admitted, raw)));
+      expect(result.status).toBe("quantity_clarification");
+      expect(result.acquisition).toEqual({ capability: null, attempted: false });
+      expect(result.imagePreparation?.status).toBe("normalized");
+      expect(result.sourceContext.sources.map(source => [source.origin, source.rawText])).toEqual([["text", raw], ["vision", null]]);
+      expect(result.observations).toHaveLength(2);
+      expect(isUnqualifiedSpoonUnit(result.observations[0].quantityHints.unit)).toBe(true);
+      expect(result.decisions).toEqual([]);
+      expect(parseFoodMultisourceMaterialObservationBatch(result.observations, result.sourceContext).ok).toBe(true);
+      return { status: result.status };
+    }, async request => {
+      expect((await request({ text: raw, image: input }, account.token)).status).toBe(200);
+    });
+    expect(state.transports[0].observedRequests()).toHaveLength(0);
+    expect(state.transports[0].observedAudioRequests()).toHaveLength(0);
+    expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+    expect(state.transports[0].observedProvisionalCalls()).toBe(0);
+  });
+
+  it("native caption preserves the incompatible S2 sibling and withheld constituent without validating the R5 batch", async () => {
+    const account = await syntheticUser("caption-s2-hold"), state = fixture();
+    const { input } = await imageFixture(), expected = pairs[0], raw = expected.positive;
+    await withNativeRoute(async grant => {
+      const admitted = state.prepareMixed(grant);
+      const result = await acquireMaterialTurn(admitted.original, account.user.id, {
+        ...state.mixedDependencies(admitted, empty), lexicon: { async load() { return roles; } },
+      });
+      expect(result.status).toBe("invalid_acquisition");
+      expect(result.acquisition).toEqual({ capability: null, attempted: false });
+      expect(result.sourceContext.sources.map(source => [source.origin, source.rawText])).toEqual([["text", raw], ["vision", null]]);
+      const [withheld, sibling, imagePending] = result.observations;
+      expect(result.observations).toHaveLength(3);
+      expect(withheld.surfaceSpan.span).toEqual({ start: expected.owner[0], end: expected.ingredient[1] });
+      expect(withheld).toMatchObject({ unresolvedReason: "unknown_surface", identityHints: { foodName: null },
+        materialClaims: [], evidence: [] });
+      expect(sibling.surfaceSpan.span).toEqual({ start: expected.sibling[0], end: expected.sibling[1] });
+      expect(sibling.evidence.some(item => item.origin === "catalog" && item.field === "identity.foodName")).toBe(true);
+      expect(sibling.alternatives.some(item => item.evidenceIds.length === 0)).toBe(true);
+      expect(imagePending.surfaceSpan).toMatchObject({ sourceRef: result.sourceContext.sources[1].sourceRef, span: null, region: null });
+      expect(parseFoodMultisourceMaterialObservationBatch(result.observations, result.sourceContext).ok).toBe(false);
+      expect(result.decisions).toEqual([]);
+      return { status: result.status };
+    }, async request => {
+      expect((await request({ text: raw, image: input }, account.token)).status).toBe(200);
+    });
+    expect(state.transports[0].observedRequests()).toHaveLength(0);
+    expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+    expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+    expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+    expect(state.transports[0].observedProvisionalCalls()).toBe(0);
+  });
+
+  it.each(["text", "audio", "image", "drop-source", "caller-transcript", "caller-normalization", "owner", "scope", "reader"] as const)(
+    "denies changed mixed %s before any context or provider", async mode => {
+      const account = await syntheticUser("mixed-tamper-" + mode), state = fixture();
+      const { input } = await imageFixture();
+      await withNativeRoute(async grant => {
+        const admitted = state.prepareMixed(grant);
+        const original = structuredClone(admitted.original);
+        const originalAudio = original.audio, originalImage = original.image;
+        if (!originalAudio?.inline || !originalImage?.inline) throw Error("missing admitted sources");
+        const deps = state.mixedDependencies(admitted, empty, narrated);
+        if (mode === "text") original.text = narrated;
+        if (mode === "audio") originalAudio.inline.base64 = "ZmFrZQ==";
+        if (mode === "image") originalImage.inline.base64 = "ZmFrZQ==";
+        if (mode === "drop-source") delete original.image;
+        if (mode === "caller-transcript") originalAudio.transcript = narrated;
+        if (mode === "caller-normalization") originalImage.analysisDataUrl = "data:image/png;base64," + input.base64;
+        if (mode === "scope") original.operation.turnRef = "forged-turn";
+        if (mode === "reader") deps.sourceReader = { readOriginalTurn: admitted.sourceReader.readOriginalTurn };
+        await expect(acquireMaterialTurn(original, mode === "owner" ? account.user.id + 1 : account.user.id, deps)).rejects.toThrow();
+        return { status: "blocked" };
+      }, async request => {
+        expect((await request({ text, audio, image: input }, account.token)).body.result.data.json.status).toBe("blocked");
+      });
+      state.noAcquisition();
+    },
+  );
+
+  it("a mixed grant cannot be consumed via a singular adapter; unsupported combinations stay refused", async () => {
+    const account = await syntheticUser("mixed-modality"), state = fixture();
+    const { input } = await imageFixture();
+    await withNativeRoute(async grant => {
+      expect(() => state.prepareImage(grant)).toThrow();
+      expect(() => state.prepareMixed(grant)).toThrow();
+      return { status: "blocked" };
+    }, async request => {
+      expect((await request({ audio, image: input }, account.token)).status).toBeGreaterThanOrEqual(400);
+      expect((await request({ text, audio }, account.token)).status).toBeGreaterThanOrEqual(400);
+      expect((await request({ text, audio, image: input })).status).toBeGreaterThanOrEqual(400);
+      expect((await request({ text, audio, image: input }, account.token)).body.result.data.json.status).toBe("blocked");
+    });
     state.noAcquisition();
   });
 });
