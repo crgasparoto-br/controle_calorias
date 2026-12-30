@@ -1,14 +1,12 @@
 /** Inactive WhatsApp textual admission. No public route, secret/config lookup,
- * V1, media retrieval or mutation. Exact signed bytes are required before
+ * V1 or media retrieval. Exact signed bytes are required before
  * repository reads, which establish current owner and persisted turn scope.
  * Supplies only the original-source and context ports; execution remains in
  * the canonical acquisition module. */
-import { createHash, createHmac, timingSafeEqual } from "node:crypto";
-import { TextDecoder } from "node:util";
-import { z } from "zod";
-import { extractIndexedWhatsAppWebhookMessages } from "../whatsapp/webhookEnvelope";
+import { createHash } from "node:crypto";
+import { bindVerifiedSourceReader, consumeVerifiedSourceBinding, invalidateVerifiedInboundOrigin, verifySignedWhatsAppText, type SignedTextIngressInput } from "../whatsapp/verifiedTextIngress";
 import type { WhatsAppMaterialConnectionRepository } from "../../repositories/whatsappRepository";
-import type { WhatsAppMaterialSourceRepository, WhatsAppConversationMessageRecord } from "../../repositories/whatsappConversationRepository";
+import type { WhatsAppMaterialSourceRepository, WhatsAppVerifiedMaterialSourceRepository, WhatsAppConversationMessageRecord } from "../../repositories/whatsappConversationRepository";
 import { digestOriginalMaterialTurn, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
 import type { MaterialContextReader } from "./materialAcquisitionContext";
 import { FOOD_CONTRACT_LIMITS, FOOD_OPERATION_ENVELOPE_SCHEMA_VERSION } from "./contracts";
@@ -25,17 +23,14 @@ type Dependencies = {
   expectedChannelId: string;
   policy: Policy;
 };
-type Input = { rawBody: Uint8Array; signature: string | null; messageId: string };
-type Result = AdmittedMaterialTurn |
-  { status: "blocked"; reason: "invalid_ingress" | "media_authority_unavailable" | "connection_unavailable" |
-    "turn_unavailable" | "turn_conflict" | "already_processed" };
-// Deliberately narrow text-only wire shape: undeclared media, quote/context,
-// interactive operations or format changes may not be silently dropped.
-const plainTextMessage = z.strictObject({
-  id: z.string(), from: z.string(), timestamp: z.string(), type: z.literal("text"),
-  text: z.strictObject({ body: z.string() }),
-});
-const fail = (reason: Extract<Result, { status: "blocked" }>["reason"]): Result => ({ status: "blocked", reason });
+type Input = SignedTextIngressInput;
+type Blocked = { status: "blocked"; reason: "invalid_ingress" | "media_authority_unavailable" | "connection_unavailable" |
+    "turn_unavailable" | "turn_conflict" | "already_processed" | "claim_unavailable" | "claim_inflight" };
+type Result = AdmittedMaterialTurn | Blocked;
+type NativeLifecycle = Pick<typeof import("../whatsapp/messageLifecycle"),
+  "beginVerifiedInboundMessage" | "claimVerifiedMessageForProcessingState" |
+  "ensureVerifiedMessageProcessingOwnership" | "releaseVerifiedMessageForRetry">;
+const fail = (reason: Blocked["reason"]): Blocked => ({ status: "blocked", reason });
 function safeId(value: unknown, limit = 128): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= limit &&
     value.trim() === value && !/[\x00-\x1f\x7f]/u.test(value);
@@ -43,19 +38,6 @@ function safeId(value: unknown, limit = 128): value is string {
 function positive(value: number) { return Number.isSafeInteger(value) && value > 0; }
 function opaque(purpose: string, ...parts: unknown[]) {
   return "wa-material:" + createHash("sha256").update(JSON.stringify([purpose, ...parts])).digest("hex");
-}
-function verifiedPayload(raw: Uint8Array, signature: string | null, key: Uint8Array) {
-  if (!(raw instanceof Uint8Array) || raw.byteLength < 1 || raw.byteLength > 1_000_000 ||
-    !(key instanceof Uint8Array) || key.byteLength < 32 || key.byteLength > 128 ||
-    typeof signature !== "string" || !/^sha256=[a-f0-9]{64}$/u.test(signature)) return null;
-  const bytes = Buffer.from(raw), signingKey = Buffer.from(key);
-  const digest = createHmac("sha256", signingKey).update(bytes).digest();
-  if (!timingSafeEqual(digest, Buffer.from(signature.slice(7), "hex"))) return null;
-  try {
-    // Snapshot verified bytes; reject invalid UTF-8 (including a BOM).
-    const decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
-    return JSON.parse(decoded) as unknown;
-  } catch { return null; }
 }
 function textOnlyRow(row: WhatsAppConversationMessageRecord) {
   return row.direction === "inbound" && row.channel === "whatsapp" && row.contentType === "text" &&
@@ -66,73 +48,62 @@ function retainedText(row: WhatsAppConversationMessageRecord, now: number) {
     row.retentionExpiresAt.getTime() > now && typeof row.text === "string" &&
     row.text.trim().length > 0 && row.text.length <= FOOD_CONTRACT_LIMITS.rawText;
 }
+function retainedSanitizedProjection(row: WhatsAppConversationMessageRecord, now: number) {
+  return row.rawTextStored === false && row.text === null && safeId(row.privacyPolicyVersion, 32) &&
+    row.retentionExpiresAt instanceof Date && row.retentionExpiresAt.getTime() > now &&
+    typeof row.sanitizedText === "string" && row.sanitizedText.trim().length > 0;
+}
 function validAt(value: Date, at: number) {
   return value instanceof Date && value.getTime() <= at;
 }
 function exactTime(row: WhatsAppConversationMessageRecord, occurredAt: number) {
   return row.occurredAt instanceof Date && row.occurredAt.getTime() === occurredAt;
 }
-function admittedPrevious(row: WhatsAppConversationMessageRecord, current: WhatsAppConversationMessageRecord, now: number, connectionStart: number, persistenceStart: number) {
+function admittedPrevious(row: WhatsAppConversationMessageRecord, current: WhatsAppConversationMessageRecord, now: number, connectionStart: number, persistenceStart: number, sanitizedProjection = false) {
   return row.userId === current.userId && row.conversationId === current.conversationId &&
     positive(row.id) && row.id < current.id && safeId(row.externalMessageId) && row.externalMessageId !== current.externalMessageId &&
     row.idempotencyKey === `whatsapp:inbound:${row.externalMessageId}` && textOnlyRow(row) && row.occurredAt instanceof Date &&
     row.occurredAt.getTime() >= connectionStart && row.occurredAt.getTime() < current.occurredAt.getTime() &&
-    row.createdAt instanceof Date && row.createdAt.getTime() >= row.occurredAt.getTime() && row.createdAt.getTime() >= persistenceStart && row.createdAt.getTime() <= current.createdAt.getTime() && retainedText(row, now);
+    row.createdAt instanceof Date && row.createdAt.getTime() >= row.occurredAt.getTime() && row.createdAt.getTime() >= persistenceStart && row.createdAt.getTime() <= current.createdAt.getTime() &&
+    (sanitizedProjection ? retainedSanitizedProjection(row, now) : retainedText(row, now));
 }
 
-export async function prepareInactiveWhatsAppText(input: Input, deps: Dependencies): Promise<Result> {
-  const at = deps.now.getTime();
-  const monotonicNow = performance.now.bind(performance);
-  const preparedAt = monotonicNow();
-  const currentAt = () => at + Math.max(0, Math.floor(monotonicNow() - preparedAt));
-  const channel = deps.expectedChannelId, messageId = input.messageId;
-  const payload = verifiedPayload(input.rawBody, input.signature, deps.syntheticSigningKey);
-  if (!payload || !safeId(channel) || !safeId(messageId) || !Number.isFinite(at)) return fail("invalid_ingress");
-  const envelope = payload as { object?: unknown; entry?: Array<{ changes?: Array<{ field?: unknown; value?: { messages?: unknown[] } }> }> };
-  if (envelope.object !== "whatsapp_business_account" || !Array.isArray(envelope.entry)) return fail("invalid_ingress");
-  const indexed = extractIndexedWhatsAppWebhookMessages(payload);
-  const selected = indexed.filter(item => item.message.id === messageId);
-  // Duplicate provider ids anywhere in the actual hierarchy are ambiguous.
-  if (selected.length !== 1) return fail("invalid_ingress");
-  const message = selected[0].message;
-  const change = envelope.entry[message.entryIndex]?.changes?.[message.changeIndex];
-  if (change?.field !== "messages")
-    return fail("invalid_ingress");
-  if (message.channelPhoneNumberId !== channel || typeof message.from !== "string" ||
-      !/^[1-9][0-9]{9,15}$/u.test(message.from) ||
-      typeof message.timestamp !== "string" || !/^[1-9][0-9]{9}$/u.test(message.timestamp))
-    return fail("invalid_ingress");
-  const phone = message.from, occurredAt = Number(message.timestamp) * 1000;
-  if (occurredAt > at) return fail("invalid_ingress");
-  const rawMessage = change.value?.messages?.[message.messageIndex];
-  const parsed = plainTextMessage.safeParse(rawMessage);
-  if (!parsed.success) return fail("media_authority_unavailable");
-  const text = parsed.data.text.body;
-  if (typeof text !== "string" || !text.trim() || text.length > FOOD_CONTRACT_LIMITS.rawText ||
-      Buffer.from(text, "utf8").toString("utf8") !== text)
-    return fail("invalid_ingress");
-
-  // Pin all operation policy and read functions before crossing awaits.
+async function verifyInactiveWhatsAppIngress(input: Input, deps: Dependencies) {
+  // Pin policy and all trusted references before the signed verification awaits.
   const { effectiveTimeZone, revisions } = structuredClone(deps.policy);
   const findConnections = deps.connections.findMaterialActiveConnections.bind(deps.connections);
   const findOriginal = deps.messages.findMaterialSource.bind(deps.messages);
   const findPrevious = deps.messages.findMaterialPreviousMessages.bind(deps.messages);
   const readContext = deps.contextReader.readSource.bind(deps.contextReader);
-  let active: Awaited<ReturnType<WhatsAppMaterialConnectionRepository["findMaterialActiveConnections"]>>;
-  try { active = structuredClone(await findConnections(phone)); }
-  catch { return fail("connection_unavailable"); }
-  // Legacy phone normalization may produce aliases but cannot establish
-  // independent ownership. Require one active, exact registered number.
-  if (!active || active.length !== 1 || !active[0] || active[0].phoneNumber !== phone ||
-      active[0].status !== "active" || !positive(active[0].userId) || !positive(active[0].id) ||
-      !validAt(active[0].createdAt, occurredAt) || !validAt(active[0].updatedAt, occurredAt))
-    return fail("connection_unavailable");
-  const ownerUserId = active[0].userId, connectionId = active[0].id;
+  const verified = await verifySignedWhatsAppText(input, {
+    now: new Date(deps.now.getTime()), expectedChannelId: deps.expectedChannelId, syntheticSigningKey: deps.syntheticSigningKey,
+    maximumTextLength: FOOD_CONTRACT_LIMITS.rawText, findConnections,
+  });
+  if (verified.status === "blocked") return verified;
+  return { status: "verified" as const, snapshot: Object.freeze({ ...verified.snapshot,
+    effectiveTimeZone, revisions, findConnections, findOriginal, findPrevious, readContext }) };
+}
+type VerifiedIngress = Extract<Awaited<ReturnType<typeof verifyInactiveWhatsAppIngress>>, { status: "verified" }>["snapshot"];
+type ClaimedOrigin = {
+  messageId: number; conversationId: number; ensure: () => Promise<unknown>;
+  findOriginal: WhatsAppMaterialSourceRepository["findMaterialSource"];
+  findPrevious: WhatsAppMaterialSourceRepository["findMaterialPreviousMessages"];
+};
+
+async function prepareVerifiedWhatsAppText(verified: VerifiedIngress, at: number, claim?: ClaimedOrigin): Promise<Result> {
+  const { currentAt, channel, messageId, phone, occurredAt, text, active, ownerUserId, connectionId,
+    effectiveTimeZone, revisions, findConnections, readContext } = verified;
+  const findOriginal = claim?.findOriginal ?? verified.findOriginal;
+  const findPrevious = claim?.findPrevious ?? verified.findPrevious;
+  // The new lane holds the original only in the signed in-memory authority.
+  // Its durable readback is a sanitized projection, never reconstructed raw.
+  const retained = claim ? retainedSanitizedProjection : retainedText;
   let record: Awaited<ReturnType<WhatsAppMaterialSourceRepository["findMaterialSource"]>>;
   try { record = structuredClone(await findOriginal({ ownerUserId, externalMessageId: messageId, phoneNumber: phone, at: new Date(at) })); }
   catch { return fail("turn_unavailable"); }
   if (!record || !record.message || !record.conversation) return fail("turn_unavailable");
   const { message: current, conversation } = record;
+  if (claim && (claim.messageId !== current.id || claim.conversationId !== conversation.id)) return fail("turn_conflict");
   if (conversation.userId !== ownerUserId || conversation.phoneNumber !== phone ||
       conversation.status !== "active" || conversation.endedAt !== null ||
       conversation.whatsappConnectionId !== connectionId ||
@@ -143,8 +114,8 @@ export async function prepareInactiveWhatsAppText(input: Input, deps: Dependenci
       !validAt(conversation.startedAt, current.createdAt.getTime()) || !validAt(conversation.createdAt, current.createdAt.getTime()) ||
       !validAt(conversation.lastActivityAt, at) || current.createdAt.getTime() < occurredAt) return fail("turn_conflict");
   if (current.processedAt !== null) return fail("already_processed");
-  if (!retainedText(current, at)) return fail("turn_unavailable");
-  if (current.text !== text) return fail("turn_conflict");
+  if (!retained(current, at)) return fail("turn_unavailable");
+  if ((claim ? current.sanitizedText : current.text) !== text) return fail("turn_conflict");
 
   // Provider event time and persistence time are different clocks. A first
   // provider message can precede creation of the conversation row.
@@ -156,12 +127,14 @@ export async function prepareInactiveWhatsAppText(input: Input, deps: Dependenci
   let checkedAt = at;
   let consumed = false, sourceAdmitted = false;
   async function unchangedAuthority() {
+    if (claim) await claim.ensure();
     const checkAt = currentAt();
     const repeatedRecord = structuredClone(await findOriginal({ ownerUserId, externalMessageId: messageId,
       phoneNumber: phone, at: new Date(checkAt) }));
     if (!repeatedRecord || JSON.stringify(repeatedRecord) !== JSON.stringify(record) ||
-        !retainedText(repeatedRecord.message, checkAt)) return false;
+        !retained(repeatedRecord.message, checkAt)) return false;
     const repeatedActive = structuredClone(await findConnections(phone));
+    if (claim) await claim.ensure();
     return repeatedActive !== null && JSON.stringify(repeatedActive) === JSON.stringify(active);
   }
   const conversationRef = opaque("conversation", ownerUserId, channel, conversation.id),
@@ -184,17 +157,18 @@ export async function prepareInactiveWhatsAppText(input: Input, deps: Dependenci
       if (!sourceAdmitted || !sameScope(scope) || readAt.getTime() !== at || turnAt.getTime() !== occurredAt ||
           contextReads.has(source)) return { entries: null };
       contextReads.add(source);
+      if (claim) await claim.ensure();
       if (source !== "previousMessage") return readContext(source, { ...scope }, readAt, turnAt);
       const previous = priorRows;
       if (!Array.isArray(previous) || previous.length > 8) return { entries: null };
-      const admitted = previous.filter(row => admittedPrevious(row, current, checkedAt, connectionStart, persistenceStart));
+      const admitted = previous.filter(row => admittedPrevious(row, current, checkedAt, connectionStart, persistenceStart, Boolean(claim)));
       if (new Set(admitted.map(row => row.id)).size !== admitted.length ||
           new Set(admitted.map(row => row.externalMessageId)).size !== admitted.length) return { entries: null };
       return { entries: admitted.map(row => ({
         ownerUserId, conversationRef, turnRef: opaque("prior-turn", ownerUserId, channel, conversation.id, row.id),
-        sourceRef: opaque("prior-source", ownerUserId, channel, conversation.id, row.id),
+        sourceRef: opaque(claim ? "prior-sanitized-projection" : "prior-source", ownerUserId, channel, conversation.id, row.id),
         occurredAt: row.occurredAt.getTime(), expiresAt: row.retentionExpiresAt!.getTime(),
-        content: row.text!,
+        content: claim ? "[contexto sanitizado] " + row.sanitizedText! : row.text!,
       })) };
     },
   });
@@ -216,16 +190,85 @@ export async function prepareInactiveWhatsAppText(input: Input, deps: Dependenci
         } catch { priorRows = null; }
         if (!await unchangedAuthority()) { priorRows = null; return null; }
         checkedAt = currentAt();
-        if (!retainedText(current, checkedAt)) { priorRows = null; return null; }
+        if (!retained(current, checkedAt)) { priorRows = null; return null; }
         sourceAdmitted = true;
         return { original: structuredClone(original), sha256: digest };
       } catch { priorRows = null; return null; }
     },
   });
+  if (claim && !bindVerifiedSourceReader(verified.grant, sourceReader)) return fail("claim_unavailable");
   return Object.freeze({ status: "admitted", original: structuredClone(original), authenticatedOwnerUserId: ownerUserId,
     // Return a fresh Date; mutating a previously returned instance cannot
     // change this grant. Canonical execution must submit this pinned instant.
     get now() { return new Date(at); },
     contextReader, sourceReader,
   });
+}
+
+/** Read-only lane retained: no origin creation or claim occurs here. */
+export async function prepareInactiveWhatsAppText(input: Input, deps: Dependencies): Promise<Result> {
+  const verified = await verifyInactiveWhatsAppIngress(input, deps);
+  if (verified.status === "blocked") return verified;
+  return prepareVerifiedWhatsAppText(verified.snapshot, verified.snapshot.at);
+}
+
+/** Inactive native lifecycle composition. A signed, verified text event may
+ * create its source row through the existing lifecycle, acquire the existing
+ * persistent ownership fence and release the dry-run claim. The caller invokes
+ * the canonical acquireMaterialTurn inside that scope; this module does not
+ * create an executor, mark processed, persist meals or send replies.
+ */
+export async function withInactiveVerifiedWhatsAppText<T>(
+  input: Input, deps: Dependencies & { messages: WhatsAppMaterialSourceRepository & WhatsAppVerifiedMaterialSourceRepository }, lifecycle: NativeLifecycle,
+  consume: (source: AdmittedMaterialTurn) => Promise<T>,
+): Promise<Blocked | { status: "diagnostic"; result: T }> {
+  const begin = lifecycle.beginVerifiedInboundMessage.bind(lifecycle);
+  const claim = lifecycle.claimVerifiedMessageForProcessingState.bind(lifecycle);
+  const ensure = lifecycle.ensureVerifiedMessageProcessingOwnership.bind(lifecycle);
+  const release = lifecycle.releaseVerifiedMessageForRetry.bind(lifecycle);
+  const verifiedRead = deps.messages.findVerifiedMaterialSource.bind(deps.messages);
+  const verifiedPrevious = deps.messages.findVerifiedMaterialPreviousMessages.bind(deps.messages);
+  const verified = await verifyInactiveWhatsAppIngress(input, deps);
+  if (verified.status === "blocked") return verified;
+  const source = verified.snapshot;
+  try {
+    let handle: Awaited<ReturnType<NativeLifecycle["beginVerifiedInboundMessage"]>>;
+    try { handle = await begin(source.grant); }
+    catch { return fail("turn_unavailable"); }
+    if (!handle || !positive(handle.messageId) || !positive(handle.conversationId)) return fail("turn_unavailable");
+    let decision: Awaited<ReturnType<NativeLifecycle["claimVerifiedMessageForProcessingState"]>>;
+    try { decision = await claim(handle, new Date(source.currentAt())); }
+    catch { return fail("claim_unavailable"); }
+    if (decision === "inflight") return fail("claim_inflight");
+    if (decision === "processed") return fail("already_processed");
+    if (decision !== "claimed" && decision !== "recovered") return fail("claim_unavailable");
+
+    let outcome: Blocked | { status: "diagnostic"; result: T };
+    const claimed: ClaimedOrigin = Object.freeze({
+      messageId: handle.messageId, conversationId: handle.conversationId, ensure: () => ensure(handle),
+      findOriginal: (query: Parameters<ClaimedOrigin["findOriginal"]>[0]) =>
+        verifiedRead({ ...query, messageId: handle!.messageId, connectionId: source.connectionId,
+          signedText: source.text, occurredAtMs: source.occurredAt }),
+      findPrevious: (query: Parameters<ClaimedOrigin["findPrevious"]>[0]) =>
+        verifiedPrevious({ ...query, connectionId: source.connectionId, phoneNumber: source.phone }),
+    });
+    try {
+      await claimed.ensure();
+      if (!consumeVerifiedSourceBinding(source.grant, { messageId: handle.messageId, conversationId: handle.conversationId,
+        ownerUserId: source.ownerUserId, connectionId: source.connectionId })) throw new Error("verified-source-binding-unavailable");
+      // The signed event clock is unchanged. The new source row was actually
+      // persisted later, so use the current monotonic operation observation.
+      const admission = await prepareVerifiedWhatsAppText(source, source.currentAt(), claimed);
+      if (admission.status === "blocked") outcome = admission;
+      else {
+        const result = await consume(admission);
+        await claimed.ensure();
+        outcome = { status: "diagnostic", result };
+      }
+    } catch { outcome = fail("claim_unavailable"); }
+    try {
+      if (!await release(handle, new Date(source.currentAt()))) return fail("claim_unavailable");
+    } catch { return fail("claim_unavailable"); }
+    return outcome;
+  } finally { invalidateVerifiedInboundOrigin(source.grant); }
 }

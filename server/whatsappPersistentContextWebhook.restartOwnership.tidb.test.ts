@@ -1471,3 +1471,223 @@ describeTidb(
     }, 20_000);
   }
 );
+
+// Existing disposable TiDB gate only. No live credentials, provider, or
+// route activation; these tests use signed synthetic data and the native DB
+// transaction, private grant, persistent ownership and canonical C2.
+describeTidb("R5 inactive verified textual origin and native lease", () => {
+  it("persists only the official projection, retains exact scope and fences concurrent/recovered dry runs", async () => {
+    const sql = await mysql.createConnection(process.env.DATABASE_URL!);
+    const userIds: number[] = [];
+    const key = Buffer.alloc(32, 53);
+    const channel = "synthetic-r5-tidb-channel";
+    const { createHmac } = await import("node:crypto");
+    const { getWhatsAppPhoneNumberVariants } = await import("./dbImplementation");
+    const { createDrizzleWhatsAppRepository } = await import("./repositories/whatsappRepository");
+    const { withInactiveVerifiedWhatsAppText } = await import("./modules/foodIntelligenceV2/materialAcquisitionWhatsApp");
+    const { acquireMaterialTurn } = await import("./modules/foodIntelligenceV2/materialAcquisition");
+    const { createMaterialSyntheticTransport } = await import("./modules/foodIntelligenceV2/materialAcquisitionSyntheticTransport");
+    const lifecycle = await import("./modules/whatsapp/messageLifecycle");
+    // Spy-through observations at the actual DB/claim boundaries only.
+    // Report fixed stage names, enum/boolean outcomes, allowlisted error
+    // identifiers and source line numbers, never SQL, input, IDs or values.
+    const probe: string[] = [];
+    const record = (stage: string, outcome: string) => {
+      if (probe.length < 250) probe.push(stage + ":" + outcome);
+    };
+    const failureCode = (error: unknown) => {
+      const labels: string[] = [];
+      for (let depth = 0; depth < 4 && error && typeof error === "object"; depth++) {
+        const cause = error as { message?: unknown; code?: unknown; errno?: unknown; stack?: unknown; cause?: unknown };
+        if (typeof cause.message === "string" && /^verified-origin-(conflict|connection|duplicate-conflict|duplicate-expired|duplicate-effects|ambiguous-conversation|conversation)$/u.test(cause.message))
+          labels.push(cause.message);
+        if (typeof cause.code === "string" && /^ER_[A-Z0-9_]{1,64}$/u.test(cause.code)) labels.push(cause.code);
+        if (typeof cause.errno === "number" && Number.isSafeInteger(cause.errno)) labels.push("errno=" + cause.errno);
+        if (typeof cause.stack === "string") {
+          const locations = [...cause.stack.matchAll(/\b(whatsappConversationRepository|whatsappProcessingClaimRepository|messageLifecycle|materialAcquisitionWhatsApp|materialAcquisition)\.ts:(\d+):(\d+)/gu)];
+          labels.push(...locations.slice(0, 6).map(match => match[1] + ":" + match[2] + ":" + match[3]));
+        }
+        error = cause.cause;
+      }
+      return labels.join(",") || "unclassified";
+    };
+    const observe = <A extends unknown[], R>(stage: string, call: (...args: A) => Promise<R>, classify: (value: R) => string) =>
+      async (...args: A): Promise<R> => {
+        try {
+          const value = await call(...args);
+          record(stage, classify(value));
+          return value;
+        } catch (error) { record(stage, failureCode(error)); throw error; }
+      };
+    const repositories = { getDb, onWarning: (_scope: string, error: unknown) => record("db-warning", failureCode(error)),
+      phoneVariants: getWhatsAppPhoneNumberVariants };
+    const actualMessages = createDrizzleWhatsAppConversationRepository(repositories);
+    const actualConnections = createDrizzleWhatsAppRepository(repositories);
+    const actualClaims = createDrizzleWhatsAppProcessingClaimRepository(repositories);
+    const messages = { ...actualMessages,
+      beginVerifiedInboundMessage: observe("begin", actualMessages.beginVerifiedInboundMessage, value => value ? "persisted" : "unavailable"),
+      findVerifiedMaterialSource: observe("current", actualMessages.findVerifiedMaterialSource, value => value ? "present" : "unavailable"),
+      findVerifiedMaterialPreviousMessages: observe("prior", actualMessages.findVerifiedMaterialPreviousMessages,
+        value => value === null ? "unavailable" : value.length ? "nonempty" : "empty"),
+    };
+    const connections = { ...actualConnections,
+      findMaterialActiveConnections: observe("connection", actualConnections.findMaterialActiveConnections,
+        value => value === null ? "unavailable" : value.length === 1 ? "unique" : value.length === 0 ? "empty" : "ambiguous"),
+    };
+    const nativeClaims = { ...actualClaims,
+      claimUnprocessedMessage: observe("claim", actualClaims.claimUnprocessedMessage!,
+        value => value.state),
+      heartbeatOwnedUnprocessedMessage: observe("heartbeat", actualClaims.heartbeatOwnedUnprocessedMessage!,
+        value => value ? "owned" : "lost"),
+      releaseOwnedUnprocessedMessage: observe("release", actualClaims.releaseOwnedUnprocessedMessage!,
+        value => value ? "released" : "lost"),
+    };
+    const db = await getDb();
+    if (!db) throw Error("synthetic TiDB unavailable");
+    // Call the original transaction with the original receiver; this does
+    // not intercept or change SQL, results, isolation level or rollback.
+    const transactionTarget = db as unknown as { transaction: (...args: any[]) => Promise<any> };
+    const actualTransaction = transactionTarget.transaction.bind(transactionTarget);
+    const transactionSpy = vi.spyOn(transactionTarget, "transaction").mockImplementation(
+      observe("transaction", actualTransaction, () => "committed"));
+    const diagnosticMessage = (result: { status: string; reason?: string }) =>
+      JSON.stringify({ status: result.status, reason: result.reason ?? null, probe });
+    const eventBase = Math.floor(Date.now() / 1000) * 1000 - 4000;
+    const body = "120 g de pera";
+    const dispatches: unknown[][] = [];
+    const legacyBefore = controls.processMealInput.mock.calls.length;
+    const makePayload = (phone: string, id: string, text: string, occurredAtMs: number) => {
+      const rawBody = Buffer.from(JSON.stringify({
+        object: "whatsapp_business_account",
+        entry: [{ changes: [{ field: "messages", value: { metadata: { phone_number_id: channel },
+          messages: [{ id, from: phone, timestamp: String(occurredAtMs / 1000), type: "text", text: { body: text } }] } }] }],
+      }));
+      return { rawBody, signature: "sha256=" + createHmac("sha256", key).update(rawBody).digest("hex"), messageId: id };
+    };
+    const run = async (input: ReturnType<typeof makePayload>, token: string, beforeExecution?: () => Promise<void>) => {
+      const service = createMessageLifecycleService({ conversationRepository: messages, processingClaimRepository: nativeClaims,
+        processingHeartbeatTimeoutMs: 30_000, processingHeartbeatIntervalMs: 120_000, ownerTokenFactory: () => token });
+      return withMessageLifecycleService(service, () => withInactiveVerifiedWhatsAppText(input, {
+        now: new Date(), expectedChannelId: channel, syntheticSigningKey: key, connections, messages,
+        policy: { effectiveTimeZone: "America/Sao_Paulo",
+          revisions: { code: "synthetic", knowledge: "kb", lexicon: "lex", policy: "policy", resolver: "c2" } },
+        contextReader: { readSource: async () => ({ entries: [] }) },
+      }, lifecycle, async admitted => {
+        record("acquisition", "entered");
+        if (beforeExecution) await beforeExecution();
+        const ref = "acq:" + createHash("sha256").update(JSON.stringify([
+          admitted.authenticatedOwnerUserId, admitted.original.operation.traceId, "text",
+        ])).digest("hex");
+        const transport = createMaterialSyntheticTransport({
+          selectors: { AI_MEAL_TEXT_PROVIDER: "openai", AI_MEAL_TEXT_MODEL: "gpt-4.1-mini" },
+          reports: [JSON.stringify({ textualOccurrences: [{ sourceRef: ref, span: { start: 0, end: body.length } }],
+            ocrBlocks: [], visualObservations: [] })],
+        });
+        try {
+          return await acquireMaterialTurn(admitted.original, admitted.authenticatedOwnerUserId, {
+            sourceReader: admitted.sourceReader, contextReader: admitted.contextReader, now: admitted.now,
+            syntheticTransport: transport.handle, lexicon: { load: async () => [] },
+            knowledge: {
+              readLocal: async () => ({ kind: "match", matchingEvidence: "exact_variant", foodId: 101,
+                variantId: 102, profileId: 103, variantName: "Pera", sourceId: 104, sourceVersion: "source-1",
+                sourceReference: "https://example.org/pera", nutrition: { caloriesKcal: 50, proteinG: 1,
+                  carbG: 12, fatG: 0.2, basisQuantity: 100, basisUnit: "g" },
+                governanceStatus: "verified", portions: [] }),
+              readPendingEvidence: async () => null,
+              stagePendingEvidence: async () => { throw Error("no diagnostic write"); },
+            },
+          });
+        } catch (error) {
+          record("acquisition", failureCode(error));
+          throw error;
+        } finally { dispatches.push(transport.observedRequests()); }
+      }));
+    };
+    const seed = async () => {
+      const fixture = await createPersistedQuestionFixture(sql);
+      userIds.push(fixture.userId);
+      const linkedAt = new Date(eventBase - 60_000);
+      await sql.execute("UPDATE whatsappConnections SET createdAt=?, updatedAt=? WHERE userId=?",
+        [linkedAt, linkedAt, fixture.userId]);
+      return fixture;
+    };
+    const read = async (id: string) => {
+      const [rows] = await sql.execute<RowDataPacket[]>(`
+        SELECT m.*, c.whatsappConnectionId FROM whatsappConversationMessages m
+        JOIN whatsappConversations c ON c.id=m.conversationId WHERE m.externalMessageId=?`, [id]);
+      return rows;
+    };
+    try {
+      const firstOwner = await seed(), foreign = await seed();
+      // Deterministically exercise the actual driver + TIMESTAMP(0)
+      // rounding of an explicit fractional timestamp on the disposable
+      // legacy-null row; no modification to system/session clocks.
+      const legacyAt = new Date(eventBase - 250);
+      const legacyConversation = await messages.createOrGetActiveConversation(firstOwner.userId, null, firstOwner.phoneNumber, legacyAt);
+      expect(legacyConversation?.whatsappConnectionId).toBeNull();
+      expect(legacyConversation?.startedAt.getTime()).toBe(eventBase);
+      const firstId = firstOwner.messageId + ".r5-first", secondId = firstOwner.messageId + ".r5-second";
+      const firstInput = makePayload(firstOwner.phoneNumber, firstId, body, eventBase);
+      const secondInput = makePayload(firstOwner.phoneNumber, secondId, body, eventBase + 1000);
+      const first = await run(firstInput, "native-first");
+      expect(first.status, diagnosticMessage(first)).toBe("diagnostic");
+      if (first.status !== "diagnostic") throw Error("first native source unavailable");
+      expect(first.result.decisions[0].nutrition.consumed?.calories).toBe(60);
+      const stored = await read(firstId);
+      expect(stored).toHaveLength(1);
+      expect(stored[0]).toMatchObject({ userId: firstOwner.userId, rawTextStored: 0, text: null, transcript: null,
+        sanitizedText: body, processedAt: null });
+      expect(stored[0].whatsappConnectionId).toBeGreaterThan(0);
+      expect(stored[0].conversationId).not.toBe(legacyConversation?.id);
+      const second = await run(secondInput, "native-second");
+      expect(second.status, diagnosticMessage(second)).toBe("diagnostic");
+      expect(JSON.stringify(dispatches.at(-1))).toContain("[contexto sanitizado] " + body);
+      expect((await read(secondId))[0].conversationId).toBe(stored[0].conversationId);
+
+      let ready!: () => void, proceed!: () => void;
+      const claimed = new Promise<void>(resolve => { ready = resolve; });
+      const held = new Promise<void>(resolve => { proceed = resolve; });
+      const older = run(secondInput, "native-old", async () => { ready(); await held; });
+      try {
+        await Promise.race([claimed, older.then(() => { throw Error("claim not acquired"); })]);
+        const count = dispatches.flat().length;
+        expect(await run(secondInput, "native-busy")).toMatchObject({ status: "blocked", reason: "claim_inflight" });
+        expect(dispatches.flat().length).toBe(count);
+        const secondRow = (await read(secondId))[0];
+        // Force a stale heartbeat in the isolated fixture, not a clock or
+        // repository mock. The original native owner remains suspended.
+        await sql.execute("UPDATE whatsappMessageProcessingClaims SET heartbeatAt=? WHERE messageId=?",
+          [new Date(Date.now() - 60_000), secondRow.id]);
+        const recovered = await run(secondInput, "native-recovered");
+        expect(recovered.status, diagnosticMessage(recovered)).toBe("diagnostic");
+        expect(dispatches.flat().length).toBe(count + 1);
+      } finally { proceed(); await older; }
+      expect((await older).status).toBe("blocked");
+      expect(dispatches.flat().length).toBe(3);
+      expect(await read(secondId)).toHaveLength(1);
+      const [claims] = await sql.execute<RowDataPacket[]>(
+        "SELECT messageId FROM whatsappMessageProcessingClaims WHERE messageId IN (?,?)",
+        [stored[0].id, (await read(secondId))[0].id]);
+      expect(claims).toHaveLength(0);
+      expect((await read(secondId))[0].processedAt).toBeNull();
+
+      const [before] = await sql.execute<RowDataPacket[]>("SELECT id FROM whatsappConversations WHERE userId=?", [foreign.userId]);
+      expect((await run(makePayload(foreign.phoneNumber, secondId, body, eventBase + 1000), "native-foreign")).status).toBe("blocked");
+      const [after] = await sql.execute<RowDataPacket[]>("SELECT id FROM whatsappConversations WHERE userId=?", [foreign.userId]);
+      expect(after).toEqual(before);
+      expect((await run(makePayload(firstOwner.phoneNumber, secondId, "240 g de pera", eventBase + 1000), "native-altered")).status).toBe("blocked");
+      const redacted = firstOwner.messageId + ".r5-redacted";
+      expect((await run(makePayload(firstOwner.phoneNumber, redacted, "qa@example.invalid", eventBase + 2000), "native-redacted")).status).toBe("blocked");
+      expect(await read(redacted)).toHaveLength(0);
+      expect(dispatches.flat().length).toBe(3);
+      expect((await read(secondId))[0].sanitizedText).toBe(body);
+      const [legacyRows] = await sql.execute<RowDataPacket[]>("SELECT whatsappConnectionId FROM whatsappConversations WHERE id=?", [legacyConversation!.id]);
+      expect(legacyRows[0].whatsappConnectionId).toBeNull();
+      expect(controls.processMealInput.mock.calls.length).toBe(legacyBefore);
+    } finally {
+      transactionSpy.mockRestore();
+      for (const userId of userIds) await sql.execute("DELETE FROM users WHERE id=?", [userId]);
+      await sql.end();
+    }
+  }, 40_000);
+});

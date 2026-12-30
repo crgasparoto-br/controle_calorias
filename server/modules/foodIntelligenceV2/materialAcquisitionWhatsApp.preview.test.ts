@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createHash, createHmac } from "node:crypto";
-import { prepareInactiveWhatsAppText } from "./materialAcquisitionWhatsApp";
+import { prepareInactiveWhatsAppText, withInactiveVerifiedWhatsAppText } from "./materialAcquisitionWhatsApp";
 import { acquireMaterialTurn } from "./materialAcquisition";
 import { getWhatsAppPhoneNumberVariants } from "../../dbImplementation";
 import { createMaterialSyntheticTransport } from "./materialAcquisitionSyntheticTransport";
@@ -9,6 +9,10 @@ import type { WhatsAppConnectionRecord } from "../../repositories/whatsappReposi
 import { createDrizzleWhatsAppRepository } from "../../repositories/whatsappRepository";
 import { createDrizzleWhatsAppConversationRepository } from "../../repositories/whatsappConversationRepository";
 import { whatsappConnections, whatsappConversations, whatsappConversationMessages } from "../../../drizzle/schema";
+import { bindVerifiedInboundOrigin, consumeVerifiedInboundOrigin, type VerifiedInboundOriginGrant } from "../whatsapp/verifiedTextIngress";
+import { sanitizeSampleForLearning } from "../aiLearningPrivacy";
+import { beginVerifiedInboundMessage, claimVerifiedMessageForProcessingState, ensureVerifiedMessageProcessingOwnership,
+  releaseVerifiedMessageForRetry, createMessageLifecycleService, withMessageLifecycleService } from "../whatsapp/messageLifecycle";
 
 type AdmissionDeps = Parameters<typeof prepareInactiveWhatsAppText>[1];
 type ExecutionDeps = Pick<Parameters<typeof acquireMaterialTurn>[2], "lexicon" | "knowledge" | "syntheticTransport" | "skipCommercialNutritionSearch">;
@@ -36,6 +40,7 @@ async function consumePrepared(admission: Extract<Awaited<ReturnType<typeof prep
   return acquireMaterialTurn(admission.original, admission.authenticatedOwnerUserId, {
     lexicon: state.deps.lexicon, knowledge: state.deps.knowledge, syntheticTransport: state.deps.syntheticTransport,
     sourceReader: admission.sourceReader, contextReader: admission.contextReader, now: clock,
+    skipCommercialNutritionSearch: state.deps.skipCommercialNutritionSearch,
   });
 }
 
@@ -83,13 +88,14 @@ const match = {
   nutrition: { caloriesKcal: 50, proteinG: 1, carbG: 12, fatG: 0.2, basisQuantity: 100, basisUnit: "g" },
   governanceStatus: "verified", portions: [],
 } as const;
-function setup(text = bodyText) {
+function setup(text = bodyText, provisionalMiss = false) {
   // External provider fixture from original independent source/operation IDs;
   // no resolver calls to establish expected amount or source span.
   const traceId = "wa-material:" + createHash("sha256")
     .update(JSON.stringify(["trace", 7, channel, 5, 10, messageId])).digest("hex");
   const sourceRef = "acq:" + createHash("sha256").update(JSON.stringify([7, traceId, "text"])).digest("hex");
   const transport = createMaterialSyntheticTransport({
+    provisionalMiss,
     selectors: { AI_MEAL_TEXT_PROVIDER: "openai", AI_MEAL_TEXT_MODEL: "gpt-4.1-mini" },
     reports: [JSON.stringify({ textualOccurrences: [{ sourceRef, span: { start: 0, end: text.length } }],
       ocrBlocks: [], visualObservations: [] })],
@@ -420,5 +426,162 @@ describe("inactive signed WhatsApp textual acquisition", () => {
     expect(await acquireInactiveWhatsAppText(signed(payload([message({ text: { body: " " + bodyText } })])), state.deps))
       .toEqual({ status: "blocked", reason: "turn_conflict" });
     state.noAcquisition();
+  });
+});
+
+const nativeLifecycle = { beginVerifiedInboundMessage, claimVerifiedMessageForProcessingState,
+  ensureVerifiedMessageProcessingOwnership, releaseVerifiedMessageForRetry };
+type NativeLoss = "none" | "context-once" | "lexical" | "after-dispatch" | "local-lookup" | "pending-lookup";
+function nativeFixture(loss: NativeLoss = "none") {
+  const state = setup(bodyText, loss === "pending-lookup");
+  let lost = false, heartbeat = 0;
+  let persisted: WhatsAppConversationMessageRecord | null = null;
+  const repository = {
+    // Only the DB boundary is doubled here; grant consumption/binding and
+    // actual canonical/native ALS claim/fence are exercised.
+    beginVerifiedInboundMessage: vi.fn(async (grant: VerifiedInboundOriginGrant) => {
+      const origin = consumeVerifiedInboundOrigin(grant);
+      if (!origin) return null;
+      const projection = sanitizeSampleForLearning({ kind: "raw_message", purpose: "operation",
+        text: origin.text, origin: "whatsapp-conversation-repository", createdAt: new Date(origin.occurredAtMs).toISOString() });
+      if (projection.text !== origin.text) return null;
+      persisted = row({ rawTextStored: false, text: null, sanitizedText: projection.text,
+        privacyPolicyVersion: projection.metadata.policyVersion, retentionExpiresAt: new Date(projection.metadata.expiresAt!) });
+      const result = { message: persisted, wasNewInsert: true };
+      return bindVerifiedInboundOrigin(grant, result) ? result : null;
+    }),
+    markProcessed: vi.fn(), appendMessage: vi.fn(), linkDomainRecord: vi.fn(), linkResponse: vi.fn(),
+  };
+  const claimState = { token: null as string | null };
+  const claims = {
+    claimStaleUnprocessedMessage: vi.fn(async () => false),
+    claimUnprocessedMessage: vi.fn(async (_id: number, token: string) => {
+      claimState.token = token;
+      return { state: "claimed" as const, ownerToken: token };
+    }),
+    heartbeatOwnedUnprocessedMessage: vi.fn(async (_id: number, token: string) => {
+      heartbeat++;
+      // A single observed loss during the context phase must latch even if
+      // subsequent DB heartbeat calls would again report success.
+      if (loss === "context-once" && heartbeat === 8) return false;
+      if (loss === "after-dispatch" && state.transport.observedRequests().length) lost = true;
+      return !lost && claimState.token === token;
+    }),
+    releaseOwnedUnprocessedMessage: vi.fn(async (_id: number, token: string) => {
+      if (claimState.token !== token) return false;
+      claimState.token = null; return true;
+    }),
+  };
+  const service = createMessageLifecycleService({ conversationRepository: repository as never,
+    processingClaimRepository: claims, ownerTokenFactory: () => "native-dry-run" });
+  const prior = row({ id: 9, externalMessageId: "native-prior", idempotencyKey: "whatsapp:inbound:native-prior",
+    rawTextStored: false, text: null, sanitizedText: "prior-projection-only",
+    occurredAt: new Date(occurredAt.getTime() - 60_000) });
+  const verifiedDeps = { ...state.deps, messages: { ...state.deps.messages,
+    findVerifiedMaterialSource: vi.fn(async () => persisted ? { message: persisted, conversation } : null),
+    findVerifiedMaterialPreviousMessages: vi.fn(async () => [prior]),
+  } };
+  if (loss === "lexical") state.deps.lexicon.load = vi.fn(async () => { lost = true; return []; });
+  if (loss === "local-lookup") state.deps.knowledge.readLocal = vi.fn(async () => { lost = true; return match; });
+  if (loss === "pending-lookup") {
+    state.deps.knowledge.readLocal = vi.fn(async () => ({ kind: "miss" as const, reason: "not_found" as const }));
+    state.deps.knowledge.readPendingEvidence = vi.fn(async () => { lost = true; return null; });
+    state.deps.syntheticTransport = state.transport.handle;
+    state.deps.skipCommercialNutritionSearch = false;
+  }
+  async function run() {
+    return withMessageLifecycleService(service, () => withInactiveVerifiedWhatsAppText(
+      signed(payload()), verifiedDeps, nativeLifecycle, admission => consumePrepared(admission, state),
+    ));
+  }
+  return { state, repository, claims, service, verifiedDeps, run, get heartbeat() { return heartbeat; } };
+}
+
+describe("native verified lifecycle to canonical C2 (synthetic persistence boundary)", () => {
+  it("uses one signed grant, native persistent owner and actual C2, no legacy/processed/domain/outbound effects", async () => {
+    const fixture = nativeFixture();
+    const result = await fixture.run();
+    expect(result.status).toBe("diagnostic");
+    if (result.status !== "diagnostic") throw Error("not diagnostic");
+    expect(result.result.decisions[0].nutrition.consumed?.calories).toBe(60);
+    expect(result.result.sourceContext.sources[0].rawText).toBe(bodyText);
+    expect(JSON.stringify(fixture.state.transport.observedRequests())).toContain("[contexto sanitizado] prior-projection-only");
+    expect(fixture.state.transport.observedRequests()).toHaveLength(1);
+    expect(fixture.claims.releaseOwnedUnprocessedMessage).toHaveBeenCalledWith(10, "native-dry-run");
+    expect(fixture.repository.markProcessed).not.toHaveBeenCalled();
+    expect(fixture.repository.linkDomainRecord).not.toHaveBeenCalled();
+    expect(fixture.repository.appendMessage).not.toHaveBeenCalled();
+    expect(fixture.repository.linkResponse).not.toHaveBeenCalled();
+    expect(legacy).not.toHaveBeenCalled();
+  });
+
+  it.each(["context-once", "lexical", "after-dispatch", "local-lookup", "pending-lookup"] as const)(
+    "fails closed on ownership loss in %s, never continues downstream", async mode => {
+      const fixture = nativeFixture(mode);
+      const result = await fixture.run();
+      expect(result.status).toBe("blocked");
+      const requests = fixture.state.transport.observedRequests();
+      if (mode === "context-once" || mode === "lexical") expect(requests).toHaveLength(0);
+      if (mode === "context-once") expect(fixture.state.deps.lexicon.load).not.toHaveBeenCalled();
+      if (mode === "context-once" || mode === "lexical" || mode === "after-dispatch")
+        expect(fixture.state.deps.knowledge.readLocal).not.toHaveBeenCalled();
+      if (mode === "local-lookup") {
+        expect(fixture.state.deps.knowledge.readLocal).toHaveBeenCalledTimes(1);
+        expect(fixture.state.deps.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+      }
+      if (mode === "pending-lookup") expect(fixture.state.deps.knowledge.readPendingEvidence).toHaveBeenCalledTimes(1);
+      if (mode === "after-dispatch") expect(requests).toHaveLength(1);
+      expect(fixture.state.transport.observedProvisionalCalls()).toBe(0);
+      expect(fixture.repository.markProcessed).not.toHaveBeenCalled();
+      expect(fixture.repository.linkDomainRecord).not.toHaveBeenCalled();
+      expect(legacy).not.toHaveBeenCalled();
+    });
+
+  it.each(["wrapper", "foreign"] as const)("rejects %s reader in the native scope before origin or context", async mode => {
+    const fixture = nativeFixture();
+    const foreign = setup();
+    const other = await prepareInactiveWhatsAppText(signed(payload()), foreign.deps);
+    if (other.status !== "admitted") throw Error("read-only preparation failed");
+    const readerCall = vi.fn(other.sourceReader.readOriginalTurn.bind(other.sourceReader));
+    const result = await withMessageLifecycleService(fixture.service, () => withInactiveVerifiedWhatsAppText(
+      signed(payload()), fixture.verifiedDeps, nativeLifecycle, async admission => {
+        const reader = mode === "wrapper"
+          ? { readOriginalTurn: vi.fn(admission.sourceReader.readOriginalTurn.bind(admission.sourceReader)) }
+          : { readOriginalTurn: readerCall };
+        try {
+          return await consumePrepared({ ...admission, sourceReader: reader }, fixture.state);
+        } finally { expect(reader.readOriginalTurn).not.toHaveBeenCalled(); }
+      },
+    ));
+    expect(result.status).toBe("blocked");
+    expect(fixture.state.deps.contextReader.readSource).not.toHaveBeenCalled();
+    expect(fixture.state.deps.lexicon.load).not.toHaveBeenCalled();
+    expect(fixture.state.transport.observedRequests()).toHaveLength(0);
+    expect(fixture.state.deps.knowledge.readLocal).not.toHaveBeenCalled();
+  });
+
+  it("rejects a verified reader saved after claim release even with a fresh synthetic transport", async () => {
+    const fixture = nativeFixture();
+    let retained: Extract<Awaited<ReturnType<typeof prepareInactiveWhatsAppText>>, { status: "admitted" }> | undefined;
+    const result = await withMessageLifecycleService(fixture.service, () => withInactiveVerifiedWhatsAppText(
+      signed(payload()), fixture.verifiedDeps, nativeLifecycle, async admission => { retained = admission; return "not executed"; },
+    ));
+    expect(result.status).toBe("diagnostic");
+    expect(retained).toBeDefined();
+    const fresh = setup();
+    await expect(consumePrepared(retained!, fresh)).rejects.toThrow();
+    fresh.noAcquisition();
+    expect(fixture.state.transport.observedRequests()).toHaveLength(0);
+    const previousReads = fixture.verifiedDeps.messages.findVerifiedMaterialSource.mock.calls.length;
+    const next = nativeFixture();
+    const rejected = await withMessageLifecycleService(next.service, () => withInactiveVerifiedWhatsAppText(
+      signed(payload()), next.verifiedDeps, nativeLifecycle, admission =>
+        consumePrepared({ ...admission, sourceReader: retained!.sourceReader }, next.state),
+    ));
+    expect(rejected.status).toBe("blocked");
+    expect(fixture.verifiedDeps.messages.findVerifiedMaterialSource).toHaveBeenCalledTimes(previousReads);
+    expect(next.state.deps.contextReader.readSource).not.toHaveBeenCalled();
+    expect(next.state.deps.lexicon.load).not.toHaveBeenCalled();
+    expect(next.state.transport.observedRequests()).toHaveLength(0);
   });
 });

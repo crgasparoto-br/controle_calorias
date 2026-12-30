@@ -13,6 +13,7 @@ import {
   createDrizzleWhatsAppConversationRepository,
   type DomainLinkInput,
   type WhatsAppConversationRepository,
+  type WhatsAppVerifiedOriginRepository,
 } from "../../repositories/whatsappConversationRepository";
 import {
   createDrizzleWhatsAppConversationMessageEnrichmentRepository,
@@ -39,6 +40,7 @@ import {
   shouldReleaseCurrentQuestionForDeliveryRetry,
 } from "./questionLatencyContext";
 import { WhatsAppQuestionDeliveryRetryableError } from "./questionDeliveryRecovery";
+import type { VerifiedInboundOriginGrant } from "./verifiedTextIngress";
 
 export { getCurrentWhatsappInboundExternalMessageId as getCurrentInboundExternalMessageId } from "./inboundCorrelationContext";
 
@@ -95,10 +97,12 @@ type MessageLifecycleScope = {
   processingHeartbeatTimers: Map<number, ReturnType<typeof setInterval>>;
   heartbeatInFlightMessageIds: Set<number>;
   pendingProcessedMessages: Map<number, PendingProcessedMessage>;
+  verifiedInboundHandles: Map<number, { handle: NonNullable<MessageLifecycleHandle>; service: MessageLifecycleService; grant: VerifiedInboundOriginGrant }>;
+  verifiedOwnershipLost: Set<number>;
 };
 
 export function createMessageLifecycleService(input: {
-  conversationRepository: WhatsAppConversationRepository;
+  conversationRepository: WhatsAppConversationRepository & Partial<WhatsAppVerifiedOriginRepository>;
   enrichmentRepository?: WhatsAppConversationMessageEnrichmentRepository;
   processingClaimRepository?: WhatsAppProcessingClaimRepository;
   /** Alias mantido para testes/compatibilidade do lease legado. */
@@ -118,7 +122,9 @@ export function createMessageLifecycleService(input: {
   async function claimMessageForProcessingState(
     handle: MessageLifecycleHandle,
     now = new Date(),
+    persistentOnly = false,
   ): Promise<MessageProcessingClaimDecision> {
+    if (persistentOnly && (!handle || !supportsVerifiedOrigin())) return { status: "unavailable" };
     if (!handle) return { status: "claimed" };
 
     if (input.processingClaimRepository?.claimUnprocessedMessage) {
@@ -129,11 +135,15 @@ export function createMessageLifecycleService(input: {
         new Date(now.getTime() - processingHeartbeatTimeoutMs),
         now,
       );
+      if (persistentOnly && (decision.state === "claimed" || decision.state === "recovered") &&
+          (!decision.ownerToken || decision.ownerToken !== ownerToken)) return { status: "unavailable" };
       return {
         status: decision.state,
         ownerToken: decision.ownerToken,
       };
     }
+
+    if (persistentOnly) return { status: "unavailable" };
 
     // Compatibilidade para doubles e consumidores antigos enquanto todos os
     // caminhos migram para o claim com owner persistente.
@@ -147,8 +157,29 @@ export function createMessageLifecycleService(input: {
     return { status: claimed ? "recovered" : "inflight" };
   }
 
-  return {
+  function supportsVerifiedOrigin() {
+    return typeof input.conversationRepository.beginVerifiedInboundMessage === "function" &&
+      typeof input.processingClaimRepository?.claimUnprocessedMessage === "function" &&
+      typeof input.processingClaimRepository.heartbeatOwnedUnprocessedMessage === "function" &&
+      typeof input.processingClaimRepository.releaseOwnedUnprocessedMessage === "function";
+  }
+
+  const service = {
     processingHeartbeatIntervalMs,
+    supportsVerifiedOrigin,
+
+    async beginVerifiedInboundMessage(grant: VerifiedInboundOriginGrant):
+      Promise<{ handle: NonNullable<MessageLifecycleHandle>; externalMessageId: string } | null> {
+      if (!supportsVerifiedOrigin() || lifecycleScope.getStore()?.service !== service) return null;
+      const appended = await input.conversationRepository.beginVerifiedInboundMessage!(grant);
+      if (!appended || !Number.isSafeInteger(appended.message.id) || appended.message.id <= 0 ||
+          !Number.isSafeInteger(appended.message.conversationId) || appended.message.conversationId <= 0 ||
+          typeof appended.message.externalMessageId !== "string" || !appended.message.externalMessageId)
+        return null;
+      return { handle: Object.freeze({ conversationId: appended.message.conversationId,
+        messageId: appended.message.id, wasNewInsert: appended.wasNewInsert }), externalMessageId: appended.message.externalMessageId };
+    },
+
 
     async beginInboundMessage(message: BeginInboundMessageInput): Promise<MessageLifecycleHandle> {
       const latencyTrace = getCurrentQuestionLatencyTrace() ?? beginCurrentQuestionLatencyTrace({
@@ -303,6 +334,7 @@ export function createMessageLifecycleService(input: {
       return input.enrichmentRepository.enrichInboundMessageByExternalId(externalMessageId, enrichment);
     },
   };
+  return service;
 }
 
 const defaultConversationRepository = createDrizzleWhatsAppConversationRepository({
@@ -335,6 +367,8 @@ function createScope(service: MessageLifecycleService, current?: MessageLifecycl
     processingHeartbeatTimers: current?.processingHeartbeatTimers ?? new Map<number, ReturnType<typeof setInterval>>(),
     heartbeatInFlightMessageIds: current?.heartbeatInFlightMessageIds ?? new Set<number>(),
     pendingProcessedMessages: current?.pendingProcessedMessages ?? new Map<number, PendingProcessedMessage>(),
+    verifiedInboundHandles: current?.verifiedInboundHandles ?? new Map<number, { handle: NonNullable<MessageLifecycleHandle>; service: MessageLifecycleService; grant: VerifiedInboundOriginGrant }>(),
+    verifiedOwnershipLost: current?.verifiedOwnershipLost ?? new Set<number>(),
   };
 }
 
@@ -369,6 +403,11 @@ function registerPersistentOwner(
     scope.heartbeatInFlightMessageIds.add(handle.messageId);
     void scope.service
       .heartbeatMessageProcessing(handle, ownerToken, new Date())
+      .then(owned => { if (!owned && scope.verifiedInboundHandles.has(handle.messageId)) scope.verifiedOwnershipLost.add(handle.messageId); })
+      .catch(error => {
+        if (scope.verifiedInboundHandles.has(handle.messageId)) scope.verifiedOwnershipLost.add(handle.messageId);
+        else throw error;
+      })
       .finally(() => scope.heartbeatInFlightMessageIds.delete(handle.messageId));
   }, scope.service.processingHeartbeatIntervalMs);
   if (typeof timer === "object" && "unref" in timer && typeof timer.unref === "function") timer.unref();
@@ -405,6 +444,12 @@ async function runOwnedScope<T>(scope: MessageLifecycleScope, operation: () => P
           stopAllProcessingHeartbeats(scope);
         }
       }),
+      async grant => {
+        const entry = [...scope.verifiedInboundHandles.values()].find(item => item.grant === grant && item.service === scope.service);
+        if (!entry) throw new WhatsAppProcessingOwnershipLostError();
+        await ensureVerifiedMessageProcessingOwnership(entry.handle);
+      },
+      () => scope.verifiedInboundHandles.size > 0,
     ),
   );
 }
@@ -436,6 +481,70 @@ export async function beginInboundMessage(input: BeginInboundMessageInput): Prom
   return handle;
 }
 
+function registerClaimInScope(scope: MessageLifecycleScope | undefined, handle: NonNullable<MessageLifecycleHandle>, decision: MessageProcessingClaimDecision) {
+  if ((decision.status === "claimed" || decision.status === "recovered") && scope) {
+    scope.claimedMessageIds.add(handle.messageId);
+    scope.claimedMessageHandles.set(handle.messageId, handle);
+    const externalMessageId = scope.externalMessageIdByMessageId.get(handle.messageId);
+    if (externalMessageId) scope.claimedExternalMessageIds.add(externalMessageId);
+    registerPersistentOwner(scope, handle, decision.ownerToken);
+  }
+}
+
+/** Explicit inactive verified-origin lane. No fallback service or null handle
+ * can authorize persistence or processing in this path. */
+export async function beginVerifiedInboundMessage(grant: VerifiedInboundOriginGrant): Promise<MessageLifecycleHandle> {
+  const scope = lifecycleScope.getStore();
+  if (!scope || !scope.service.supportsVerifiedOrigin()) return null;
+  const persisted = await scope.service.beginVerifiedInboundMessage(grant);
+  if (!persisted) return null;
+  const { handle, externalMessageId } = persisted;
+  // A handle is an in-process scope reference, not authority by its numbers.
+  if (scope.verifiedInboundHandles.has(handle.messageId)) return null;
+  setCurrentWhatsappInboundExternalMessageId(externalMessageId);
+  scope.externalMessageIdByMessageId.set(handle.messageId, externalMessageId);
+  scope.verifiedInboundHandles.set(handle.messageId, { handle, service: scope.service, grant });
+  return handle;
+}
+
+function scopeOwnsVerifiedHandle(scope: MessageLifecycleScope | undefined, handle: MessageLifecycleHandle):
+  handle is NonNullable<MessageLifecycleHandle> {
+  const admitted = handle && scope?.verifiedInboundHandles.get(handle.messageId);
+  return Boolean(scope && handle && admitted && admitted.handle === handle && admitted.service === scope.service &&
+    scope.service.supportsVerifiedOrigin());
+}
+
+export async function claimVerifiedMessageForProcessingState(handle: MessageLifecycleHandle, now = new Date()): Promise<MessageProcessingClaimStatus> {
+  const scope = lifecycleScope.getStore();
+  if (!scopeOwnsVerifiedHandle(scope, handle) || !scope) return "unavailable";
+  if (scope.claimedMessageIds.has(handle.messageId)) return "inflight";
+  const decision = await scope.service.claimMessageForProcessingState(handle, now, true);
+  registerClaimInScope(scope, handle, decision);
+  return decision.status;
+}
+
+export async function ensureVerifiedMessageProcessingOwnership(handle: MessageLifecycleHandle) {
+  const scope = lifecycleScope.getStore();
+  if (!scopeOwnsVerifiedHandle(scope, handle) || !scope ||
+      scope.claimedMessageHandles.get(handle.messageId) !== handle ||
+      !scope.processingOwnerTokenByMessageId.get(handle.messageId))
+    throw new WhatsAppProcessingOwnershipLostError();
+  return ensureMessageProcessingOwnership(handle);
+}
+
+export async function releaseVerifiedMessageForRetry(handle: MessageLifecycleHandle, now = new Date()) {
+  const scope = lifecycleScope.getStore();
+  if (!scopeOwnsVerifiedHandle(scope, handle) || !scope ||
+      scope.claimedMessageHandles.get(handle.messageId) !== handle ||
+      !scope.processingOwnerTokenByMessageId.get(handle.messageId)) return false;
+  const released = await releaseMessageForRetry(handle, now);
+  if (released) {
+    scope.verifiedInboundHandles.delete(handle.messageId);
+    scope.verifiedOwnershipLost.delete(handle.messageId);
+  }
+  return released;
+}
+
 export async function claimMessageForProcessingState(
   handle: MessageLifecycleHandle,
   now = new Date(),
@@ -446,13 +555,7 @@ export async function claimMessageForProcessingState(
   if (scope?.claimedMessageIds.has(handle.messageId)) return "claimed";
 
   const decision = await getActiveService().claimMessageForProcessingState(handle, now);
-  if ((decision.status === "claimed" || decision.status === "recovered") && scope) {
-    scope.claimedMessageIds.add(handle.messageId);
-    scope.claimedMessageHandles.set(handle.messageId, handle);
-    const externalMessageId = scope.externalMessageIdByMessageId.get(handle.messageId);
-    if (externalMessageId) scope.claimedExternalMessageIds.add(externalMessageId);
-    registerPersistentOwner(scope, handle, decision.ownerToken);
-  }
+  registerClaimInScope(scope, handle, decision);
   return decision.status;
 }
 
@@ -476,9 +579,16 @@ export async function ensureMessageProcessingOwnership(handle: MessageLifecycleH
   const ownerToken = scope?.processingOwnerTokenByMessageId.get(handle.messageId);
   if (!scope || !ownerToken) return true;
 
-  const owned = await scope.service.heartbeatMessageProcessing(handle, ownerToken, new Date());
-  if (!owned) throw new WhatsAppProcessingOwnershipLostError();
-  return true;
+  const verified = scope.verifiedInboundHandles.has(handle.messageId);
+  if (verified && scope.verifiedOwnershipLost.has(handle.messageId)) throw new WhatsAppProcessingOwnershipLostError();
+  try {
+    const owned = await scope.service.heartbeatMessageProcessing(handle, ownerToken, new Date());
+    if (!owned || verified && scope.verifiedOwnershipLost.has(handle.messageId)) throw new WhatsAppProcessingOwnershipLostError();
+    return true;
+  } catch (error) {
+    if (verified) scope.verifiedOwnershipLost.add(handle.messageId);
+    throw error;
+  }
 }
 
 /**

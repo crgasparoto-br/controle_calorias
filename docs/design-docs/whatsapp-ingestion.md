@@ -376,12 +376,38 @@ O entrypoint legado `whatsappWebhookImplementation.ts` chama
 `beginInboundMessage` com `whatsappConnectionId: null`; o serviço
 `messageLifecycle.ts` repassa esse argumento ao repositório de conversas.
 Assim, nenhuma FK ausente é reconstituída a partir do telefone ou do histórico.
-O próximo passo técnico é ligar, em admissão inativa e autorizada, a conexão
-unívoca comprovada ao lifecycle existente na criação de uma nova conversa e
-mensagem, verificando o vínculo persistido antes da aquisição. Não é backfill
-nem alteração desta rota/estado nesta entrega.
+A composição inativa `withInactiveVerifiedWhatsAppText` agora permite criar uma
+conversa e mensagem com a conexão unívoca comprovada pelo mesmo envelope
+assinado, mediante o lifecycle e repositório existentes. Um grant interno
+efêmero e de uso único é consumido pelo writer transacional, vinculado ao
+readback do mesmo dono/conexão/conversa/mensagem e ao claim persistente
+nativo; entrada estrutural sem grant não escreve. A consulta de identificador
+externo precede criação; duplicata de outro escopo é recusada sem ler o texto,
+assim como vínculo perdido, alteração observada e turno processado. O
+repositório não reatribui uma conversa anterior de FK nula.
 
-A consulta somente leitura usa conexões existentes: a política de variantes
+A política de privacidade vigente continua obrigatória: rawTextStored=false,
+text/transcript nulos e persistência da projeção sanitizada oficial, sem hash
+durável do conteúdo. O recorte aceita apenas projeção byte-idêntica ao texto
+assinado e ainda retido no grant antes de escrever e no readback; isso não é
+garantia de ausência de dados pessoais. Redação, alteração de projeção, versão
+ou retenção incompatível interrompe o fluxo. O texto permanece efêmero; uma
+nova entrega assinada pode conferir a linha idempotente, mas não recupera
+originais de uma entrega anterior. Contexto anterior desta faixa é identificado
+como projeção sanitizada, não fonte bruta/prova material.
+
+A execução canônica permanece dentro da propriedade persistente nativa; perda
+observada é fatal antes de nova consulta, extração ou resolução, inclusive
+quando o leitor de contexto traduz erro em indisponibilidade. O dry-run libera
+o próprio claim, não marca processado nem produz refeição, resposta ou vínculo
+de domínio. A propriedade evita execução concorrente enquanto o lease válido
+está ativo, não prova execução exatamente uma vez após liberação nem revogação
+atômica diante de ação externa já iniciada. O teste TiDB sintético pertence ao
+gate existente de restart ownership; nenhum teste local usa banco produtivo.
+A rota, a FK nula legada, flags e autoridade de áudio/imagem continuam
+inalteradas. Não é backfill, homologação operacional nem aceite A3/H01/H06.
+
+A faixa de admissão somente leitura anterior usa conexões existentes: a política de variantes
 serve apenas para descobrir conflitos de identidade, não para substituir o
 telefone literal. Exige uma única conexão ativa exata e a FK de conexão da conversa não nula
 e idêntica a ela (vínculo perdido não é substituído pelo telefone). O turno deriva de uma
@@ -395,8 +421,8 @@ essa conferência; não autentica sozinho a origem ou constitui recibo durável.
 O contexto de mensagem anterior consulta somente o dono e a conversa do
 turno atual, com limite e cortes pelo evento anterior à mensagem atual e pelo
 início persistido da conversa, respeitando a validade temporal do vínculo e
-separando o relógio de evento do relógio de persistência, retenção vigente e
-texto bruto; conteúdo anterior continua orientação, não prova material do
+separando o relógio de evento do relógio de persistência, retenção vigente; nessa faixa exige texto bruto, enquanto a faixa de claim
+verificado usa a projeção sanitizada identificada; conteúdo anterior continua orientação, não prova material do
 turno atual. A porta preparada é consumível uma única vez e não entrega contexto antes do
 consumo pelo C2. No consumo da fonte, valida o instante de operação pinado,
 relê a linha/conexão antes e depois da leitura anterior e exige igualdade
@@ -405,7 +431,7 @@ retenção; a instância de Date devolvida ao chamador não altera o relógio pi
 Nova aquisição requer nova preparação. Leituras separadas
 não provam snapshot atômico do banco ou revogação global; não mantêm transação
 no executor e não substituem a autorização/claim produtivos futuros. A aquisição/capacidade MEAL_TEXT e C2 existentes são executados
-com transporte sintético de dados, sem V1, gravação ou provedor real. Áudio
+com transporte sintético de dados, sem V1, efeitos de domínio ou provedor real. Áudio
 e imagem não são admitidos nesta etapa: o repositório atual não fixa revisão
 imutável de transcrição, confiança e bytes de mídia. Nenhuma suposição sobre
 autenticação do deploy ou proxy, efeitos operacionais, replay entre processos,
