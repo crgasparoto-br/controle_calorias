@@ -376,6 +376,12 @@ async function readVerifiedDuplicate(tx: any, origin: VerifiedWhatsAppInboundOri
 
 async function verifiedActiveConversation(tx: any, origin: VerifiedWhatsAppInboundOrigin) {
   const now = new Date(origin.observedAtMs);
+  // The existing conversation columns are TIMESTAMP(0). Drizzle sends
+  // fractional seconds and TiDB may round explicit values into the future,
+  // while DB-generated createdAt uses whole seconds. Quantize only these
+  // persistence writes downward; retain the authoritative millisecond clock
+  // for every validity/TTL check. The legacy writer is unchanged.
+  const storedAt = new Date(Math.floor(origin.observedAtMs / 1000) * 1000);
   const rows = await tx.select().from(whatsappConversations).where(and(
     eq(whatsappConversations.userId, origin.userId),
     eq(whatsappConversations.whatsappConnectionId, origin.connectionId),
@@ -387,15 +393,15 @@ async function verifiedActiveConversation(tx: any, origin: VerifiedWhatsAppInbou
   if (existing && isConversationActive(existing, now)) {
     if (!verifiedConversationScope(existing, origin) || existing.lastActivityAt.getTime() > now.getTime())
       throw new Error("verified-origin-conversation");
-    await touchConversation(tx, existing, now);
+    await touchConversation(tx, existing, storedAt);
     return readVerifiedConversation(tx, existing.id, origin);
   }
   if (existing) {
-    const result = await tx.update(whatsappConversations).set({ status: "expired", endedAt: now, version: existing.version + 1 })
+    const result = await tx.update(whatsappConversations).set({ status: "expired", endedAt: storedAt, version: existing.version + 1 })
       .where(and(eq(whatsappConversations.id, existing.id), eq(whatsappConversations.version, existing.version)));
     if (getMysqlAffectedRows(result) !== 1) throw new Error("verified-origin-conversation");
   }
-  const created = requireVerified(await createConversation(tx, origin.userId, origin.connectionId, origin.phoneNumber, now),
+  const created = requireVerified(await createConversation(tx, origin.userId, origin.connectionId, origin.phoneNumber, storedAt),
     item => verifiedConversationScope(item, origin));
   return readVerifiedConversation(tx, created.id, origin);
 }

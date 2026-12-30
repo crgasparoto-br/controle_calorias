@@ -1619,8 +1619,13 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
     };
     try {
       const firstOwner = await seed(), foreign = await seed();
-      const legacyConversation = await messages.createOrGetActiveConversation(firstOwner.userId, null, firstOwner.phoneNumber);
+      // Deterministically exercise the actual driver + TIMESTAMP(0)
+      // rounding of an explicit fractional timestamp on the disposable
+      // legacy-null row; no modification to system/session clocks.
+      const legacyAt = new Date(eventBase - 250);
+      const legacyConversation = await messages.createOrGetActiveConversation(firstOwner.userId, null, firstOwner.phoneNumber, legacyAt);
       expect(legacyConversation?.whatsappConnectionId).toBeNull();
+      expect(legacyConversation?.startedAt.getTime()).toBe(eventBase);
       const firstId = firstOwner.messageId + ".r5-first", secondId = firstOwner.messageId + ".r5-second";
       const firstInput = makePayload(firstOwner.phoneNumber, firstId, body, eventBase);
       const secondInput = makePayload(firstOwner.phoneNumber, secondId, body, eventBase + 1000);

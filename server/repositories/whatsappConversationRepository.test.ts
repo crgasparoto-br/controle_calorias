@@ -39,7 +39,7 @@ type Condition =
  * o suficiente para exercitar de forma genuína os critérios de persistência,
  * unicidade, ordenação, recuperação e isolamento exigidos pela issue #763.
  */
-function createFakeDb(clock?: () => Date) {
+function createFakeDb(clock?: () => Date, roundExplicitTimestamps = false) {
   const tables = new Map<unknown, Row[]>();
   const uniqueColumns = new Map<unknown, Set<string>>();
   const uniqueCompositeColumns = new Map<unknown, string[][]>();
@@ -162,8 +162,12 @@ function createFakeDb(clock?: () => Date) {
         const defaults = clock ? { createdAt: clock(), updatedAt: clock(),
           ...(table === whatsappConversations ? { endedAt: null } : {}) } : {};
         const row: Row = { id, ...defaults, ...payload };
-        if (clock) for (const [key, value] of Object.entries(row)) if (value instanceof Date)
-          row[key] = new Date(Math.floor(value.getTime() / 1000) * 1000);
+        if (clock) for (const [key, value] of Object.entries(row)) if (value instanceof Date) {
+          // TiDB TIMESTAMP(0) rounds explicitly supplied fractional values;
+          // default NOW() is whole seconds. Keep other fixtures unchanged.
+          const quantize = roundExplicitTimestamps && key in payload ? Math.round : Math.floor;
+          row[key] = new Date(quantize(value.getTime() / 1000) * 1000);
+        }
         tableRows(table).push(row);
         return Promise.resolve({ insertId: id });
       }),
@@ -181,8 +185,10 @@ function createFakeDb(clock?: () => Date) {
         const rows = applyWhere(tableRows(table), condition);
         for (const row of rows) {
           Object.assign(row, setPayload);
-          if (clock) for (const [key, value] of Object.entries(setPayload)) if (value instanceof Date)
-            row[key] = new Date(Math.floor(value.getTime() / 1000) * 1000);
+          if (clock) for (const [key, value] of Object.entries(setPayload)) if (value instanceof Date) {
+            const quantize = roundExplicitTimestamps ? Math.round : Math.floor;
+            row[key] = new Date(quantize(value.getTime() / 1000) * 1000);
+          }
         }
         return Promise.resolve({ affectedRows: rows.length });
       }),
@@ -877,11 +883,11 @@ it("material active connection read detects aliases without treating disabled en
     .findMaterialActiveConnections("5511999990000")).toBeNull();
 });
 
-async function verifiedRepositoryFixture() {
-  const observedAt = new Date("2026-12-29T21:01:00.000Z"), occurredAt = new Date("2026-12-29T21:00:00.000Z");
+async function verifiedRepositoryFixture(instant = "2026-12-29T21:01:00.000Z", roundExplicitTimestamps = false) {
+  const observedAt = new Date(instant), occurredAt = new Date("2026-12-29T21:00:00.000Z");
   const linkedAt = new Date("2026-12-29T20:00:00.000Z");
   const phone = "5511999990000";
-  const db = createFakeDb(() => new Date(observedAt));
+  const db = createFakeDb(() => new Date(observedAt), roundExplicitTimestamps);
   db.markUnique(whatsappConversationMessages, "idempotencyKey");
   const connection = await db.insert(whatsappConnections).values({
     userId: 7, phoneNumber: phone, status: "active", createdAt: linkedAt, updatedAt: linkedAt,
@@ -915,6 +921,49 @@ async function verifiedRepositoryFixture() {
 }
 
 describe("native verified-origin transactional repository (synthetic DB boundary)", () => {
+  it("does not round a verified conversation timestamp into the future at TIMESTAMP(0)", async () => {
+    const monotonic = vi.spyOn(performance, "now").mockReturnValue(1234);
+    try {
+      const { db, repository, origin, observedAt, grant } =
+        await verifiedRepositoryFixture("2026-12-29T21:01:59.750Z", true);
+      const first = await repository.beginVerifiedInboundMessage(await grant());
+      expect(first?.wasNewInsert).toBe(true);
+      const conversationId = first!.message.conversationId;
+      const stored = db.rows(whatsappConversations).find(row => row.id === conversationId)!;
+      expect(stored.startedAt).toEqual(new Date("2026-12-29T21:01:59.000Z"));
+      expect(stored.lastActivityAt).toEqual(stored.startedAt);
+      expect(stored.createdAt).toEqual(stored.startedAt);
+      expect(first!.message.createdAt).toEqual(stored.createdAt);
+      expect(first!.message.rawTextStored).toBe(false);
+      expect(first!.message.text).toBeNull();
+      expect(first!.message.sanitizedText).toBe(origin.text);
+
+      observedAt.setTime(Date.parse("2026-12-29T21:02:00.900Z"));
+      const second = await repository.beginVerifiedInboundMessage(await grant({
+        ...origin, observedAtMs: observedAt.getTime(), externalMessageId: "verified-fsp-next",
+      }));
+      expect(second?.message.conversationId).toBe(conversationId);
+      const touched = db.rows(whatsappConversations).find(row => row.id === conversationId)!;
+      expect(touched.lastActivityAt).toEqual(new Date("2026-12-29T21:02:00.000Z"));
+      expect((touched.lastActivityAt as Date).getTime()).toBeLessThanOrEqual(observedAt.getTime());
+
+      // The real millisecond clock governs expiry. The old row's persisted
+      // activity plus exact TTL has passed by .750, despite its floor.
+      observedAt.setTime((touched.lastActivityAt as Date).getTime() + WHATSAPP_CONVERSATION_ACTIVE_TTL_MS + 750);
+      const third = await repository.beginVerifiedInboundMessage(await grant({
+        ...origin, observedAtMs: observedAt.getTime(), externalMessageId: "verified-fsp-expired",
+      }));
+      expect(third?.wasNewInsert).toBe(true);
+      expect(third?.message.conversationId).not.toBe(conversationId);
+      const expired = db.rows(whatsappConversations).find(row => row.id === conversationId)!;
+      expect(expired.status).toBe("expired");
+      expect(expired.endedAt).toEqual(new Date(Math.floor(observedAt.getTime() / 1000) * 1000));
+      const replacement = db.rows(whatsappConversations).find(row => row.id === third!.message.conversationId)!;
+      expect(replacement.startedAt).toEqual(replacement.createdAt);
+      expect(replacement.whatsappConnectionId).toBe(origin.connectionId);
+    } finally { monotonic.mockRestore(); }
+  });
+
   it("creates a verified FK without backfilling active legacy null; exact duplicate reuses the row", async () => {
     const { db, repository, legacy, origin, grant, getDb } = await verifiedRepositoryFixture();
     const oldRow = db.rows(whatsappConversations)[0];
