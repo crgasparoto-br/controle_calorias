@@ -144,6 +144,12 @@ uma linha nova com metadados mínimos e expiração de media_reference, sem áud
 texto, transcrição, ID de mídia, digest ou chave de armazenamento. Reentrega
 ou restart não pode reconstituir a prova efêmera, sendo recusado. A propriedade
 é revalidada no executor e não autoriza provider real, telemetria ou efeitos.
+O mesmo grant no ensaio de imagem JPEG/PNG exige descritor assinado e confronto
+literal de SHA-256 Base64, MIME, ID e bytes sintéticos; eventual legenda é
+admitida exclusivamente nos bytes assinados. Preserva apenas metadados de
+imagem com a mesma política de retenção; legenda, bytes, digest e identificador
+não são duráveis. Codec estático e fence são revalidados antes da extração,
+sem provedor real, recuperação de mídia, armazenamento ou efeitos.
 
 A preparação Web de texto, áudio, imagem inline ou conjuntos autorizados (#1308) reutiliza a própria procedure protegida
 `nutrition.meals.processDraft` em composição isolada, sem registrar um endpoint

@@ -112,14 +112,14 @@ export type WhatsAppMaterialSourceRepository = {
  */
 export type VerifiedWhatsAppInboundOrigin = Readonly<{
   userId: number; connectionId: number; phoneNumber: string; externalMessageId: string;
-  text: string | null; audioMimeType?: string; occurredAtMs: number; observedAtMs: number;
+  text: string | null; audioMimeType?: string; imageMimeType?: string; occurredAtMs: number; observedAtMs: number;
   connectionCreatedAtMs: number; connectionUpdatedAtMs: number;
 }>;
 /** Retained, policy-sanitized projection readback for the verified lifecycle
  * lane only. This is not a source of original raw bytes. */
 export type WhatsAppVerifiedMaterialSourceRepository = {
   findVerifiedMaterialSource(input: { ownerUserId: number; connectionId: number; messageId: number;
-    externalMessageId: string; phoneNumber: string; at: Date; signedText: string | null; audioMimeType?: string; occurredAtMs: number }):
+    externalMessageId: string; phoneNumber: string; at: Date; signedText: string | null; audioMimeType?: string; imageMimeType?: string; occurredAtMs: number }):
       Promise<{ message: WhatsAppConversationMessageRecord; conversation: WhatsAppConversationRecord } | null>;
   findVerifiedMaterialPreviousMessages(input: { ownerUserId: number; connectionId: number; phoneNumber: string;
     conversationId: number; beforeOccurredAt: Date; beforeId: number; at: Date; afterOccurredAt: Date; afterCreatedAt: Date }):
@@ -290,7 +290,7 @@ function originToken(value: string, limit: number) {
 function originValid(origin: VerifiedWhatsAppInboundOrigin) {
   return positive(origin.userId) && positive(origin.connectionId) && originToken(origin.externalMessageId, 128) &&
     typeof origin.phoneNumber === "string" && /^[1-9][0-9]{9,15}$/u.test(origin.phoneNumber) &&
-    (origin.audioMimeType ? origin.text === null : typeof origin.text === "string" && origin.text.trim().length > 0 &&
+    ((origin.audioMimeType || origin.imageMimeType) ? origin.text === null && !(origin.audioMimeType && origin.imageMimeType) : typeof origin.text === "string" && origin.text.trim().length > 0 &&
       Buffer.from(origin.text, "utf8").toString("utf8") === origin.text) &&
     positive(origin.occurredAtMs) && positive(origin.observedAtMs) &&
     positive(origin.connectionCreatedAtMs) && positive(origin.connectionUpdatedAtMs) &&
@@ -321,13 +321,13 @@ function verifiedProjection(text: string | null, audioMimeType: string | undefin
 }
 function verifiedTextReadback(row: WhatsAppConversationMessageRecord, origin: VerifiedWhatsAppInboundOrigin, conversationId: number, projection: ReturnType<typeof buildTextFields>) {
   return row.userId === origin.userId && row.conversationId === conversationId &&
-    row.direction === "inbound" && row.contentType === (origin.audioMimeType ? "audio" : "text") && row.channel === "whatsapp" &&
+    row.direction === "inbound" && row.contentType === (origin.audioMimeType ? "audio" : origin.imageMimeType ? "image" : "text") && row.channel === "whatsapp" &&
     row.externalMessageId === origin.externalMessageId &&
     row.idempotencyKey === `whatsapp:inbound:${origin.externalMessageId}` &&
     row.rawTextStored === false && row.text === null && row.sanitizedText === origin.text &&
     row.privacyPolicyVersion === projection.privacyPolicyVersion &&
     row.captionText === null && row.transcript === null && row.mediaStorageKey === null &&
-    row.mediaMimeType === (origin.audioMimeType ?? null) && (!origin.audioMimeType || row.sanitizedTranscript === null) &&
+    row.mediaMimeType === (origin.audioMimeType ?? origin.imageMimeType ?? null) && (!(origin.audioMimeType || origin.imageMimeType) || row.sanitizedTranscript === null) &&
     row.processedAt === null && row.occurredAt instanceof Date && row.occurredAt.getTime() === origin.occurredAtMs &&
     row.createdAt instanceof Date && row.createdAt.getTime() >= origin.occurredAtMs &&
     row.retentionExpiresAt instanceof Date && row.retentionExpiresAt.getTime() === Date.parse(projection.retentionExpiresAt!) &&
@@ -375,7 +375,7 @@ async function readVerifiedDuplicate(tx: any, origin: VerifiedWhatsAppInboundOri
   if (!rows.length) return null;
   // There is no durable signed media descriptor/digest. Even a same-owner
   // duplicate cannot rebind this fresh in-memory audio authority.
-  if (origin.audioMimeType) throw new Error("verified-origin-duplicate-conflict");
+  if (origin.audioMimeType || origin.imageMimeType) throw new Error("verified-origin-duplicate-conflict");
   if (rows.length !== 1 || rows[0].userId !== origin.userId || rows[0].externalMessageId !== origin.externalMessageId)
     throw new Error("verified-origin-duplicate-conflict");
   const identity = rows[0];
@@ -436,8 +436,8 @@ async function persistVerifiedOrigin(tx: any, origin: VerifiedWhatsAppInboundOri
   const conversation = await verifiedActiveConversation(tx, origin);
   const input: AppendMessageInput = {
     conversationId: conversation.id, userId: origin.userId, direction: "inbound", externalMessageId: origin.externalMessageId,
-    contentType: origin.audioMimeType ? "audio" : "text", text: origin.text,
-    mediaMimeType: origin.audioMimeType ?? null, occurredAt: new Date(origin.occurredAtMs), allowRawContentStorage: true,
+    contentType: origin.audioMimeType ? "audio" : origin.imageMimeType ? "image" : "text", text: origin.text,
+    mediaMimeType: origin.audioMimeType ?? origin.imageMimeType ?? null, occurredAt: new Date(origin.occurredAtMs), allowRawContentStorage: true,
   };
   // Native append shares the existing insert and readback. A duplicate-key
   // conflict here throws and rolls back this transaction, no legacy fallback.
@@ -468,7 +468,7 @@ export function createDrizzleWhatsAppConversationRepository(deps: {
         // Only a signed text whose official sanitized projection is
         // byte-identical is eligible. Equality is not proof of anonymization.
         // Raw text/transcript stay null on disk.
-        const projection = verifiedProjection(origin.text, origin.audioMimeType, origin.occurredAtMs, origin.observedAtMs);
+        const projection = verifiedProjection(origin.text, origin.audioMimeType ?? origin.imageMimeType, origin.occurredAtMs, origin.observedAtMs);
         if (!projection) return null;
         const db = await deps.getDb();
         if (!db || typeof db.transaction !== "function") return null;
@@ -483,28 +483,28 @@ export function createDrizzleWhatsAppConversationRepository(deps: {
       }
     },
 
-    async findVerifiedMaterialSource({ ownerUserId, connectionId, messageId, externalMessageId, phoneNumber, at, signedText, audioMimeType, occurredAtMs }) {
+    async findVerifiedMaterialSource({ ownerUserId, connectionId, messageId, externalMessageId, phoneNumber, at, signedText, audioMimeType, imageMimeType, occurredAtMs }) {
       const db = await deps.getDb();
       if (!db) return null;
       try {
-        const projection = verifiedProjection(signedText, audioMimeType, occurredAtMs, at.getTime());
+        const projection = verifiedProjection(signedText, audioMimeType ?? imageMimeType, occurredAtMs, at.getTime());
         if (!projection) return null;
         const rows = await db.select().from(whatsappConversationMessages).where(and(
           eq(whatsappConversationMessages.id, messageId),
           eq(whatsappConversationMessages.userId, ownerUserId),
           eq(whatsappConversationMessages.direction, "inbound"),
-          eq(whatsappConversationMessages.contentType, audioMimeType ? "audio" : "text"),
+          eq(whatsappConversationMessages.contentType, audioMimeType ? "audio" : imageMimeType ? "image" : "text"),
           eq(whatsappConversationMessages.externalMessageId, externalMessageId),
           eq(whatsappConversationMessages.idempotencyKey, `whatsapp:inbound:${externalMessageId}`),
           eq(whatsappConversationMessages.rawTextStored, false),
-          isNull(whatsappConversationMessages.text), audioMimeType ? isNull(whatsappConversationMessages.sanitizedText) :
+          isNull(whatsappConversationMessages.text), (audioMimeType || imageMimeType) ? isNull(whatsappConversationMessages.sanitizedText) :
             isNotNull(whatsappConversationMessages.sanitizedText),
           gt(whatsappConversationMessages.retentionExpiresAt, at),
         )).limit(2);
         if (rows.length !== 1) return null;
         const message = rows[0] as WhatsAppConversationMessageRecord;
-        if (message.sanitizedText !== signedText || message.mediaMimeType !== (audioMimeType ?? null) ||
-            audioMimeType && (message.captionText !== null || message.transcript !== null ||
+        if (message.sanitizedText !== signedText || message.mediaMimeType !== (audioMimeType ?? imageMimeType ?? null) ||
+            (audioMimeType || imageMimeType) && (message.captionText !== null || message.transcript !== null ||
               message.sanitizedTranscript !== null || message.mediaStorageKey !== null) ||
             message.privacyPolicyVersion !== projection.privacyPolicyVersion ||
             message.retentionExpiresAt?.getTime() !== Date.parse(projection.retentionExpiresAt) ||

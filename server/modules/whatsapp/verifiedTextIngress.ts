@@ -91,6 +91,8 @@ export function bindVerifiedInboundOrigin(grant: VerifiedInboundOriginGrant, per
       row.rawTextStored !== false || row.text !== null || row.sanitizedText !== origin.text ||
       (origin.audioMimeType ? !persisted.wasNewInsert || row.contentType !== "audio" ||
         row.mediaMimeType !== origin.audioMimeType || row.mediaStorageKey !== null || row.transcript !== null ||
+        row.sanitizedTranscript !== null || row.captionText !== null : origin.imageMimeType ? !persisted.wasNewInsert || row.contentType !== "image" ||
+        row.mediaMimeType !== origin.imageMimeType || row.mediaStorageKey !== null || row.transcript !== null ||
         row.sanitizedTranscript !== null || row.captionText !== null : row.contentType !== "text") ||
       row.occurredAt?.getTime() !== origin.occurredAtMs) return false;
   state.binding = { messageId: row.id, conversationId: row.conversationId };
@@ -126,6 +128,11 @@ export function verifiedReaderAdmitsInlineAudio(reader: object): boolean {
   const state = grant && verifiedOrigins.get(grant);
   return Boolean(state?.phase === "reading" && state.read().audioMimeType);
 }
+export function verifiedReaderAdmitsInlineImage(reader: object): boolean {
+  const grant = verifiedReaders.get(reader);
+  const state = grant && verifiedOrigins.get(grant);
+  return Boolean(state?.phase === "reading" && state.read().imageMimeType);
+}
 export function invalidateVerifiedInboundOrigin(grant: VerifiedInboundOriginGrant) {
   verifiedOrigins.delete(grant);
 }
@@ -159,6 +166,26 @@ function admittedAudio(rawMessage: unknown, asset: SyntheticAudioAsset | undefin
   return Object.freeze({ sourceRef: "wa-audio:" + createHash("sha256").update(media.id).digest("hex"),
     inline: Object.freeze({ base64: bytes.toString("base64"), mimeType: media.mime_type }) });
 }
+// Cloud API image descriptor: canonical base64 SHA-256; optional caption
+// is authenticated in the same signed message. No URL is ever retrieved.
+const plainImageMessage = z.strictObject({
+  id: z.string(), from: z.string(), timestamp: z.string(), type: z.literal("image"),
+  image: z.strictObject({ id: z.string(), mime_type: z.enum(["image/jpeg", "image/png"]),
+    sha256: z.string().regex(/^[A-Za-z0-9+/]{43}=$/u), caption: z.string().optional(), url: z.string().optional() }),
+});
+export type SyntheticImageAsset = Readonly<{ mediaId: string; mimeType: string; bytes: Uint8Array }>;
+function admittedImage(rawMessage: unknown, asset: SyntheticImageAsset | undefined) {
+  const parsed = plainImageMessage.safeParse(rawMessage);
+  if (!parsed.success || !asset || !(asset.bytes instanceof Uint8Array) ||
+      asset.bytes.byteLength < 1 || asset.bytes.byteLength > 1_000_000) return null;
+  const media = parsed.data.image;
+  if (!safeId(media.id) || asset.mediaId !== media.id || asset.mimeType !== media.mime_type) return null;
+  const bytes = Buffer.from(asset.bytes);
+  if (createHash("sha256").update(bytes).digest("base64") !== media.sha256) return null;
+  return Object.freeze({ sourceRef: "wa-image:" + createHash("sha256").update(media.id).digest("hex"),
+    inline: Object.freeze({ base64: bytes.toString("base64"), mimeType: media.mime_type }),
+    caption: media.caption ?? null });
+}
 function safeId(value: unknown, limit = 128): value is string {
   return typeof value === "string" && value.length > 0 && value.length <= limit &&
     value.trim() === value && !/[\x00-\x1f\x7f]/u.test(value);
@@ -188,13 +215,13 @@ type MessageSelection = { mode: "explicit"; messageId: string } | { mode: "singl
 export async function verifySignedWhatsAppText(input: SignedTextIngressInput, deps: TextIngressDependencies) {
   return verifySignedText(input, deps, { mode: "explicit", messageId: input.messageId });
 }
-export async function verifyCapturedWhatsAppText(handle: InactiveVerifiedHttpIngress, request: IncomingMessage, deps: TextIngressDependencies, syntheticAudio?: SyntheticAudioAsset) {
+export async function verifyCapturedWhatsAppText(handle: InactiveVerifiedHttpIngress, request: IncomingMessage, deps: TextIngressDependencies, syntheticAudio?: SyntheticAudioAsset, syntheticImage?: SyntheticImageAsset) {
   const captured = consumeInactiveHttpIngress(handle, request);
   if (!captured) return fail("invalid_ingress");
-  return verifySignedText(captured, deps, { mode: "single_channel" }, syntheticAudio);
+  return verifySignedText(captured, deps, { mode: "single_channel" }, syntheticAudio, syntheticImage);
 }
 
-async function verifySignedText(input: SignedBody, deps: TextIngressDependencies, selection: MessageSelection, syntheticAudio?: SyntheticAudioAsset) {
+async function verifySignedText(input: SignedBody, deps: TextIngressDependencies, selection: MessageSelection, syntheticAudio?: SyntheticAudioAsset, syntheticImage?: SyntheticImageAsset) {
   const at = deps.now.getTime();
   if (!positive(deps.maximumTextLength) || deps.maximumTextLength > 1_000_000) return fail("invalid_ingress");
   const monotonicNow = performance.now.bind(performance);
@@ -231,8 +258,13 @@ async function verifySignedText(input: SignedBody, deps: TextIngressDependencies
   const rawMessage = change.value?.messages?.[message.messageIndex];
   const parsed = plainTextMessage.safeParse(rawMessage);
   const audio = parsed.success ? null : admittedAudio(rawMessage, syntheticAudio);
-  if (!parsed.success && !audio || parsed.success && syntheticAudio) return fail("media_authority_unavailable");
+  const image = parsed.success ? null : admittedImage(rawMessage, syntheticImage);
+  if (syntheticAudio && syntheticImage || !parsed.success && !audio && !image ||
+      parsed.success && (syntheticAudio || syntheticImage)) return fail("media_authority_unavailable");
   const text = parsed.success ? parsed.data.text.body : null;
+  const caption = image?.caption ?? null;
+  if (caption !== null && (!caption.trim() || caption.length > deps.maximumTextLength ||
+      Buffer.from(caption, "utf8").toString("utf8") !== caption)) return fail("invalid_ingress");
   if (text !== null && (!text.trim() || text.length > deps.maximumTextLength ||
       Buffer.from(text, "utf8").toString("utf8") !== text))
     return fail("invalid_ingress");
@@ -250,12 +282,12 @@ async function verifySignedText(input: SignedBody, deps: TextIngressDependencies
   const ownerUserId = active[0].userId, connectionId = active[0].id;
   const grant: VerifiedInboundOriginGrant = Object.freeze({ kind: "verified-wa-inbound-origin" });
   const origin = Object.freeze({ userId: ownerUserId, connectionId, phoneNumber: phone, externalMessageId: messageId,
-    text, ...(audio ? { audioMimeType: audio.inline.mimeType } : {}), occurredAtMs: occurredAt, connectionCreatedAtMs: active[0].createdAt.getTime(),
+    text, ...(audio ? { audioMimeType: audio.inline.mimeType } : {}), ...(image ? { imageMimeType: image.inline.mimeType } : {}), occurredAtMs: occurredAt, connectionCreatedAtMs: active[0].createdAt.getTime(),
     connectionUpdatedAtMs: active[0].updatedAt.getTime() });
   // Only the signed-byte verifier can issue this one-shot in-process handle.
   // Never use a caller's plaintext/ids as a substitute for this authority.
   verifiedOrigins.set(grant, { phase: "fresh", read: () => Object.freeze({ ...origin, observedAtMs: currentAt() }) });
   return { status: "verified" as const, snapshot: Object.freeze({
-    at, currentAt, channel, messageId, phone, occurredAt, text, audio, active, ownerUserId, connectionId, grant,
+    at, currentAt, channel, messageId, phone, occurredAt, text, audio, image, active, ownerUserId, connectionId, grant,
   }) };
 }
