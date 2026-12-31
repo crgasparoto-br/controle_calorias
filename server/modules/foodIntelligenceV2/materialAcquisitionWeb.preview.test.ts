@@ -904,6 +904,29 @@ describe("inactive R6 opt-in through the existing authenticated native Web text 
         expect(matchesNativeWebClarificationOperation(admitted.sourceReader, {
           ...proof, operation: { ...proof.operation, mealOperation: { ...selection.operation, date: "2026-01-02" } },
         })).toBe(false);
+        // Structurally parseable but nonliteral values are not exact evidence.
+        const padded = {
+          ...proof, operation: { ...proof.operation, mealOperation: { ...selection.operation, targetMeal: " Almoço " } },
+        };
+        expect(matchesNativeWebOriginalText(admitted.sourceReader, padded)).toBe(false);
+        expect(matchesNativeWebClarificationOperation(admitted.sourceReader, padded)).toBe(false);
+        expect(matchesNativeWebOriginalText(admitted.sourceReader, {
+          ...proof, operation: { ...proof.operation, revisions: { ...proof.operation.revisions, lexicon: " " + revisions.lexicon } },
+        })).toBe(false);
+        const extraEnvelopeField = { ...proof, operation: { ...proof.operation, unrelated: "unexpected" } };
+        const extraOperationField = {
+          ...proof, operation: { ...proof.operation, mealOperation: { ...selection.operation, unrelated: "unexpected" } },
+        };
+        expect(matchesNativeWebOriginalText(admitted.sourceReader, extraEnvelopeField)).toBe(false);
+        expect(matchesNativeWebOriginalText(admitted.sourceReader, extraOperationField)).toBe(false);
+        expect(matchesNativeWebClarificationOperation(admitted.sourceReader, extraOperationField)).toBe(false);
+        // Alternate ISO spelling of the identical instant is not the pinned
+        // evidence clock; a failed comparison never changes the true proof.
+        expect(matchesNativeWebOriginalText(admitted.sourceReader, {
+          ...proof, lexicalAtUtc: proof.lexicalAtUtc.replace(/Z$/u, "+00:00"),
+        })).toBe(false);
+        expect(matchesNativeWebOriginalText(admitted.sourceReader, proof)).toBe(true);
+        expect(matchesNativeWebClarificationOperation(admitted.sourceReader, proof)).toBe(true);
         expect(matchesNativeWebClarificationOperation(admitted.sourceReader, {
           ...proof, originalDigest: "0".repeat(64),
         })).toBe(false);
