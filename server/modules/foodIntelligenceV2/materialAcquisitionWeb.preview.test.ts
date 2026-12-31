@@ -111,7 +111,7 @@ function fixture() {
       now: admission.now, lexicon: lexical, knowledge, syntheticTransport: transport.handle };
   }
   function dependencies(admission: AdmittedMaterialTurn, report: "exact" | "empty" = "exact",
-    transcript?: string, enableTranscription = true, provisionalMiss = false) {
+    transcript?: string, enableTranscription = true, provisionalMiss = false, occurrenceText = text) {
     // Independent test input: the current utterance's single declared whole
     // occurrence, not a parser-derived expected answer. The source ID is
     // determined by the canonical server-owned trace of this actual request.
@@ -125,7 +125,7 @@ function fixture() {
       ...(transcript !== undefined ? { transcripts: [transcript], enableTranscription } : {}),
       ...(provisionalMiss ? { provisionalMiss: true } : {}),
       reports: [JSON.stringify(report === "exact" ? {
-        ...empty, textualOccurrences: [{ sourceRef, span: { start: 0, end: text.length } }],
+        ...empty, textualOccurrences: [{ sourceRef, span: { start: 0, end: occurrenceText.length } }],
       } : empty)],
     });
     transports.push(transport);
@@ -1173,6 +1173,118 @@ describe("inactive native Web inline audio through authenticated boundary and R6
       });
     }
   );
+});
+
+describe("H05: causal commercial lookup suppression through native Web R5", () => {
+  it.each(["text", "audio_transcript"] as const)("preserves the historical literal and controls the governed lookup in %s", async modality => {
+    // H05-PUBLICA-INDEPENDENTE-01: independent public historical input and
+    // UTF-16 half-open spans fixed before execution, without candidate results.
+    const historical = "20 g queijo MarcaF34 Natural";
+    const expectedSpans = [[5, 11], [12, 20], [21, 28]] as const;
+    expect([historical.slice(0, 2), historical.slice(3, 4),
+      ...expectedSpans.map(([start, end]) => historical.slice(start, end))])
+      .toEqual(["20", "g", "queijo", "MarcaF34", "Natural"]);
+    const account = await syntheticUser("h05-" + modality);
+    const cases = [true, false].map(skip => ({ skip, state: fixture() }));
+    const lookupRequests: Array<Parameters<FoodKnowledgeStore["readLocal"]>[0]> = [];
+    let turnIndex = 0;
+    await withNativeRoute(async grant => {
+      const selected = cases[turnIndex++];
+      expect(selected).toBeDefined();
+      const { skip, state } = selected;
+      const scope = getCurrentAiUsageScope();
+      expect(scope?.userId).toBe(account.user.id);
+      vi.mocked(state.knowledge.readLocal).mockResolvedValue({ kind: "miss", reason: "not_found" });
+      vi.mocked(state.knowledge.readPendingEvidence).mockResolvedValue(null);
+      const fromAudio = modality === "audio_transcript";
+      const admitted = fromAudio ? state.prepareAudio(grant) : state.prepare(grant);
+      expect(admitted.authenticatedOwnerUserId).toBe(account.user.id);
+      if (fromAudio) {
+        expect(admitted.original.audio).toMatchObject({ transcript: null, inline: audio });
+        expect(admitted.original.text).toBeUndefined();
+      } else {
+        expect(admitted.original.text).toBe(historical);
+        expect(admitted.original.audio).toBeUndefined();
+      }
+      const originalSha256 = digestOriginalMaterialTurn(admitted.original);
+      const dependencies = state.dependencies(admitted, "exact", fromAudio ? historical : undefined,
+        true, true, historical);
+      const result = await acquireMaterialTurn(admitted.original, account.user.id,
+        { ...dependencies, skipCommercialNutritionSearch: skip });
+      expect(getCurrentAiUsageScope()).toBe(scope);
+      expect(result.status).toBe("prepared");
+      expect(result.acquisition).toEqual({ capability: "MEAL_TEXT", attempted: true });
+      expect(result.sourceContext.sources).toHaveLength(1);
+      const source = result.sourceContext.sources[0];
+      expect(source).toMatchObject({ origin: fromAudio ? "transcription" : "text",
+        rawText: historical, status: "available" });
+      if (fromAudio) expect(result.transcription).toEqual({
+        originalSha256, bytesSha256: audioDigest, mimeType: "audio/wav", sourceRef: source.sourceRef,
+        attempted: true, status: "transcribed",
+        transcriptSha256: createHash("sha256").update(historical).digest("hex"),
+      });
+      else expect(result.transcription).toBeUndefined();
+      expect(result.observations).toHaveLength(1);
+      const row = result.observations[0];
+      expect(row).toMatchObject({ modality, rawInput: historical,
+        quantityHints: { value: 20, unit: "g" },
+        surfaceSpan: { sourceRef: source.sourceRef, span: { start: 0, end: 28 }, region: null } });
+      expect(row.evidence.filter(e => e.field === "quantity.value")).toEqual([
+        expect.objectContaining({ value: 20, unit: "g", anchor: { sourceRef: source.sourceRef,
+          span: { start: 0, end: 4 }, region: null } }),
+      ]);
+      // The literal may remain one nominal designation. Do not require the
+      // invented assignment of brand/variant or a governed identity.
+      // Independent designation is not a canonical identity: bind the value
+      // as well as the anchor, so retaining a span while truncating its
+      // qualifiers cannot satisfy this oracle.
+      expect(row.identityHints.foodName).toBe("queijo marcaf34 natural");
+      expect(row.evidence.filter(e => e.field === "identity.foodName")).toEqual([
+        expect.objectContaining({ value: "queijo MarcaF34 Natural", unit: null,
+          anchor: { sourceRef: source.sourceRef, span: { start: 5, end: 28 }, region: null } }),
+      ]);
+      const identitySpans = row.evidence.filter(e => e.field.startsWith("identity.") &&
+        e.anchor.sourceRef === source.sourceRef && e.anchor.span !== null).map(e => e.anchor.span!);
+      for (const [start, end] of expectedSpans) {
+        expect(identitySpans.some(span => span.start <= start && span.end >= end)).toBe(true);
+      }
+      expect(result.decisions).toHaveLength(1);
+      expect(result.decisions[0]).toMatchObject({
+        materialState: "independent", scalarProof: { profile: "r4-source-exact" },
+        identity: { foodEntityId: null, variantId: null, canonicalName: null },
+        quantity: { grams: 20 }, nutrition: { consumed: null },
+      });
+      expect(state.knowledge.readLocal).toHaveBeenCalledTimes(1);
+      expect(state.knowledge.readPendingEvidence).toHaveBeenCalledTimes(1);
+      const lookup = vi.mocked(state.knowledge.readLocal).mock.calls[0][0];
+      // normalizeFoodName's public contract lowercases this literal, retaining
+      // all three tokens. Do not derive the reference from the observed row.
+      expect(lookup).toMatchObject({ userId: account.user.id,
+        normalizedName: "queijo marcaf34 natural" });
+      expect(vi.mocked(state.knowledge.readPendingEvidence).mock.calls[0][0]).toEqual(lookup);
+      lookupRequests.push(lookup);
+      expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+      const transport = state.transports[0];
+      expect(transport.observedRequests()).toHaveLength(1);
+      expect(transport.observedAudioRequests()).toHaveLength(fromAudio ? 1 : 0);
+      expect(transport.observedProvisionalCalls()).toBe(skip ? 0 : 1);
+      return { status: result.status };
+    }, async request => {
+      for (const _selected of cases) {
+        const response = await request(modality === "audio_transcript" ?
+          { source: "web", audio } : { source: "web", text: historical }, account.token);
+        expect(response.status).toBe(200);
+        expect(response.body.result.data.json.status).toBe("prepared");
+      }
+    });
+    expect(turnIndex).toBe(2);
+    expect(lookupRequests).toHaveLength(2);
+    // Both control turns are genuine fresh grants. Their clock may advance,
+    // but the factual lookup scope/inputs must not change with suppression.
+    const { now: _firstClock, ...suppressed } = lookupRequests[0];
+    const { now: _secondClock, ...enabled } = lookupRequests[1];
+    expect(enabled).toEqual(suppressed);
+  });
 });
 
 describe("inactive native Web inline audio through authenticated boundary and R5", () => {
