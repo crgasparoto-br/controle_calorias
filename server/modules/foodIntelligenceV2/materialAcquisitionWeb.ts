@@ -1,13 +1,25 @@
 /** Read-only, one-shot native Web source admission. Canonical R5
  * materialAcquisition owns all execution; no upload, draft, history inference,
  * user-supplied identity or alternate resolver. */
-import { readNativeWebDraftGrant, isNativeWebDraftGrantActive,
+import { createHash } from "node:crypto";
+import { readNativeWebDraftGrant, isNativeWebDraftGrantActive, isNativeWebDraftScopeActive,
   type NativeWebDraftGrant } from "../meals/processDraftHandler";
-import { FOOD_OPERATION_ENVELOPE_SCHEMA_VERSION } from "./contracts";
+import { DEFAULT_FOOD_LOCALE, FOOD_OPERATION_ENVELOPE_SCHEMA_VERSION } from "./contracts";
 import { foodOperationEnvelopeSchema, type FoodOperationEnvelope } from "./schemas";
-import { digestOriginalMaterialTurn, sourceTurnSchema, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
+import { digestOriginalMaterialTurn, materialSourceRef, sourceTurnSchema, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
 import type { MaterialContextReader, MaterialContextScope } from "./materialAcquisitionContext";
+import { createPinnedLinguisticReader, type GovernedLexiconEntry, type LinguisticLexiconStore } from "./linguisticComprehension";
 
+type OriginalTextProof = Readonly<{
+  originalDigest: string; operation: FoodOperationEnvelope;
+  sourceRef: string; rawText: string; lexicalAtUtc: string;
+}>;
+type PreparedTextLexicalAuthority = Readonly<{
+  adapter: LinguisticLexiconStore; load: LinguisticLexiconStore["load"];
+}>;
+type NativeTextLexicalSnapshot = Readonly<{
+  reader: LinguisticLexiconStore; entries: readonly GovernedLexiconEntry[];
+}>;
 type NativeWebBinding = Readonly<{
   grant: NativeWebDraftGrant;
   contextReader: MaterialContextReader;
@@ -15,6 +27,10 @@ type NativeWebBinding = Readonly<{
   admitsText: boolean;
   admitsInlineAudio: boolean;
   admitsInlineImage: boolean;
+  matchesOriginalText(proof: OriginalTextProof): boolean;
+  terminalMetricAdapter?: LinguisticLexiconStore;
+  loadTerminalMetricSnapshot?: () => Promise<NativeTextLexicalSnapshot>;
+  terminalMetricSnapshotDigest(proof: OriginalTextProof, lexicalReader: LinguisticLexiconStore): string | null;
 }>;
 const nativeReaders = new WeakMap<object, NativeWebBinding>();
 export function nativeWebBindingForReader(reader: object) {
@@ -23,10 +39,36 @@ export function nativeWebBindingForReader(reader: object) {
   return nativeReaders.get(reader) ?? null;
 }
 
+/** Only the existing consumed, active native source reader can attest its exact
+ * original text. No caller-supplied marker, new credential or mint. */
+export function matchesNativeWebOriginalText(reader: object, proof: OriginalTextProof): boolean {
+  return nativeReaders.get(reader)?.matchesOriginalText(proof) === true;
+}
+
+/** A verifier, never a setter: even equal entries in a substituted reader
+ * cannot supply the snapshot actually acquired for this native grant. */
+export function nativeWebTerminalMetricSnapshotDigest(reader: object, proof: OriginalTextProof,
+  lexicalReader: LinguisticLexiconStore): string | null {
+  return nativeReaders.get(reader)?.terminalMetricSnapshotDigest(proof, lexicalReader) ?? null;
+}
+
 type NativeWebDependencies = {
   revisions: FoodOperationEnvelope["revisions"];
   contextReader: MaterialContextReader;
 };
+
+/** Internal inactive server-composition preparation. Capture the actual
+ * governed adapter and read function before a native grant exists; a holder
+ * of an active live grant cannot register an arbitrary substitute here. */
+export function createInactiveNativeWebR6TextPreparation(deps: NativeWebDependencies & {
+  lexicon: LinguisticLexiconStore;
+}) {
+  if (isNativeWebDraftScopeActive()) throw new TypeError("Native Web lexical composition must precede source admission");
+  const adapter = deps.lexicon;
+  const authority: PreparedTextLexicalAuthority = Object.freeze({ adapter, load: adapter.load.bind(adapter) });
+  const captured = Object.freeze({ revisions: structuredClone(deps.revisions), contextReader: deps.contextReader });
+  return (grant: NativeWebDraftGrant) => prepareInactiveNativeWebSource(grant, captured, "text", authority);
+}
 
 export function prepareInactiveNativeWebText(grant: NativeWebDraftGrant, deps: NativeWebDependencies): AdmittedMaterialTurn {
   return prepareInactiveNativeWebSource(grant, deps, "text");
@@ -45,7 +87,8 @@ export function prepareInactiveNativeWebMixed(grant: NativeWebDraftGrant, deps: 
 }
 
 function prepareInactiveNativeWebSource(grant: NativeWebDraftGrant, deps: NativeWebDependencies,
-  modality: "text" | "audio" | "image" | "mixed"): AdmittedMaterialTurn {
+  modality: "text" | "audio" | "image" | "mixed",
+  preparedLexical?: PreparedTextLexicalAuthority): AdmittedMaterialTurn {
   const native = readNativeWebDraftGrant(grant);
   if (!native || (modality === "mixed" ? native.modality !== "caption" && native.modality !== "multimodal" :
       native.modality !== modality)) throw new TypeError("Native Web draft source unavailable");
@@ -98,11 +141,49 @@ function prepareInactiveNativeWebSource(grant: NativeWebDraftGrant, deps: Native
       return result;
     },
   });
+  let lexicalReadConsumed = false;
+  let ownedLexical: Readonly<{ reader: LinguisticLexiconStore; digest: string }> | null = null;
+  const matchesOriginalText = (proof: OriginalTextProof) => {
+    if (!admitted || native.modality !== "text" || original.text === undefined ||
+        !isNativeWebDraftGrantActive(grant, ownerUserId)) return false;
+    const { contextSources: _context, ...offered } = proof.operation;
+    const checked = foodOperationEnvelopeSchema.omit({ contextSources: true }).safeParse(offered);
+    return checked.success && JSON.stringify(checked.data) === JSON.stringify(operation) &&
+      proof.originalDigest === sha256 && proof.sourceRef === materialSourceRef(original, "text") &&
+      proof.rawText === original.text && proof.lexicalAtUtc === at;
+  };
+  // Only the captured adapter can load this snapshot, and only after the
+  // original reader has been actually admitted once. No post-issuance binding.
+  const loadTerminalMetricSnapshot = preparedLexical ? async (): Promise<NativeTextLexicalSnapshot> => {
+    if (!admitted || lexicalReadConsumed || native.modality !== "text")
+      throw new TypeError("Native Web lexical source admission");
+    lexicalReadConsumed = true;
+    assertActive();
+    const entries = structuredClone(await preparedLexical.load({
+      locale: DEFAULT_FOOD_LOCALE, ownerUserId, revision: operation.revisions.lexicon, now: new Date(at),
+    }));
+    assertActive();
+    if (entries.length > 5000) throw new TypeError("Material lexical snapshot limit");
+    // The private reader owns an additional clone; the caller receives only
+    // a detached copy. Dates and entry objects cannot mutate the owned bytes.
+    const reader = Object.freeze(createPinnedLinguisticReader(entries, {
+      ownerUserId, revision: operation.revisions.lexicon, lexicalAtUtc: at,
+    }));
+    ownedLexical = Object.freeze({ reader, digest: createHash("sha256").update(JSON.stringify(entries)).digest("hex") });
+    return Object.freeze({ reader, entries: structuredClone(entries) });
+  } : undefined;
   assertActive();
   nativeReaders.set(sourceReader, Object.freeze({ grant, contextReader,
     admitsText: original.text !== undefined,
     admitsInlineAudio: original.audio?.inline !== undefined,
-    admitsInlineImage: original.image?.inline !== undefined }));
+    admitsInlineImage: original.image?.inline !== undefined,
+    matchesOriginalText,
+    terminalMetricAdapter: preparedLexical?.adapter,
+    loadTerminalMetricSnapshot,
+    terminalMetricSnapshotDigest(proof: OriginalTextProof, lexicalReader: LinguisticLexiconStore) {
+      return matchesOriginalText(proof) && ownedLexical && ownedLexical.reader === lexicalReader ? ownedLexical.digest : null;
+    },
+  }));
   return Object.freeze({ status: "admitted", original: structuredClone(original),
     authenticatedOwnerUserId: ownerUserId, sourceReader, contextReader,
     get now() { return new Date(receivedAtMs); } });

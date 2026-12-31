@@ -8,7 +8,8 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { diagnoseFoodMaterialClarificationEvidence, foldFoodSurface, projectFoodLexicalMaterialObservation,
-  isLexicalMaterialScalarCandidate, type LinguisticLexiconStore } from "./linguisticComprehension";
+  isLexicalMaterialScalarCandidate, GOVERNED_TERMINAL_METRIC_TEXT, type LinguisticLexiconStore } from "./linguisticComprehension";
+import { nativeWebTerminalMetricSnapshotDigest } from "./materialAcquisitionWeb";
 import { normalizeFoodName } from "../../../scripts/import-foods/normalize_food_name";
 import { FOOD_CONTRACT_LIMITS, FOOD_QUANTITY_EPSILON, FOOD_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION, normalizeUnitToken } from "./contracts";
 import { wholeQuantityEvidenceField, unresolvedStatus } from "./materialObservationSchemas";
@@ -874,7 +875,10 @@ function initialResolutionDecision(
   };
 }
 
-type CanonicalScalarAuthority = { now: Date; lexicon: LinguisticLexiconStore };
+type CanonicalScalarAuthority = {
+  now: Date; lexicon: LinguisticLexiconStore;
+  nativeOriginalText?: Readonly<{ reader: object; originalDigest: string }>;
+};
 
 /**
  * Structural agreement of a wire is not authority to spend its quantity.
@@ -890,6 +894,7 @@ async function canonicalScalarProof(
   lexiconRevision: string,
   authority: CanonicalScalarAuthority | undefined,
   lexicalProfile: boolean,
+  governedTerminalMetricText?: typeof GOVERNED_TERMINAL_METRIC_TEXT,
 ): Promise<{
   proof: { profile: "r4-source-exact" | "r6-lexical-source-exact"; lexicalAtUtc: string; lexiconSnapshotDigest: string };
   lexicalEligible: ReadonlySet<string>;
@@ -932,7 +937,7 @@ async function canonicalScalarProof(
             request.locale !== "pt-BR" || request.now.toISOString() !== lexicalAtUtc)
           throw new TypeError("Snapshot lexical incompatível");
         return structuredClone(entries);
-      } });
+      } }, governedTerminalMetricText);
       if (produced.ok) produced.observations.forEach(remember);
       else if (produced.reason === "unproven-material") {
         produced.observations.forEach(remember);
@@ -1047,9 +1052,25 @@ export async function resolveFoodObservations(
       throw new TypeError("Material multimodal: revisão de léxico incompatível");
     const clock = scalarAuthority?.now;
     const lexicon = scalarAuthority?.lexicon;
+    const nativeText = scalarAuthority?.nativeOriginalText;
+    const nativeOriginalText = nativeText ? Object.freeze({
+      reader: nativeText.reader, originalDigest: nativeText.originalDigest,
+    }) : undefined;
     const lexicalAuthority = clock instanceof Date && typeof lexicon?.load === "function"
       ? { now: new Date(clock.getTime()), lexicon: { load: lexicon.load.bind(lexicon) } }
       : undefined;
+    const originalText = sourceContext.data.sources.length === 1 && sourceContext.data.sources[0].origin === "text" &&
+      sourceContext.data.sources[0].status === availableSourceStatus.value
+      ? sourceContext.data.sources[0] : null;
+    const boundNativeDigest = () => nativeOriginalText && originalText && lexicalAuthority && lexicon &&
+      lexicalProfile && sourceContext.data.associations.length === 0 && sourceContext.data.independence.length === 0 &&
+      Number.isFinite(lexicalAuthority.now.getTime()) ? nativeWebTerminalMetricSnapshotDigest(nativeOriginalText.reader, {
+        originalDigest: nativeOriginalText.originalDigest, operation: execution,
+        sourceRef: originalText.sourceRef, rawText: originalText.rawText,
+        lexicalAtUtc: lexicalAuthority.now.toISOString(),
+      }, lexicon) : null;
+    const expectedNativeDigest = boundNativeDigest();
+    if (nativeOriginalText && expectedNativeDigest === null) throw new TypeError("Native Web lexical snapshot authority");
     const readOnlyStore: FoodKnowledgeStore = {
       readLocal: store.readLocal.bind(store),
       readPendingEvidence: store.readPendingEvidence.bind(store),
@@ -1058,8 +1079,12 @@ export async function resolveFoodObservations(
     // The current governed external provisional boundary, not the uncalibrated
     // historical semantic catalog search. Local reads remain enabled.
     const lookup = skipCommercialNutritionSearch ? undefined : externalLookup;
-    const canonical = await canonicalScalarProof(observations, sourceContext.data,
-      execution.revisions.lexicon, lexicalAuthority, lexicalProfile);
+    const canonical = await canonicalScalarProof(
+      observations, sourceContext.data, execution.revisions.lexicon, lexicalAuthority, lexicalProfile,
+      nativeOriginalText ? GOVERNED_TERMINAL_METRIC_TEXT : undefined);
+    if (nativeOriginalText && (boundNativeDigest() !== expectedNativeDigest ||
+        canonical && canonical.proof.lexiconSnapshotDigest !== expectedNativeDigest))
+      throw new TypeError("Native Web lexical snapshot authority lost");
     const scalarProof = canonical?.proof ?? null;
     if (scalarProof) context.now = new Date(scalarProof.lexicalAtUtc);
     // An unresolved owner may affect any non-independent observation. Explicit

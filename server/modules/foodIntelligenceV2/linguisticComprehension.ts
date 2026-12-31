@@ -6,7 +6,7 @@
 import { z } from "zod";
 import { DEFAULT_FOOD_LOCALE, FOOD_CONTRACT_LIMITS, FOOD_INPUT_TYPES, FOOD_MATERIAL_CLARIFICATION_OBSERVATION_SCHEMA_VERSION, FOOD_MATERIAL_OBSERVATION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION } from "./contracts";
 import { foodQualifierSchema } from "./schemaShared";
-import { foldFoodSurface, readQuantity, recognizedUnit, splitFoodSurface, trimSpan } from "./linguisticSurface";
+import { foldFoodSurface, readQuantity, recognizedUnit, splitFoodSurface, trimSpan, readTerminalMetricSlots } from "./linguisticSurface";
 import type { ExplicitIngredientAffirmation, ExplicitIngredientMeasure, ExplicitIngredientNegation, PendingIncrementCue, PendingIncrementMode, FoodQuantitySourceSpans, GovernedUnitAlias, MaterialSegmentSyntax, Segment, Span } from "./linguisticSurface";
 export { foldFoodSurface, splitFoodSurface } from "./linguisticSurface";
 import {
@@ -255,6 +255,7 @@ function detectQualifiers(name: string): FoodObservation["identityHints"]["quali
 const observationIdForPart = (sourceRef: string, index: number) => sourceRef.slice(0, 145) + ":obs:" + index;
 type AffectedMaterial = Pick<FoodObservation, "observationId" | "surfaceSpan">;
 type MaterialProjection = {
+  governedTerminalMetricText?: typeof GOVERNED_TERMINAL_METRIC_TEXT;
   facts: Map<string, ExplicitIngredientMeasure | ExplicitIngredientNegation | ExplicitIngredientAffirmation | null>;
   proveUnmeasuredAffirmation?: true;
   withheld: Map<number, AffectedMaterial>;
@@ -287,6 +288,7 @@ function stagePendingIncrement(
 function buildObservation(
   request: LinguisticRequest, segment: Segment, index: number, governedUnits: readonly GovernedUnitAlias[] = [],
   preciseSourceEvidence = false, expectedConflictingUnitName?: Span, expectedUncertainServingName?: Span,
+  terminalMetric?: NonNullable<ReturnType<typeof readTerminalMetricSlots>>,
 ): FoodObservation {
   const locale = request.locale === undefined || request.locale === null
     ? { requested: null, effective: DEFAULT_FOOD_LOCALE, status: "defaulted" as const }
@@ -297,6 +299,15 @@ function buildObservation(
   const foodSegment = foodOnlySpan(request.rawText, segment);
   const sourceSpans: FoodQuantitySourceSpans | undefined = preciseSourceEvidence || expectedUncertainServingName ? {} : undefined;
   const quantity = supported ? readQuantity(foodSegment.text, governedUnits, false, sourceSpans) : null;
+  if (quantity && terminalMetric && sourceSpans) {
+    quantity.name = foodSegment.text.slice(terminalMetric.name.start, terminalMetric.name.end);
+    quantity.value = terminalMetric.measure.value;
+    quantity.unit = terminalMetric.measure.unit;
+    quantity.servingText = terminalMetric.measure.text;
+    quantity.uncertain = false;
+    sourceSpans.name = terminalMetric.name;
+    sourceSpans.quantity = { start: terminalMetric.measure.start, end: terminalMetric.measure.end };
+  }
   const candidateName = sourceSpans?.nameAfterConflictingUnit;
   const conflictingName = expectedConflictingUnitName && candidateName &&
     foodSegment.start + candidateName.start === expectedConflictingUnitName.start &&
@@ -580,6 +591,7 @@ export async function comprehendFoodLanguage(
   interpreter?: ResidualInterpreter,
   material?: MaterialProjection,
 ): Promise<FoodObservation[]> {
+  const [textModality] = FOOD_INPUT_TYPES;
   if (!request.rawText.trim() || request.rawText.length > FOOD_CONTRACT_LIMITS.rawText ||
       !request.sourceRef.trim() || request.sourceRef.length > 145 ||
       !request.lexiconRevision.trim() || request.lexiconRevision.length > FOOD_CONTRACT_LIMITS.shortText ||
@@ -710,6 +722,34 @@ export async function comprehendFoodLanguage(
         const expected = { start: food.start + candidate.start, end: food.start + candidate.end };
         observation = buildObservation(request, part, i, units, false, undefined, expected);
         exactChoice = selectLexicon(entries, observation.identityHints.foodName ?? "", request.ownerUserId, now);
+      }
+    }
+    // Only the explicitly selected inactive native-text lexical path can
+    // ask S1 for these slots. Its caller/replay separately owns admission.
+    if (material?.governedTerminalMetricText === GOVERNED_TERMINAL_METRIC_TEXT &&
+        request.modality === textModality && parsedParts.length === 1 && segmentSyntax &&
+        !segmentSyntax.materialOperator && !segmentSyntax.continuation &&
+        !segmentSyntax.withheldScope && !segmentSyntax.possibleLateVetoScope &&
+        !segmentSyntax.measure && !segmentSyntax.negation && !segmentSyntax.affirmation &&
+        !segmentSyntax.pendingIncrement && !segmentSyntax.ambiguousCommaWritten &&
+        !exactChoice.selected && !exactChoice.competing.length && !observation.alternatives.length &&
+        observation.quantityHints.value === null && observation.quantityHints.unit === null &&
+        observation.identityHints.qualifiers.length === 0) {
+      const food = foodOnlySpan(request.rawText, part);
+      if (food.start === part.start && food.end === part.end &&
+          part.start === request.rawText.length - request.rawText.trimStart().length &&
+          part.end === request.rawText.trimEnd().length) {
+        const terminal = readTerminalMetricSlots(food.text, units);
+        if (terminal) {
+          const literal = food.text.slice(terminal.name.start, terminal.name.end);
+          if (!units.some(unit => unit.term === foldFoodSurface(literal) ||
+              unit.term === foldFoodSurface(food.text)) &&
+              hasGovernedNominalRole(entries, literal, request.ownerUserId, now) &&
+              detectQualifiers(literal).length === 0) {
+            observation = buildObservation(request, part, i, units, true, undefined, undefined, terminal);
+            exactChoice = selectLexicon(entries, observation.identityHints.foodName ?? "", request.ownerUserId, now);
+          }
+        }
       }
     }
     let conflictingUnitPending = false;
@@ -927,10 +967,14 @@ export type FoodMaterialClarificationLanguageResult =
       })[];
       observations: FoodMaterialClarificationObservation[] };
 
+/** Pure opt-in lexical production selector, not a source grant. Only the
+ * native R6 admission and canonical replay may spend its exact evidence. */
+export const GOVERNED_TERMINAL_METRIC_TEXT = Symbol("governed-terminal-metric-text");
 /** Explicit R4 diagnostic: reuses the existing splitter and pending projection.
  * No provider, operation, persistence, or legacy consumer accepts these rows. */
 export async function diagnoseFoodMaterialClarificationEvidence(
   request: LinguisticRequest, lexicon: LinguisticLexiconStore,
+  governedTerminalMetricText?: typeof GOVERNED_TERMINAL_METRIC_TEXT,
 ): Promise<FoodMaterialClarificationLanguageResult> {
   if (!(request.now instanceof Date) || !Number.isFinite(request.now.getTime())) {
     return { ok: false, reason: "unsupported-input" };
@@ -940,7 +984,7 @@ export async function diagnoseFoodMaterialClarificationEvidence(
   const written = new Map<string, FoodClarificationEvidence>();
   const affectedWritten = new Map<string, WrittenAffectedMeasure>();
   const result = await collectFoodMaterialLanguage(snapshot, lexicon, {
-    pending, written, affectedWritten,
+    pending, written, affectedWritten, governedTerminalMetricText,
     pendingIncrementMode: { allowUnquantified: true, retainWrittenMeasure: true },
   });
   if (!("observations" in result)) return result;
@@ -1083,13 +1127,14 @@ function exactPriorOwnerIds(pending: FoodMaterialObservation, mentions: readonly
 async function collectFoodMaterialLanguage(
   request: LinguisticRequest, lexicon: LinguisticLexiconStore,
   {
-    pending, pendingIncrementMode, written, affectedWritten, proveUnmeasuredAffirmation,
+    pending, pendingIncrementMode, written, affectedWritten, proveUnmeasuredAffirmation, governedTerminalMetricText,
   }: {
     pending?: Map<string, FoodMaterialObservation>;
     pendingIncrementMode?: PendingIncrementMode;
     written?: Map<string, FoodClarificationEvidence>;
     affectedWritten?: Map<string, WrittenAffectedMeasure>;
     proveUnmeasuredAffirmation?: true;
+    governedTerminalMetricText?: typeof GOVERNED_TERMINAL_METRIC_TEXT;
   } = {},
 ): Promise<FoodMaterialLanguageResult> {
   const [textModality, transcriptModality] = FOOD_INPUT_TYPES;
@@ -1102,7 +1147,7 @@ async function collectFoodMaterialLanguage(
     facts: new Map(), withheld: new Map(),
     lateVetoes: proveUnmeasuredAffirmation ? new Map() : undefined,
     pendingIncrements: pending ? new Map() : undefined, pendingIncrementMode, affectedWritten,
-    proveUnmeasuredAffirmation,
+    proveUnmeasuredAffirmation, governedTerminalMetricText,
   };
   const base = await comprehendFoodLanguage({
     ...request, shouldInterpretResidual: undefined, interpreterVersion: undefined,

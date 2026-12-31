@@ -31,16 +31,16 @@ import { foodOperationEnvelopeSchema, parseFoodMultisourceMaterialObservationBat
 import { availableSourceStatus, unavailableSourceStatus } from "./materialMultisourceSchemas";
 import type { WrittenAffectedMeasure } from "./materialObservationSchemas";
 import { diagnoseFoodMaterialClarificationEvidence, createPinnedLinguisticReader,
-  projectFoodLexicalMaterialObservation, type LinguisticLexiconStore } from "./linguisticComprehension";
+  projectFoodLexicalMaterialObservation, GOVERNED_TERMINAL_METRIC_TEXT, type LinguisticLexiconStore } from "./linguisticComprehension";
 import { isUnqualifiedSpoonUnit, readWrittenMetricPhrase, readQuantity, type FoodQuantitySourceSpans } from "./linguisticSurface";
 import { resolveFoodObservations } from "./resolver";
 import type { FoodKnowledgeStore } from "./knowledgeRead";
 import { ensureCurrentVerifiedSourceAllowed, isCurrentVerifiedSourceScopeActive } from "../../_core/effectFenceContext";
 import { verifiedGrantForSourceReader, verifiedReaderAdmitsInlineAudio, verifiedReaderAdmitsInlineImage } from "../whatsapp/verifiedTextIngress";
 import { isNativeWebDraftGrantActive, isNativeWebDraftScopeActive, type NativeWebDraftGrant } from "../meals/processDraftHandler";
-import { nativeWebBindingForReader } from "./materialAcquisitionWeb";
+import { nativeWebBindingForReader, nativeWebTerminalMetricSnapshotDigest } from "./materialAcquisitionWeb";
 import { readMaterialContext, type MaterialContextReader } from "./materialAcquisitionContext";
-import { digestOriginalMaterialTurn, sourceTurnSchema, originalSourceDigestSchema,
+import { digestOriginalMaterialTurn, materialSourceRef as ref, sourceTurnSchema, originalSourceDigestSchema,
   type SourceTurn, type MaterialOriginalTurnReader } from "./materialAcquisitionSource";
 export { digestOriginalMaterialTurn, type MaterialOriginalTurnReader } from "./materialAcquisitionSource";
 import { consumeMaterialSyntheticTransport, type MaterialSyntheticTransport } from "./materialAcquisitionSyntheticTransport";
@@ -113,11 +113,6 @@ const { $schema: _dialect, ...reportJsonSchema } = z.toJSONSchema(reportSchema, 
 type Report = z.infer<typeof reportSchema>;
 type Capability = "MEAL_TEXT" | "MEAL_VISION";
 
-function ref(turn: SourceTurn, purpose: string) {
-  return `acq:${createHash("sha256").update(JSON.stringify([
-    turn.operation.ownerUserId, turn.operation.traceId, purpose,
-  ])).digest("hex")}`;
-}
 function textAnchor(sourceRef: string, rawText: string, region: FoodAnchor["region"] = null): FoodAnchor {
   return { sourceRef, span: { start: 0, end: rawText.length }, region };
 }
@@ -387,18 +382,23 @@ export async function acquireMaterialTurn(
   // Pin every reference before the first suspension, including the
   // independently authenticated source reader. The data-only handle is
   // consumable exactly once; an object shaped like a handle is insufficient.
-  const verifiedGrant = verifiedGrantForSourceReader(deps.sourceReader);
+  const admittedReader = deps.sourceReader;
+  const verifiedGrant = verifiedGrantForSourceReader(admittedReader);
   if (!verifiedGrant && isCurrentVerifiedSourceScopeActive())
     throw new TypeError("Native verified source reader required");
-  const webBinding = nativeWebBindingForReader(deps.sourceReader);
+  const webBinding = nativeWebBindingForReader(admittedReader);
   const webGrant = webBinding?.grant ?? null;
+  const boundTerminalAdapter = webBinding?.terminalMetricAdapter;
+  const loadOwnedTerminalSnapshot = webBinding?.loadTerminalMetricSnapshot;
+  if (boundTerminalAdapter && (!lexicalRequested || deps.lexicon !== boundTerminalAdapter || !loadOwnedTerminalSnapshot))
+    throw new TypeError("Native Web lexical composition mismatch");
   if (!webGrant && isNativeWebDraftScopeActive()) throw new TypeError("Native Web draft source reader required");
   const nativeInline = turn.audio?.inline;
   const nativeAudioAdmitted = webBinding?.admitsInlineAudio === true;
-  const verifiedAudioAdmitted = verifiedGrant !== null && verifiedReaderAdmitsInlineAudio(deps.sourceReader);
+  const verifiedAudioAdmitted = verifiedGrant !== null && verifiedReaderAdmitsInlineAudio(admittedReader);
   const nativeImage = turn.image?.inline;
   const nativeImageAdmitted = webBinding?.admitsInlineImage === true;
-  const verifiedImageAdmitted = verifiedGrant !== null && verifiedReaderAdmitsInlineImage(deps.sourceReader);
+  const verifiedImageAdmitted = verifiedGrant !== null && verifiedReaderAdmitsInlineImage(admittedReader);
   if (nativeInline && !(webGrant && nativeAudioAdmitted || verifiedAudioAdmitted))
     throw new TypeError("Native audio source required");
   if (verifiedAudioAdmitted && (!nativeInline || turn.text || turn.image || getAiUsageGate() || getCurrentAiUsageScope()))
@@ -428,9 +428,9 @@ export async function acquireMaterialTurn(
   const dispatch = consumeMaterialSyntheticTransport(deps.syntheticTransport);
   if (!dispatch || lexicalRequested && dispatch.externalLookup !== undefined)
     throw new TypeError("Material acquisition transport authority");
-  const readOriginal = deps.sourceReader.readOriginalTurn.bind(deps.sourceReader);
+  const readOriginal = admittedReader.readOriginalTurn.bind(admittedReader);
   const contextReader = { readSource: deps.contextReader.readSource.bind(deps.contextReader) };
-  const lexicalRead = deps.lexicon.load.bind(deps.lexicon);
+  const lexicalRead = boundTerminalAdapter ? undefined : deps.lexicon.load.bind(deps.lexicon);
   const readLocal = deps.knowledge.readLocal.bind(deps.knowledge);
   const readPending = deps.knowledge.readPendingEvidence.bind(deps.knowledge);
   const knowledge: FoodKnowledgeStore = {
@@ -559,10 +559,21 @@ export async function acquireMaterialTurn(
     analysisDataUrl = prepared.analysisDataUrl;
   }
   let entries: Awaited<ReturnType<LinguisticLexiconStore["load"]>>;
+  let pinnedLexicon: LinguisticLexiconStore;
   try {
-    entries = structuredClone(await lexicalRead({ locale: DEFAULT_FOOD_LOCALE, ownerUserId: authenticatedOwnerUserId,
-      revision: envelope.revisions.lexicon, now: new Date(now.getTime()) }));
-    if (entries.length > 5000) throw new TypeError("Material lexical snapshot limit");
+    if (loadOwnedTerminalSnapshot) {
+      const owned = await loadOwnedTerminalSnapshot();
+      entries = owned.entries;
+      pinnedLexicon = owned.reader;
+    } else {
+      if (!lexicalRead) throw new TypeError("Material lexical source unavailable");
+      entries = structuredClone(await lexicalRead({ locale: DEFAULT_FOOD_LOCALE, ownerUserId: authenticatedOwnerUserId,
+        revision: envelope.revisions.lexicon, now: new Date(now.getTime()) }));
+      if (entries.length > 5000) throw new TypeError("Material lexical snapshot limit");
+      pinnedLexicon = createPinnedLinguisticReader(entries, {
+        ownerUserId: authenticatedOwnerUserId, revision: envelope.revisions.lexicon, lexicalAtUtc,
+      });
+    }
   } catch {
     assertWeb();
     retainUnresolvedScalarSources();
@@ -571,9 +582,16 @@ export async function acquireMaterialTurn(
   }
   if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
   assertWeb();
-  const pinnedLexicon = createPinnedLinguisticReader(entries, {
-    ownerUserId: authenticatedOwnerUserId, revision: envelope.revisions.lexicon, lexicalAtUtc,
-  });
+  const originalTextSource = sources.length === 1 && sources[0].origin === "text" &&
+    sources[0].status === availableSourceStatus.value ? sources[0] : null;
+  const nativeOriginalText = loadOwnedTerminalSnapshot
+    ? Object.freeze({ reader: admittedReader, originalDigest }) : undefined;
+  if (nativeOriginalText && (!originalTextSource ||
+      nativeWebTerminalMetricSnapshotDigest(nativeOriginalText.reader, {
+        originalDigest, operation: envelope, sourceRef: originalTextSource.sourceRef,
+        rawText: originalTextSource.rawText, lexicalAtUtc,
+      }, pinnedLexicon) !== createHash("sha256").update(JSON.stringify(entries)).digest("hex")))
+    throw new TypeError("Native Web original text lexical authority lost");
   let textualUnproven = false, textualUnavailable = false;
   let lexicalProjection: FoodLexicalMaterialObservation[] | null = null;
   const withheldRows: Row[] = [];
@@ -591,7 +609,7 @@ export async function acquireMaterialTurn(
       lexiconRevision: envelope.revisions.lexicon, now: new Date(now.getTime()),
       ...(source.origin === "transcription" && source.transcriptionConfidence !== undefined
         ? { transcriptionConfidence: source.transcriptionConfidence } : {}),
-    }, pinnedLexicon); } catch {
+    }, pinnedLexicon, nativeOriginalText ? GOVERNED_TERMINAL_METRIC_TEXT : undefined); } catch {
       assertWeb();
       textualUnavailable = true;
       rows.push(baseRow(source, textAnchor(source.sourceRef, source.rawText), modality, envelope.revisions.lexicon));
@@ -698,7 +716,7 @@ export async function acquireMaterialTurn(
     const decisions = await resolveFoodObservations(lexicalRows,
       { sourceContext, envelope, authenticatedOwnerUserId }, knowledge, {
         materialContractVersion: FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION,
-        scalarAuthority: { now, lexicon: pinnedLexicon },
+        scalarAuthority: { now, lexicon: pinnedLexicon, nativeOriginalText },
         skipCommercialNutritionSearch: true,
       });
     assertWeb();

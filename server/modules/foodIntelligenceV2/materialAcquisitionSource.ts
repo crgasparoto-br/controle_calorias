@@ -45,6 +45,11 @@ export type MaterialOriginalTurnReader = Readonly<{
   readOriginalTurn(scope: { ownerUserId: number; traceId: string; conversationRef: string; turnRef: string; admissionAtUtc: string }):
     Promise<{ original: unknown; sha256: string } | null>;
 }>;
+export function materialSourceRef(turn: SourceTurn, purpose: string) {
+  return `acq:${createHash("sha256").update(JSON.stringify([
+    turn.operation.ownerUserId, turn.operation.traceId, purpose,
+  ])).digest("hex")}`;
+}
 export function digestOriginalMaterialTurn(original: unknown): string {
   const checked = sourceTurnSchema.parse(original);
   // Shape-normalized property order only; no source-string rewrite, inferred

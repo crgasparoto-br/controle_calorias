@@ -574,6 +574,18 @@ export function readWrittenMetricPhrase(
   };
 }
 
+/** Syntactic terminal metric slots, only for a separately proved nominal role.
+ * No food vocabulary, unit inference, or role authority is established here. */
+export function readTerminalMetricSlots(source: string, units: readonly GovernedUnitAlias[]) {
+  const parts = /^([\p{L}][\p{L}\p{M}]*)[ \t]+(\S.*)$/u.exec(source);
+  if (!parts || parseNumber(parts[1]) !== null || recognizedUnit(parts[1]) !== null) return null;
+  const start = source.length - parts[2].length;
+  const written = readWrittenMetricPhrase({ text: parts[2], start, end: source.length }, units);
+  if (!written || written.writtenNominal !== null || written.measure.start !== start ||
+      written.measure.end !== source.length || written.measure.text !== parts[2]) return null;
+  return { name: { start: 0, end: parts[1].length }, measure: written.measure };
+}
+
 function enclosingIndefiniteRanges(text: string): Span[] {
   const enclosedRanges: Span[] = [];
   const starts = new Map<string, string>([['"', '"'], ["'", "'"], ["“", "”"], ["‘", "’"], ["«", "»"], ["(", ")"], ["[", "]"], ["{", "}"]]);
