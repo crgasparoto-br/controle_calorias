@@ -237,3 +237,95 @@ describe("vírgulas decimais não são delimitadores de quantidade (#1341)", () 
     },
   );
 });
+
+describe("período entre medidas explícitas não funde duas superfícies (#1341)", () => {
+  it.each([
+    "125 g de Nabo. 45 g de Pera",
+    "125.5 g de Nabo. 45 g de Pera.",
+    "125,5 g de Nabo. 45 g de Pera",
+    "125 g de Dr. 45 g de Pera",
+  ])("retém %s sem atribuir a primeira medida ao nome composto", raw => {
+    const segments = splitFoodSurface(raw);
+    expect(segments).toEqual([{ text: raw, start: 0, end: raw.length }]);
+    const slots: FoodQuantitySourceSpans = {};
+    expect(readQuantity(segments[0].text, [], false, slots)).toMatchObject({
+      value: null, unit: null, name: raw, uncertain: true,
+    });
+    expect(slots.quantity).toBeUndefined();
+    expect(slots.name).toBeUndefined();
+  });
+
+  it.each([
+    "125 g de sem. 45 g de Pera",
+    "125 g de Nabo. 45 g de mais",
+    "125 g de zero. 45 g de Nabo",
+    "125 g de Nabo. 45 g de de",
+  ])("abstém por conflito sintático sem presumir papel nominal em %s", raw => {
+    const slots: FoodQuantitySourceSpans = {};
+    expect(readQuantity(raw, [], false, slots)).toMatchObject({
+      value: null, unit: null, name: raw, uncertain: true,
+    });
+    expect(slots.quantity).toBeUndefined();
+    expect(slots.name).toBeUndefined();
+  });
+
+  it.each([
+    { raw: "125.5 g de Nabo", name: "Nabo", amount: "125.5 g", value: 125.5 },
+    { raw: "125 g de Dr. Oetker", name: "Dr. Oetker", amount: "125 g", value: 125 },
+    { raw: "Nabo,35,5 g", name: "Nabo", amount: "35,5 g", value: 35.5 },
+  ])("não perde medida única em $raw", ({ raw, name, amount, value }) => {
+    const slots: FoodQuantitySourceSpans = {};
+    expect(readQuantity(raw, [], false, slots)).toMatchObject({ name, value, unit: "g" });
+    expect(slots.name).toEqual(range(raw.indexOf(name), name));
+    expect(slots.quantity).toEqual(range(raw.indexOf(amount), amount));
+  });
+
+  it("não redefine os delimitadores já suportados nem amplia dois-pontos", () => {
+    for (const separator of ["; ", ", ", " e ", "\n"]) {
+      const raw = "125 g de Nabo" + separator + "45 g de Pera";
+      const segments = splitFoodSurface(raw);
+      expect(segments.map(segment => segment.text)).toEqual(["125 g de Nabo", "45 g de Pera"]);
+      expect(segments.map(segment => readQuantity(segment.text).value)).toEqual([125, 45]);
+      expect(segments.map(segment => raw.slice(segment.start, segment.end))).toEqual(segments.map(segment => segment.text));
+    }
+    expect(splitFoodSurface("125 g de Nabo: 45 g de Pera")).toHaveLength(1);
+    expect(readQuantity("1.500 g de Nabo")).toMatchObject({ value: null, unit: null, uncertain: true });
+  });
+
+  it.each(["text", "audio_transcript"] as const)(
+    "mantém a observação R4 %s sem evidência falsa de quantidade vinculada", async modality => {
+      const raw = "125 g de Nabo. 45 g de Pera";
+      const result = await diagnoseFoodMaterialClarificationEvidence(input(raw, modality), lexicon);
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error("Expected retained unresolved scope");
+      expect(result.observations).toHaveLength(1);
+      const [row] = result.observations;
+      expect(row.rawInput).toBe(raw);
+      expect(row.surfaceSpan.span).toEqual(range(0, raw));
+      expect(row.quantityHints).toMatchObject({ value: null, unit: null });
+      expect(row.evidence.some(evidence => evidence.field === "quantity.value")).toBe(false);
+      expect(row.materialClaims).toEqual([]);
+    },
+  );
+
+  it("preserva a proteção S2 da superfície integral sem inventar medida", async () => {
+    const raw = "125 g de Nabo. 45 g de Pera";
+    const protectedLexicon: LinguisticLexiconStore = {
+      load: async () => [{
+        id: 91234, term: raw, normalizedTerm: raw.toLowerCase(), kind: "protected_token",
+        targetType: "none", targetRef: null, locale: "pt-BR", scope: "global",
+        userId: null, source: null, status: "verified", confidence: 1,
+        requiresClarification: false, current: true, validFrom: null, validTo: null,
+      }],
+    };
+    const result = await diagnoseFoodMaterialClarificationEvidence(input(raw, "text"), protectedLexicon);
+    expect(result.ok).toBe(true);
+    if (!result.ok) throw new Error("Expected retained protected scope");
+    expect(result.observations).toHaveLength(1);
+    const [row] = result.observations;
+    expect(row.surfaceSpan.span).toEqual(range(0, raw));
+    expect(row.normalizationPath.some(step => step.stage === "S2" && step.lexiconEntryId === 91234)).toBe(true);
+    expect(row.quantityHints.value).toBeNull();
+    expect(row.evidence.some(evidence => evidence.field === "quantity.value")).toBe(false);
+  });
+});
