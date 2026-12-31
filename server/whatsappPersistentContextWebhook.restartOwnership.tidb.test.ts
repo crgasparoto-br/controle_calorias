@@ -1560,7 +1560,7 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
     const eventBase = Math.floor(Date.now() / 1000) * 1000 - 4000;
     const body = "120 g de pera";
     const dispatches: unknown[][] = [], audioDispatches: unknown[][] = [];
-    let imageLookups = 0;
+    let imageLookups = 0, knowledgeLookups = 0;
     const legacyBefore = controls.processMealInput.mock.calls.length;
     const makePayload = (phone: string, id: string, text: string, occurredAtMs: number) => {
       const rawBody = Buffer.from(JSON.stringify({
@@ -1574,7 +1574,8 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
       throughHttp = false, syntheticAudio?: import("./modules/whatsapp/verifiedTextIngress").SyntheticAudioAsset,
       transcript: string = body,
       syntheticImage?: import("./modules/whatsapp/verifiedTextIngress").SyntheticImageAsset,
-      emptyImageReport = false) => {
+      emptyImageReport = false,
+      reportOverride?: { textualOccurrences?: unknown[]; ocrBlocks?: unknown[]; visualObservations?: unknown[] }) => {
       const service = createMessageLifecycleService({ conversationRepository: messages, processingClaimRepository: nativeClaims,
         processingHeartbeatTimeoutMs: 30_000, processingHeartbeatIntervalMs: 120_000, ownerTokenFactory: () => token });
       const deps = {
@@ -1597,19 +1598,19 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
           ...(syntheticAudio ? { transcripts: [transcript] } : {}),
           reports: [JSON.stringify({ textualOccurrences: syntheticImage && !admitted.original.text ? [] :
             [{ sourceRef: ref, span: { start: 0, end: transcript.length } }],
-            ocrBlocks: [], visualObservations: syntheticImage && !emptyImageReport ? [{ name: "pera", region: { x: 0.1, y: 0.1, width: 0.8, height: 0.8 }, count: null }] : [] })],
+            ocrBlocks: [], visualObservations: syntheticImage && !emptyImageReport ? [{ name: "pera", region: { x: 0.1, y: 0.1, width: 0.8, height: 0.8 }, count: null }] : [], ...reportOverride })],
         });
         try {
           return await acquireMaterialTurn(admitted.original, admitted.authenticatedOwnerUserId, {
             sourceReader: admitted.sourceReader, contextReader: admitted.contextReader, now: admitted.now,
             syntheticTransport: transport.handle, lexicon: { load: async () => [] },
             knowledge: {
-              readLocal: async () => { if (syntheticImage) imageLookups++; return ({ kind: "match", matchingEvidence: "exact_variant", foodId: 101,
+              readLocal: async () => { knowledgeLookups++; if (syntheticImage) imageLookups++; return ({ kind: "match", matchingEvidence: "exact_variant", foodId: 101,
                 variantId: 102, profileId: 103, variantName: "Pera", sourceId: 104, sourceVersion: "source-1",
                 sourceReference: "https://example.org/pera", nutrition: { caloriesKcal: 50, proteinG: 1,
                   carbG: 12, fatG: 0.2, basisQuantity: 100, basisUnit: "g" },
                 governanceStatus: "verified", portions: [] }); },
-              readPendingEvidence: async () => { if (syntheticImage) imageLookups++; return null; },
+              readPendingEvidence: async () => { knowledgeLookups++; if (syntheticImage) imageLookups++; return null; },
               stagePendingEvidence: async () => { throw Error("no diagnostic write"); },
             },
           });
@@ -1941,6 +1942,142 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
           (await read(badId))[0].id, (await read(emptyImageId))[0].id]);
       expect(imageClaims).toHaveLength(0);
       expect(imageLookups).toBe(0);
+      // Signed text and byte-bound synthetic audio retain an uncertain
+      // portion. The report states an independent literal whole scope.
+      const vague = "pratão de pera";
+      const vagueTextOwner = await seed(), vagueAudioOwner = await seed();
+      const vagueTextId = vagueTextOwner.messageId + ".r5-vague-text", vagueAudioId = vagueAudioOwner.messageId + ".r5-vague-audio";
+      const beforeVagueReads = knowledgeLookups, beforeVagueDispatch = dispatches.flat().length;
+      const beforeVagueAudio = audioDispatches.flat().length;
+      const vagueText = await run(makePayload(vagueTextOwner.phoneNumber, vagueTextId, vague, eventBase),
+        "vague-text", undefined, true, undefined, vague);
+      const vagueAudio = await run(signedAudio(vagueAudioId, descriptor, vagueAudioOwner.phoneNumber),
+        "vague-audio", undefined, true, asset, vague);
+      expect(vagueText.status, diagnosticMessage(vagueText)).toBe("diagnostic");
+      expect(vagueAudio.status, diagnosticMessage(vagueAudio)).toBe("diagnostic");
+      if (vagueText.status !== "diagnostic" || vagueAudio.status !== "diagnostic") throw Error("vague source unavailable");
+      expect(vagueText.result.status).toBe(vagueAudio.result.status);
+      expect(["prepared", "quantity_clarification"]).toContain(vagueText.result.status);
+      for (const [result, origin] of [[vagueText.result, "text"], [vagueAudio.result, "transcription"]] as const) {
+        expect(result.sourceContext.sources).toHaveLength(1);
+        const source = result.sourceContext.sources[0];
+        expect(source).toMatchObject({ origin, status: "available", rawText: vague });
+        expect(result.observations).toHaveLength(1);
+        const row = result.observations[0];
+        expect(row).toMatchObject({ rawInput: vague, modality: origin === "text" ? "text" : "audio_transcript",
+          surfaceSpan: { sourceRef: source.sourceRef, span: { start: 0, end: vague.length }, region: null },
+          quantityHints: { value: null } });
+        if (result.status === "prepared") {
+          expect(result.decisions).toHaveLength(1);
+          expect(result.decisions[0]).toMatchObject({ materialState: "held", quantity: { grams: null },
+            nutrition: { consumed: null }, observationIds: [row.observationId] });
+        } else expect(result.decisions).toHaveLength(0);
+      }
+      expect(vagueAudio.result.transcription).toMatchObject({ status: "transcribed", attempted: true,
+        transcriptSha256: createHash("sha256").update(vague).digest("hex") });
+      expect(dispatches.flat()).toHaveLength(beforeVagueDispatch + 2);
+      expect(audioDispatches.flat()).toHaveLength(beforeVagueAudio + 1);
+      expect(knowledgeLookups).toBe(beforeVagueReads);
+      // Discriminating explicit measured pera contrast, already executed above.
+      expect(first.result.observations).toHaveLength(1);
+      expect(first.result.observations[0]).toMatchObject({ rawInput: body, quantityHints: { value: 120, unit: "g" } });
+      expect(first.result.decisions[0].nutrition.consumed?.calories).toBe(60);
+
+      // Actual signed image/decoder, synthetic OCR report only. Package
+      // weight is not evidence of consumption; spans are independent literals.
+      const labelId = imageOwner.messageId + ".r5-ocr-label";
+      const labelBlock = { rawText: "cevada 300 g", region, identitySpan: { start: 0, end: 6 },
+        packageMeasureSpan: { start: 7, end: 12 }, packageUnitSpan: { start: 11, end: 12 } };
+      const beforeLabelDispatch = dispatches.flat().length, beforeLabelReads = knowledgeLookups;
+      const label = await run(signedImage(labelId, imageDescriptor), "ocr-label",
+        undefined, true, undefined, body, imageAsset, true, { ocrBlocks: [labelBlock], visualObservations: [] });
+      expect(label.status, diagnosticMessage(label)).toBe("diagnostic");
+      if (label.status !== "diagnostic") throw Error("OCR source unavailable");
+      expect(label.result.status).toBe("prepared");
+      expect(label.result.acquisition).toEqual({ capability: "MEAL_VISION", attempted: true });
+      expect(label.result.imagePreparation).toMatchObject({ status: "normalized",
+        bytesSha256: createHash("sha256").update(imageBytes).digest("hex") });
+      expect(label.result.sourceContext.sources).toHaveLength(2);
+      const [mediaSource, ocrSource] = label.result.sourceContext.sources;
+      expect(mediaSource).toMatchObject({ origin: "vision", status: "available", rawText: null });
+      expect(ocrSource).toMatchObject({ origin: "ocr", status: "available", rawText: labelBlock.rawText,
+        region, mediaSourceRef: mediaSource.sourceRef });
+      expect(label.result.sourceContext.associations).toHaveLength(0);
+      expect(label.result.observations).toHaveLength(1);
+      const labelRow = label.result.observations[0];
+      expect(labelRow).toMatchObject({ rawInput: labelBlock.rawText, modality: "image",
+        surfaceSpan: { sourceRef: ocrSource.sourceRef, span: { start: 0, end: 12 }, region },
+        identityHints: { foodName: "cevada" },
+        quantityHints: { value: null, visiblePackageQuantity: 300, visiblePackageUnit: "g" } });
+      expect(labelRow.evidence).toHaveLength(3);
+      for (const evidence of labelRow.evidence) expect(evidence).toMatchObject({ origin: "ocr", verified: false });
+      expect(labelRow.evidence.find(evidence => evidence.field === "quantity.visiblePackageQuantity")).toMatchObject({
+        value: 300, unit: "g", anchor: { sourceRef: ocrSource.sourceRef, span: { start: 7, end: 12 }, region } });
+      expect(label.result.decisions).toHaveLength(1);
+      expect(label.result.decisions[0]).toMatchObject({ materialState: "held", quantity: { grams: null },
+        nutrition: { consumed: null }, observationIds: [labelRow.observationId] });
+      expect(dispatches.flat()).toHaveLength(beforeLabelDispatch + 1);
+      expect(knowledgeLookups).toBe(beforeLabelReads);
+
+      const invalidLabelId = imageOwner.messageId + ".r5-ocr-invalid-span";
+      const invalidLabel = await run(signedImage(invalidLabelId, imageDescriptor), "ocr-invalid",
+        undefined, true, undefined, body, imageAsset, true,
+        { ocrBlocks: [{ ...labelBlock, packageUnitSpan: { start: 0, end: 6 } }], visualObservations: [] });
+      expect(invalidLabel.status, diagnosticMessage(invalidLabel)).toBe("diagnostic");
+      if (invalidLabel.status !== "diagnostic") throw Error("invalid OCR source unavailable");
+      expect(invalidLabel.result.status).toBe("invalid_acquisition");
+      expect(invalidLabel.result.decisions).toHaveLength(0);
+      expect(invalidLabel.result.sourceContext.sources).toHaveLength(1);
+      expect(invalidLabel.result.sourceContext.sources[0]).toMatchObject({ origin: "vision", status: "unavailable" });
+      expect(dispatches.flat()).toHaveLength(beforeLabelDispatch + 2);
+      expect(knowledgeLookups).toBe(beforeLabelReads);
+
+      // Literal caption data cannot authorize a report about a foreign source.
+      // This is deterministic scope protection, not live-model safety.
+      const conflictId = imageOwner.messageId + ".r5-caption-conflict";
+      const conflict = await run(signedImage(conflictId, captionDescriptor), "caption-conflict",
+        undefined, true, undefined, body, captionAsset, false,
+        { textualOccurrences: [{ sourceRef: "foreign-fixture-source", span: { start: 0, end: body.length } }] });
+      expect(conflict.status, diagnosticMessage(conflict)).toBe("diagnostic");
+      if (conflict.status !== "diagnostic") throw Error("caption conflict unavailable");
+      expect(conflict.result.status).toBe("source_conflict");
+      expect(conflict.result.decisions).toHaveLength(0);
+      expect(conflict.result.sourceContext.sources).toHaveLength(2);
+      const [conflictCaption, conflictImage] = conflict.result.sourceContext.sources;
+      expect(conflictCaption).toMatchObject({ origin: "text", rawText: body, status: "available" });
+      expect(conflictImage).toMatchObject({ origin: "vision", status: "unavailable" });
+      expect(conflict.result.observations).toHaveLength(2);
+      expect(conflict.result.observations[0]).toMatchObject({ rawInput: body,
+        surfaceSpan: { sourceRef: conflictCaption.sourceRef, span: { start: 0, end: body.length }, region: null } });
+      const capture = dispatches.at(-1) as { provider: string; request: { input: Array<{
+        role: string; content: Array<{ type: string; text?: string }>;
+      }> } }[];
+      expect(capture).toHaveLength(1);
+      expect(capture[0].request.input).toHaveLength(1);
+      expect(capture[0].request.input[0].role).toBe("user");
+      const literal = capture[0].request.input[0].content.find(item => item.type === "input_text")?.text;
+      if (!literal) throw Error("caption was not dispatched as literal data");
+      expect(JSON.parse(literal).sources).toEqual([{ sourceRef: conflictCaption.sourceRef,
+        origin: "text", status: "available", rawText: body }]);
+      expect(dispatches.flat()).toHaveLength(beforeLabelDispatch + 3);
+      expect(audioDispatches.flat()).toHaveLength(beforeVagueAudio + 1);
+      expect(knowledgeLookups).toBe(beforeLabelReads);
+      expect(imageLookups).toBe(0);
+
+      const extraOwners = [[vagueTextId, vagueTextOwner.userId, "text"], [vagueAudioId, vagueAudioOwner.userId, "audio"],
+        [labelId, imageOwner.userId, "image"], [invalidLabelId, imageOwner.userId, "image"], [conflictId, imageOwner.userId, "image"]] as const;
+      const extraMessageIds: number[] = [];
+      for (const [id, ownerUserId, contentType] of extraOwners) {
+        const extraRows = await read(id);
+        expect(extraRows).toHaveLength(1);
+        const row = extraRows[0];
+        expect(row).toMatchObject({ userId: ownerUserId, contentType, rawTextStored: 0,
+          text: null, sanitizedTranscript: null, transcript: null, captionText: null, mediaStorageKey: null, processedAt: null });
+        extraMessageIds.push(row.id);
+      }
+      const [extraClaims] = await sql.execute<RowDataPacket[]>(
+        "SELECT messageId FROM whatsappMessageProcessingClaims WHERE messageId IN (?,?,?,?,?)", extraMessageIds);
+      expect(extraClaims).toHaveLength(0);
       expect(controls.processMealInput.mock.calls.length).toBe(legacyBefore);
     } finally {
       transactionSpy.mockRestore();
