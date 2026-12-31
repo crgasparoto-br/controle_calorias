@@ -6,7 +6,7 @@ import type { FoodOperationEnvelope } from "./schemas";
 import type { LinguisticLexiconStore } from "./linguisticComprehension";
 import type { FoodKnowledgeStore } from "./knowledgeRead";
 import type { MaterialContextReader } from "./materialAcquisitionContext";
-import { createInactiveNativeWebR6TextPreparation } from "./materialAcquisitionWeb";
+import { createInactiveNativeWebR6TextPreparation, type InactiveNativeWebClarificationSelection } from "./materialAcquisitionWeb";
 import { materialSourceRef } from "./materialAcquisitionSource";
 import type { MaterialSyntheticTransport } from "./materialAcquisitionSyntheticTransport";
 import { acquireMaterialTurn } from "./materialAcquisition";
@@ -17,12 +17,14 @@ import { acquireMaterialTurn } from "./materialAcquisition";
 export function createInactiveNativeWebR6TextConsumer(deps: {
   revisions: FoodOperationEnvelope["revisions"]; contextReader: MaterialContextReader;
   lexicon: LinguisticLexiconStore; knowledge: FoodKnowledgeStore;
+  clarificationSelection?: InactiveNativeWebClarificationSelection;
   syntheticTransportForSource: (source: Readonly<{ sourceRef: string; rawText: string }>) => MaterialSyntheticTransport;
 }) {
   const lexicon = deps.lexicon;
   const knowledge = deps.knowledge;
   const prepare = createInactiveNativeWebR6TextPreparation({
     revisions: deps.revisions, contextReader: deps.contextReader, lexicon,
+    clarificationSelection: deps.clarificationSelection,
   });
   const transport = deps.syntheticTransportForSource.bind(deps);
   return async (grant: NativeWebDraftGrant) => {
