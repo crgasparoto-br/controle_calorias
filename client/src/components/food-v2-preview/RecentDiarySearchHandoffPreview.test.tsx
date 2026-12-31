@@ -109,18 +109,59 @@ describe("Inactive diary shortcut interaction", () => {
     expect(searchInput().value).toBe(exact.query);
   });
 
-  it("resets the previous literal when the same host receives a new session", async () => {
+  it("resets the old literal and restores visible focus when a new session hides the focused Search", async () => {
     const user = userEvent.setup();
     const a = { scope: {}, kind: "filled" as const, shortcuts: [old], select: vi.fn(() => old.query) };
     const b = { scope: {}, kind: "filled" as const, shortcuts: [next], select: vi.fn(() => next.query) };
-    const { rerender } = render(<RecentDiarySearchHandoffPreview port={a} />);
-    await user.click(screen.getByRole("button", { name: old.query }));
+    const { rerender } = render(<StrictMode><RecentDiarySearchHandoffPreview port={a} /></StrictMode>);
+    screen.getByRole("button", { name: old.query }).focus();
+    await user.keyboard("{Enter}");
     expect(searchInput().value).toBe(old.query);
-    rerender(<RecentDiarySearchHandoffPreview port={b} />);
+    expect(document.activeElement).toBe(searchInput());
+    rerender(<StrictMode><RecentDiarySearchHandoffPreview port={b} /></StrictMode>);
     expect(searchSection()).toBeNull();
+    expect(recentSection()).not.toBeNull();
+    const title = screen.getByRole("heading", { name: "Recentes" });
+    expect(title.tabIndex).toBe(-1);
+    expect(document.activeElement).toBe(title);
     expect(screen.queryByRole("button", { name: old.query })).toBeNull();
+    expect(screen.getByRole("button", { name: next.query })).toBeDefined();
     await user.click(screen.getByRole("button", { name: "Busca" }));
     expect(searchInput().value).toBe("");
+    expect(b.select).not.toHaveBeenCalled();
+  });
+
+  it("does not move focus or clear the literal on a same-scope snapshot update", async () => {
+    const user = userEvent.setup();
+    const port = { scope: {}, kind: "filled" as const, shortcuts: [old], select: vi.fn(() => old.query) };
+    const { rerender } = render(<StrictMode><RecentDiarySearchHandoffPreview port={port} /></StrictMode>);
+    await user.click(screen.getByRole("button", { name: old.query }));
+    expect(document.activeElement).toBe(searchInput());
+    rerender(<StrictMode><RecentDiarySearchHandoffPreview port={{ ...port, shortcuts: [next] }} /></StrictMode>);
+    expect(searchInput().value).toBe(old.query);
+    expect(document.activeElement).toBe(searchInput());
+  });
+
+  it("does not steal external focus when a new session hides Search", async () => {
+    const user = userEvent.setup();
+    const a = { scope: {}, kind: "filled" as const, shortcuts: [old], select: vi.fn(() => old.query) };
+    const b = { scope: {}, kind: "filled" as const, shortcuts: [next], select: vi.fn(() => next.query) };
+    const fixture = (port: typeof a) => (
+      <StrictMode>
+        <button type="button">Fora da prévia</button>
+        <RecentDiarySearchHandoffPreview port={port} />
+      </StrictMode>
+    );
+    const { rerender } = render(fixture(a));
+    await user.click(screen.getByRole("button", { name: old.query }));
+    expect(document.activeElement).toBe(searchInput());
+    const external = screen.getByRole("button", { name: "Fora da prévia" });
+    await user.click(external);
+    expect(document.activeElement).toBe(external);
+    rerender(fixture(b));
+    expect(searchSection()).toBeNull();
+    expect(recentSection()).not.toBeNull();
+    expect(document.activeElement).toBe(external);
     expect(b.select).not.toHaveBeenCalled();
   });
 
