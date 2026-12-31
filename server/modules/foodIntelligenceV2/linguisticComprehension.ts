@@ -990,7 +990,7 @@ export async function diagnoseFoodMaterialClarificationEvidence(
   const result = await collectFoodMaterialLanguage(snapshot, lexicon, {
     pending, written, affectedWritten, governedTerminalMetricText,
     proveUnmeasuredAffirmation: boundUnmeasuredAffirmation === BOUND_UNMEASURED_AFFIRMATION ? true : undefined,
-    pendingIncrementMode: { allowUnquantified: true, retainWrittenMeasure: true },
+    pendingIncrementMode: { allowUnquantified: true, retainWrittenMeasure: true, allowExplicitOwnerAlternatives: true },
   });
   if (!("observations" in result)) return result;
   const revision4 = (row: FoodMaterialObservation): FoodMaterialClarificationObservation => ({

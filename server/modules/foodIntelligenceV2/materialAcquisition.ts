@@ -31,7 +31,7 @@ import { foodOperationEnvelopeSchema, parseFoodMultisourceMaterialObservationBat
   type FoodLexicalMaterialObservation, type FoodLexicalMaterialResolutionDecision,
 } from "./schemas";
 import { availableSourceStatus, unavailableSourceStatus, foodMaterialSourceContextSchema } from "./materialMultisourceSchemas";
-import { ingredientClaimKind, ingredientEvidenceField, boundStatus, wholeQuantityEvidenceField, type WrittenAffectedMeasure } from "./materialObservationSchemas";
+import { ingredientClaimKind, ingredientEvidenceField, boundStatus, unresolvedStatus, wholeQuantityEvidenceField, type WrittenAffectedMeasure } from "./materialObservationSchemas";
 import { lexicalSourceEvidenceField } from "./materialLexicalSchemas";
 import { diagnoseFoodMaterialClarificationEvidence, createPinnedLinguisticReader,
   projectFoodLexicalMaterialObservation, GOVERNED_TERMINAL_METRIC_TEXT, BOUND_UNMEASURED_AFFIRMATION, type LinguisticLexiconStore } from "./linguisticComprehension";
@@ -766,7 +766,14 @@ export async function acquireMaterialTurn(
   // Unqualified spoon has no safe size: stop BEFORE MEAL_TEXT/MEAL_VISION,
   // including when a valid image is present. A withheld scope may have lost
   // its quantity assertion; use the same literal grammar solely to abstain.
-  if (rows.some(row => isUnqualifiedSpoonUnit(row.quantityHints.unit)) || withheldRows.some(withheldBareSpoon)) {
+  // The exact owner-alternative pending row carries its measure in the material
+  // claim, not the owner's quantityHints. R4 validates multiple candidates only
+  // for this unresolved binding; the written evidence is still no serving size.
+  const pendingAlternativeBareSpoon = rows.some(row => row.materialClaims.some(claim =>
+    claim.binding.status === unresolvedStatus.value && claim.binding.candidateObservationIds.length > 1 &&
+    "unresolvedAmount" in claim && isUnqualifiedSpoonUnit(claim.unresolvedAmount?.unit ?? null)));
+  if (rows.some(row => isUnqualifiedSpoonUnit(row.quantityHints.unit)) ||
+      withheldRows.some(withheldBareSpoon) || pendingAlternativeBareSpoon) {
     missingImage();
     return disposition("quantity_clarification", null, false);
   }
