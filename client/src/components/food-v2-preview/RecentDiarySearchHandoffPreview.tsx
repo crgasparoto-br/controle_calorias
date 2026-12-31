@@ -27,6 +27,35 @@ function hasAvailableShortcuts(port: Port): port is Port & AvailableShortcuts {
 type Request = Readonly<{ scope: object; kind: "more" | "retry" }>;
 type View = Readonly<{ scope: object; panel: Panel; query: string; focusSearch: boolean }>;
 
+type SearchRegionProps = Readonly<{
+  id: string;
+  scope: object;
+  hidden: boolean;
+  restoreFocus(): void;
+  children: React.ReactNode;
+}>;
+
+// A layout effect runs after DOM mutation, when hiding Search can already
+// have removed focus. Capture actual focus before the scope reset commits.
+class SearchRegion extends React.Component<SearchRegionProps, Record<string, never>, boolean> {
+  private readonly section = React.createRef<HTMLElement>();
+
+  getSnapshotBeforeUpdate(previous: SearchRegionProps): boolean {
+    if (previous.scope === this.props.scope || previous.hidden || !this.props.hidden) return false;
+    const section = this.section.current;
+    return section !== null && section.contains(section.ownerDocument.activeElement);
+  }
+
+  componentDidUpdate(_previous: SearchRegionProps, _state: Record<string, never>, restoreFocus: boolean) {
+    if (restoreFocus) this.props.restoreFocus();
+  }
+
+  render() {
+    const { id, hidden, children } = this.props;
+    return <section ref={this.section} id={id} aria-labelledby={`${id}-title`} hidden={hidden}>{children}</section>;
+  }
+}
+
 /** Isolated preview, not mounted by FoodsPage. No transport, selection of a
  * food entity, or write effect: navigation moves only the literal into Search. */
 export function RecentDiarySearchHandoffPreview({ port }: Readonly<{ port: Port }>) {
@@ -141,12 +170,13 @@ export function RecentDiarySearchHandoffPreview({ port }: Readonly<{ port: Port 
           </button>
         )}
       </section>
-      <section id={searchId} aria-labelledby={`${searchId}-title`} hidden={current.panel !== "search"}>
+      <SearchRegion id={searchId} scope={port.scope} hidden={current.panel !== "search"}
+        restoreFocus={() => recentTitle.current?.focus()}>
         <h2 id={`${searchId}-title`}>Busca</h2>
         <label htmlFor={inputId}>Buscar alimento</label>
         <input id={inputId} ref={input} type="text" value={current.query}
           onChange={event => setView({ ...current, query: event.currentTarget.value, focusSearch: false })} />
-      </section>
+      </SearchRegion>
     </>
   );
 }
