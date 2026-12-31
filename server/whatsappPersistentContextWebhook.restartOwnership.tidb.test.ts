@@ -1560,7 +1560,8 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
     const eventBase = Math.floor(Date.now() / 1000) * 1000 - 4000;
     const body = "120 g de pera";
     const dispatches: unknown[][] = [], audioDispatches: unknown[][] = [];
-    let imageLookups = 0, knowledgeLookups = 0;
+    let imageLookups = 0, knowledgeLookups = 0, knowledgeWrites = 0;
+    const knowledgeRequests: Array<{ kind: "local" | "pending"; name: string; owner: number | null }> = [];
     const legacyBefore = controls.processMealInput.mock.calls.length;
     const makePayload = (phone: string, id: string, text: string, occurredAtMs: number) => {
       const rawBody = Buffer.from(JSON.stringify({
@@ -1605,13 +1606,25 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
             sourceReader: admitted.sourceReader, contextReader: admitted.contextReader, now: admitted.now,
             syntheticTransport: transport.handle, lexicon: { load: async () => [] },
             knowledge: {
-              readLocal: async () => { knowledgeLookups++; if (syntheticImage) imageLookups++; return ({ kind: "match", matchingEvidence: "exact_variant", foodId: 101,
-                variantId: 102, profileId: 103, variantName: "Pera", sourceId: 104, sourceVersion: "source-1",
-                sourceReference: "https://example.org/pera", nutrition: { caloriesKcal: 50, proteinG: 1,
-                  carbG: 12, fatG: 0.2, basisQuantity: 100, basisUnit: "g" },
-                governanceStatus: "verified", portions: [] }); },
-              readPendingEvidence: async () => { knowledgeLookups++; if (syntheticImage) imageLookups++; return null; },
-              stagePendingEvidence: async () => { throw Error("no diagnostic write"); },
+              readLocal: async request => {
+                knowledgeLookups++; if (syntheticImage) imageLookups++;
+                knowledgeRequests.push({ kind: "local", name: request.normalizedName, owner: request.userId });
+                // Only this independently declared exact nominal is governed by
+                // the fixture. Do not confirm a vague whole surface as Pera.
+                if (request.normalizedName !== "pera" || request.userId !== admitted.authenticatedOwnerUserId ||
+                    request.brand || request.barcode) return { kind: "miss", reason: "not_found" };
+                return { kind: "match", matchingEvidence: "exact_variant", foodId: 101,
+                  variantId: 102, profileId: 103, variantName: "Pera", sourceId: 104, sourceVersion: "source-1",
+                  sourceReference: "https://example.org/pera", nutrition: { caloriesKcal: 50, proteinG: 1,
+                    carbG: 12, fatG: 0.2, basisQuantity: 100, basisUnit: "g" },
+                  governanceStatus: "verified", portions: [] };
+              },
+              readPendingEvidence: async request => {
+                knowledgeLookups++; if (syntheticImage) imageLookups++;
+                knowledgeRequests.push({ kind: "pending", name: request.normalizedName, owner: request.userId });
+                return null;
+              },
+              stagePendingEvidence: async () => { knowledgeWrites++; throw Error("no diagnostic write"); },
             },
           });
         } catch (error) {
@@ -1943,12 +1956,14 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
       expect(imageClaims).toHaveLength(0);
       expect(imageLookups).toBe(0);
       // Signed text and byte-bound synthetic audio retain an uncertain
-      // portion. The report states an independent literal whole scope.
+      // portion. A proved standalone source scope is independent, not a
+      // confirmed identity, quantity or nutrition. The fixture has no
+      // governed entry for this whole nominal and does not invent its suffix.
       const vague = "pratão de pera";
       const vagueTextOwner = await seed(), vagueAudioOwner = await seed();
       const vagueTextId = vagueTextOwner.messageId + ".r5-vague-text", vagueAudioId = vagueAudioOwner.messageId + ".r5-vague-audio";
       const beforeVagueReads = knowledgeLookups, beforeVagueDispatch = dispatches.flat().length;
-      const beforeVagueAudio = audioDispatches.flat().length;
+      const beforeVagueAudio = audioDispatches.flat().length, beforeVagueRequests = knowledgeRequests.length;
       const vagueText = await run(makePayload(vagueTextOwner.phoneNumber, vagueTextId, vague, eventBase),
         "vague-text", undefined, true, undefined, vague);
       const vagueAudio = await run(signedAudio(vagueAudioId, descriptor, vagueAudioOwner.phoneNumber),
@@ -1956,28 +1971,44 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
       expect(vagueText.status, diagnosticMessage(vagueText)).toBe("diagnostic");
       expect(vagueAudio.status, diagnosticMessage(vagueAudio)).toBe("diagnostic");
       if (vagueText.status !== "diagnostic" || vagueAudio.status !== "diagnostic") throw Error("vague source unavailable");
-      expect(vagueText.result.status).toBe(vagueAudio.result.status);
-      expect(["prepared", "quantity_clarification"]).toContain(vagueText.result.status);
-      for (const [result, origin] of [[vagueText.result, "text"], [vagueAudio.result, "transcription"]] as const) {
+      for (const [result, origin, owner] of [[vagueText.result, "text", vagueTextOwner.userId],
+        [vagueAudio.result, "transcription", vagueAudioOwner.userId]] as const) {
+        expect(result.status).toBe("prepared");
+        expect(result.sourceContext.ownerUserId).toBe(owner);
         expect(result.sourceContext.sources).toHaveLength(1);
+        expect(result.sourceContext.associations).toHaveLength(0);
         const source = result.sourceContext.sources[0];
         expect(source).toMatchObject({ origin, status: "available", rawText: vague });
         expect(result.observations).toHaveLength(1);
         const row = result.observations[0];
+        const literalAnchor = { sourceRef: source.sourceRef, span: { start: 0, end: vague.length }, region: null };
         expect(row).toMatchObject({ rawInput: vague, modality: origin === "text" ? "text" : "audio_transcript",
-          surfaceSpan: { sourceRef: source.sourceRef, span: { start: 0, end: vague.length }, region: null },
-          quantityHints: { value: null } });
-        if (result.status === "prepared") {
-          expect(result.decisions).toHaveLength(1);
-          expect(result.decisions[0]).toMatchObject({ materialState: "held", quantity: { grams: null },
-            nutrition: { consumed: null }, observationIds: [row.observationId] });
-        } else expect(result.decisions).toHaveLength(0);
+          surfaceSpan: literalAnchor, identityHints: { foodName: "pratao de pera" },
+          quantityHints: { value: null, unit: null, servingText: vague }, materialClaims: [], alternatives: [] });
+        expect(row.evidence).toHaveLength(1);
+        expect(row.evidence[0]).toMatchObject({ field: "identity.foodName", value: vague, origin,
+          sourceId: null, verified: false, anchor: literalAnchor });
+        expect(result.decisions).toHaveLength(1);
+        expect(result.decisions[0]).toMatchObject({ materialState: "independent", scalarProof: { profile: "r4-source-exact" },
+          materialObservation: row, observationIds: [row.observationId], ownerUserId: owner,
+          status: "unknown", nextAction: "clarify", reasonCodes: ["unknown_surface"],
+          unresolvedFields: ["identity", "variant", "quantity", "nutrition"],
+          identity: { candidateKey: null, foodEntityId: null, variantId: null, canonicalName: null },
+          quantity: { value: null, unit: null, grams: null, milliliters: null, portionId: null },
+          nutrition: { consumed: null, basis: null, profileId: null, sourceId: null, verified: false, provisional: false } });
       }
       expect(vagueAudio.result.transcription).toMatchObject({ status: "transcribed", attempted: true,
         transcriptSha256: createHash("sha256").update(vague).digest("hex") });
       expect(dispatches.flat()).toHaveLength(beforeVagueDispatch + 2);
       expect(audioDispatches.flat()).toHaveLength(beforeVagueAudio + 1);
-      expect(knowledgeLookups).toBe(beforeVagueReads);
+      expect(knowledgeLookups).toBe(beforeVagueReads + 4);
+      expect(knowledgeRequests.slice(beforeVagueRequests)).toEqual([
+        { kind: "local", name: "pratao de pera", owner: vagueTextOwner.userId },
+        { kind: "pending", name: "pratao de pera", owner: vagueTextOwner.userId },
+        { kind: "local", name: "pratao de pera", owner: vagueAudioOwner.userId },
+        { kind: "pending", name: "pratao de pera", owner: vagueAudioOwner.userId },
+      ]);
+      expect(knowledgeWrites).toBe(0);
       // Discriminating explicit measured pera contrast, already executed above.
       expect(first.result.observations).toHaveLength(1);
       expect(first.result.observations[0]).toMatchObject({ rawInput: body, quantityHints: { value: 120, unit: "g" } });
@@ -2072,7 +2103,8 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
         expect(extraRows).toHaveLength(1);
         const row = extraRows[0];
         expect(row).toMatchObject({ userId: ownerUserId, contentType, rawTextStored: 0,
-          text: null, sanitizedTranscript: null, transcript: null, captionText: null, mediaStorageKey: null, processedAt: null });
+          text: null, sanitizedText: contentType === "text" ? vague : null,
+          sanitizedTranscript: null, transcript: null, captionText: null, mediaStorageKey: null, processedAt: null });
         extraMessageIds.push(row.id);
       }
       const [extraClaims] = await sql.execute<RowDataPacket[]>(
