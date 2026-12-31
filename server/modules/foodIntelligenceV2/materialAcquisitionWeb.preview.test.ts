@@ -17,7 +17,7 @@ import { createProcessMealDraftHandler, type NativeWebDraftGrant } from "../meal
 import { acquireMaterialTurn } from "./materialAcquisition";
 import { resolveFoodObservations } from "./resolver";
 import { createInactiveNativeWebR6TextConsumer } from "./materialAcquisitionWebR6";
-import { nativeWebBindingForReader, matchesNativeWebOriginalText, nativeWebTerminalMetricSnapshotDigest, createInactiveNativeWebR6TextPreparation, prepareInactiveNativeWebAudio, prepareInactiveNativeWebImage, prepareInactiveNativeWebMixed, prepareInactiveNativeWebText } from "./materialAcquisitionWeb";
+import { nativeWebBindingForReader, matchesNativeWebOriginalText, matchesNativeWebClarificationOperation, nativeWebTerminalMetricSnapshotDigest, createInactiveNativeWebR6TextPreparation, prepareInactiveNativeWebAudio, prepareInactiveNativeWebImage, prepareInactiveNativeWebMixed, prepareInactiveNativeWebText, type InactiveNativeWebClarificationSelection } from "./materialAcquisitionWeb";
 import { createMaterialSyntheticTransport } from "./materialAcquisitionSyntheticTransport";
 import { digestOriginalMaterialTurn, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
 import type { FoodKnowledgeStore } from "./knowledgeRead";
@@ -711,6 +711,236 @@ describe("inactive R6 opt-in through the existing authenticated native Web text 
     }, async request => {
       expect((await request({ text: raw }, account.token)).body.result.data.json.status).toBe("prepared");
     });
+  });
+
+  // Independently explicit synthetic selection, never a field of the native
+  // draft input. This proves the isolated construction contract, not live
+  // owner selection or the issue of a clarification question.
+  function clarificationSelection(owner: number, raw: string): InactiveNativeWebClarificationSelection {
+    const now = Date.now();
+    return {
+      mode: "bound-unmeasured-affirmation", ownerUserId: owner,
+      sourceTextSha256: createHash("sha256").update(raw, "utf8").digest("hex"),
+      timeZone: "America/Sao_Paulo",
+      selectedAtUtc: new Date(now - 2000).toISOString(), expiresAtUtc: new Date(now + 600_000).toISOString(),
+      operation: { action: "add_items_to_meal", targetMeal: "Almoço", date: "2026-01-01" },
+      scheduleRevision: "fixture-schedule-v1",
+      schedule: { ownerUserId: owner, revision: "fixture-schedule-v1", entries: [
+        { mealLabel: "Almoço", enabled: true }, { mealLabel: "Jantar", enabled: false },
+      ] },
+    };
+  }
+
+  it("binds explicit structured operation before the genuine native R6 digest and burns the selection", async () => {
+    const raw = "125 g de Pera", account = await syntheticUser("h06-explicit-operation"), state = fixture();
+    const entries = [terminalRole(account.user.id)];
+    const lexicon = { load: vi.fn(async () => structuredClone(entries)) };
+    const selection = clarificationSelection(account.user.id, raw);
+    const expected = structuredClone(selection.operation);
+    const transports: ReturnType<typeof terminalTransport>[] = [];
+    const consume = createInactiveNativeWebR6TextConsumer({
+      revisions, contextReader: state.context, lexicon, knowledge: state.knowledge,
+      clarificationSelection: selection,
+      syntheticTransportForSource(source) {
+        const transport = terminalTransport(source);
+        transports.push(transport);
+        return transport.handle;
+      },
+    });
+    // Trusted construction detached the selection before either grant.
+    selection.operation.targetMeal = "Alterada";
+    selection.schedule.entries[0].mealLabel = "Alterada";
+    selection.sourceTextSha256 = "0".repeat(64);
+    let calls = 0;
+    await withNativeRoute(async grant => {
+      const result = await consume(grant);
+      const turn = calls++;
+      expect(result.status).toBe("prepared");
+      expect(result.envelope.mealOperation).toEqual(turn === 0 ? expected : null);
+      expect(result.envelope.ownerUserId).toBe(account.user.id);
+      expect(result.envelope.idempotencyKey).toBe(result.envelope.traceId);
+      expect(result.sourceContext.traceId).toBe(result.envelope.traceId);
+      expect(result.sourceContext.sources).toHaveLength(1);
+      expect(result.sourceContext.sources[0].rawText).toBe(raw);
+      expect(result.observations).toHaveLength(1);
+      expect(result.decisions).toHaveLength(1);
+      const row = result.observations[0], decision = result.decisions[0];
+      if (row.schemaVersion !== 6 || decision.schemaVersion !== 4) throw Error("R6/d4 required");
+      expect(row.rawInput).toBe(raw);
+      expect(row.identityHints.foodName).toBe("pera");
+      expect(row.quantityHints).toMatchObject({ value: 125, unit: "g" });
+      expect(row.materialClaims).toEqual([]);
+      expect(decision.materialObservation).toEqual(row);
+      expect(decision.operationContextDigest).toBe(createHash("sha256").update(JSON.stringify(result.envelope)).digest("hex"));
+      expect(decision.scalarProof).toMatchObject({ profile: "r6-lexical-source-exact" });
+      expectLexicalHeld(decision);
+      const requests = transports[turn].observedRequests();
+      expect(requests).toHaveLength(1);
+      const content = (requests[0].request.input as { content: { text: string }[] }[])[0].content;
+      expect(JSON.parse(content[0].text).mealOperation).toEqual(turn === 0 ? expected : null);
+      return { status: result.status };
+    }, async request => {
+      // A caller cannot supply an operation; this rejected HTTP request
+      // does not get a native grant and cannot consume the selection.
+      expect((await request({ text: raw, mealOperation: expected }, account.token)).status).toBe(400);
+      for (let i = 0; i < 2; i++) {
+        expect((await request({ text: raw }, account.token)).body.result.data.json.status).toBe("prepared");
+      }
+    });
+    expect(calls).toBe(2);
+    expect(lexicon.load).toHaveBeenCalledTimes(2);
+    expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+    expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+    expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+    expect(transports.map(transport => transport.observedProvisionalCalls())).toEqual([0, 0]);
+  });
+
+  it.each([
+    "absent", "owner", "schedule-owner", "revision", "unknown-label", "disabled", "duplicate",
+    "expired", "future", "timezone", "invalid-date", "padded-label", "padded-date", "action", "mode",
+  ] as const)("independent native R6 meal remains prepared without an admitted operation: %s", async scenario => {
+    const raw = "125 g de Pera", account = await syntheticUser("h06-operation-" + scenario), state = fixture();
+    const selection = clarificationSelection(account.user.id, raw);
+    if (scenario === "owner") selection.ownerUserId++;
+    if (scenario === "schedule-owner") selection.schedule.ownerUserId++;
+    if (scenario === "revision") selection.schedule.revision = "fixture-other-revision";
+    if (scenario === "unknown-label") selection.operation.targetMeal = "Não configurada";
+    if (scenario === "disabled") selection.schedule.entries[0].enabled = false;
+    if (scenario === "duplicate") selection.schedule.entries.push({ mealLabel: "Almoço", enabled: true });
+    if (scenario === "expired") selection.expiresAtUtc = new Date(Date.now() - 1000).toISOString();
+    if (scenario === "future") selection.selectedAtUtc = new Date(Date.now() + 60_000).toISOString();
+    if (scenario === "timezone") selection.timeZone = "UTC";
+    if (scenario === "invalid-date") selection.operation.date = "2026-02-30";
+    if (scenario === "padded-label") {
+      selection.operation.targetMeal = " Almoço ";
+      selection.schedule.entries[0].mealLabel = " Almoço ";
+    }
+    if (scenario === "padded-date") selection.operation.date = "2026-01-01 ";
+    if (scenario === "action") (selection.operation as { action: string }).action = "update_brand";
+    if (scenario === "mode") (selection as { mode: string }).mode = "suffix-only";
+    const lexicon = { load: vi.fn(async () => [terminalRole(account.user.id)]) };
+    const consume = createInactiveNativeWebR6TextConsumer({
+      revisions, contextReader: state.context, lexicon, knowledge: state.knowledge,
+      clarificationSelection: scenario === "absent" ? undefined : selection,
+      syntheticTransportForSource: source => terminalTransport(source).handle,
+    });
+    await withNativeRoute(async grant => {
+      const result = await consume(grant);
+      expect(result.status).toBe("prepared");
+      expect(result.envelope.mealOperation).toBeNull();
+      expect(result.observations).toHaveLength(1);
+      expect(result.observations[0].quantityHints).toMatchObject({ value: 125, unit: "g" });
+      expect(result.decisions).toHaveLength(1);
+      expect(result.decisions[0]).toMatchObject({ materialState: "held", scalarProof: { profile: "r6-lexical-source-exact" } });
+      expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+      expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+      return { status: result.status };
+    }, async request => {
+      expect((await request({ text: raw }, account.token)).body.result.data.json.status).toBe("prepared");
+    });
+    expect(lexicon.load).toHaveBeenCalledTimes(1);
+  });
+
+  it("burns a selection on mismatched original bytes before later valid text", async () => {
+    const raw = "125 g de Pera", other = "120 g de Pera";
+    const account = await syntheticUser("h06-operation-source-mismatch"), state = fixture();
+    const lexicon = { load: vi.fn(async () => [terminalRole(account.user.id)]) };
+    const consume = createInactiveNativeWebR6TextConsumer({
+      revisions, contextReader: state.context, lexicon, knowledge: state.knowledge,
+      clarificationSelection: clarificationSelection(account.user.id, raw),
+      syntheticTransportForSource: source => terminalTransport(source).handle,
+    });
+    let calls = 0;
+    await withNativeRoute(async grant => {
+      const result = await consume(grant);
+      expect(result.status).toBe("prepared");
+      expect(result.envelope.mealOperation).toBeNull();
+      expect(result.observations[0].rawInput).toBe(calls++ === 0 ? other : raw);
+      expect(result.decisions[0]).toMatchObject({ scalarProof: { profile: "r6-lexical-source-exact" } });
+      return { status: result.status };
+    }, async request => {
+      for (const value of [other, raw]) {
+        expect((await request({ text: value }, account.token)).body.result.data.json.status).toBe("prepared");
+      }
+    });
+    expect(calls).toBe(2);
+    expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+    expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+  });
+
+  it("the exact live operation verifier rejects altered operation, suffix-only reader and stale grant", async () => {
+    const raw = "125 g de Pera", account = await syntheticUser("h06-operation-proof"), state = fixture();
+    const entries = [terminalRole(account.user.id)], lexicon = { load: vi.fn(async () => structuredClone(entries)) };
+    const selection = clarificationSelection(account.user.id, raw);
+    const prepared = createInactiveNativeWebR6TextPreparation({
+      revisions, contextReader: state.context, lexicon, clarificationSelection: selection,
+    });
+    const suffixOnly = createInactiveNativeWebR6TextPreparation({ revisions, contextReader: state.context, lexicon });
+    let calls = 0, after: (() => boolean) | undefined;
+    await withNativeRoute(async grant => {
+      const selected = calls++ === 0;
+      const admitted = (selected ? prepared : suffixOnly)(grant);
+      const transport = terminalTransport({
+        sourceRef: "acq:" + createHash("sha256").update(JSON.stringify([
+          account.user.id, admitted.original.operation.traceId, "text",
+        ])).digest("hex"), rawText: raw,
+      });
+      const result = await acquireMaterialTurn(admitted.original, account.user.id, {
+        sourceReader: admitted.sourceReader, contextReader: admitted.contextReader,
+        now: admitted.now, lexicon, knowledge: state.knowledge, materialContractVersion: 6,
+        skipCommercialNutritionSearch: true, syntheticTransport: transport.handle,
+      });
+      expect(result.status).toBe("prepared");
+      const proof = { originalDigest: digestOriginalMaterialTurn(admitted.original),
+        operation: result.envelope, sourceRef: result.sourceContext.sources[0].sourceRef,
+        rawText: raw, lexicalAtUtc: admitted.now.toISOString() };
+      expect(matchesNativeWebOriginalText(admitted.sourceReader, proof)).toBe(true);
+      expect(matchesNativeWebClarificationOperation(admitted.sourceReader, proof)).toBe(selected);
+      if (selected) {
+        expect(proof.operation.mealOperation).toEqual(selection.operation);
+        expect(matchesNativeWebClarificationOperation(admitted.sourceReader, {
+          ...proof, operation: { ...proof.operation, mealOperation: { ...selection.operation, targetMeal: "Jantar" } },
+        })).toBe(false);
+        expect(matchesNativeWebClarificationOperation(admitted.sourceReader, {
+          ...proof, operation: { ...proof.operation, mealOperation: { ...selection.operation, date: "2026-01-02" } },
+        })).toBe(false);
+        // Structurally parseable but nonliteral values are not exact evidence.
+        const padded = {
+          ...proof, operation: { ...proof.operation, mealOperation: { ...selection.operation, targetMeal: " Almoço " } },
+        };
+        expect(matchesNativeWebOriginalText(admitted.sourceReader, padded)).toBe(false);
+        expect(matchesNativeWebClarificationOperation(admitted.sourceReader, padded)).toBe(false);
+        expect(matchesNativeWebOriginalText(admitted.sourceReader, {
+          ...proof, operation: { ...proof.operation, revisions: { ...proof.operation.revisions, lexicon: " " + revisions.lexicon } },
+        })).toBe(false);
+        const extraEnvelopeField = { ...proof, operation: { ...proof.operation, unrelated: "unexpected" } };
+        const extraOperationField = {
+          ...proof, operation: { ...proof.operation, mealOperation: { ...selection.operation, unrelated: "unexpected" } },
+        };
+        expect(matchesNativeWebOriginalText(admitted.sourceReader, extraEnvelopeField)).toBe(false);
+        expect(matchesNativeWebOriginalText(admitted.sourceReader, extraOperationField)).toBe(false);
+        expect(matchesNativeWebClarificationOperation(admitted.sourceReader, extraOperationField)).toBe(false);
+        // Alternate ISO spelling of the identical instant is not the pinned
+        // evidence clock; a failed comparison never changes the true proof.
+        expect(matchesNativeWebOriginalText(admitted.sourceReader, {
+          ...proof, lexicalAtUtc: proof.lexicalAtUtc.replace(/Z$/u, "+00:00"),
+        })).toBe(false);
+        expect(matchesNativeWebOriginalText(admitted.sourceReader, proof)).toBe(true);
+        expect(matchesNativeWebClarificationOperation(admitted.sourceReader, proof)).toBe(true);
+        expect(matchesNativeWebClarificationOperation(admitted.sourceReader, {
+          ...proof, originalDigest: "0".repeat(64),
+        })).toBe(false);
+        after = () => matchesNativeWebClarificationOperation(admitted.sourceReader, proof);
+      } else expect(proof.operation.mealOperation).toBeNull();
+      return { status: result.status };
+    }, async request => {
+      for (let i = 0; i < 2; i++) {
+        expect((await request({ text: raw }, account.token)).body.result.data.json.status).toBe("prepared");
+      }
+    });
+    expect(calls).toBe(2);
+    expect(after).toBeDefined();
+    expect(after?.()).toBe(false);
   });
 
   it("denies substituted equal or changed lexical adapters before original consumption and during live replay", async () => {

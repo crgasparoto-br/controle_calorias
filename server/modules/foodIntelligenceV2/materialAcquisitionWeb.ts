@@ -2,13 +2,17 @@
  * materialAcquisition owns all execution; no upload, draft, history inference,
  * user-supplied identity or alternate resolver. */
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { isValidIanaTimeZone } from "../../../shared/timeZone";
 import { readNativeWebDraftGrant, isNativeWebDraftGrantActive, isNativeWebDraftScopeActive,
   type NativeWebDraftGrant } from "../meals/processDraftHandler";
 import { DEFAULT_FOOD_LOCALE, FOOD_OPERATION_ENVELOPE_SCHEMA_VERSION } from "./contracts";
 import { foodOperationEnvelopeSchema, type FoodOperationEnvelope } from "./schemas";
+import { inactiveClarificationSelectionSchema, type InactiveNativeWebClarificationSelection } from "./mealOperationSelection";
 import { digestOriginalMaterialTurn, materialSourceRef, sourceTurnSchema, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
 import type { MaterialContextReader, MaterialContextScope } from "./materialAcquisitionContext";
 import { createPinnedLinguisticReader, type GovernedLexiconEntry, type LinguisticLexiconStore } from "./linguisticComprehension";
+export type { InactiveNativeWebClarificationSelection } from "./mealOperationSelection";
 
 type OriginalTextProof = Readonly<{
   originalDigest: string; operation: FoodOperationEnvelope;
@@ -17,6 +21,24 @@ type OriginalTextProof = Readonly<{
 type PreparedTextLexicalAuthority = Readonly<{
   adapter: LinguisticLexiconStore; load: LinguisticLexiconStore["load"];
 }>;
+function exactInstant(value: string): number | null {
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) && new Date(ms).toISOString() === value ? ms : null;
+}
+/** Admission is a source/clock check, not a choice of a destination.
+ * The explicit structured operation was already validated by its core
+ * schema before this native grant existed. */
+function verifiesPreparedSelectionSource(selection: InactiveNativeWebClarificationSelection,
+  native: Readonly<{ ownerUserId: number; receivedAtMs: number; timeZone: string; text: string }>): boolean {
+  if (selection.ownerUserId !== native.ownerUserId ||
+      selection.timeZone !== native.timeZone || !isValidIanaTimeZone(native.timeZone) ||
+      native.timeZone !== native.timeZone.trim() ||
+      selection.sourceTextSha256 !== createHash("sha256").update(native.text, "utf8").digest("hex")) return false;
+  const selectedAt = exactInstant(selection.selectedAtUtc), expiresAt = exactInstant(selection.expiresAtUtc);
+  return selectedAt !== null && expiresAt !== null && Number.isFinite(native.receivedAtMs) &&
+    selectedAt <= native.receivedAtMs && expiresAt > native.receivedAtMs;
+}
+
 type NativeTextLexicalSnapshot = Readonly<{
   reader: LinguisticLexiconStore; entries: readonly GovernedLexiconEntry[];
 }>;
@@ -28,6 +50,7 @@ type NativeWebBinding = Readonly<{
   admitsInlineAudio: boolean;
   admitsInlineImage: boolean;
   matchesOriginalText(proof: OriginalTextProof): boolean;
+  matchesClarificationOperation(proof: OriginalTextProof): boolean;
   terminalMetricAdapter?: LinguisticLexiconStore;
   loadTerminalMetricSnapshot?: () => Promise<NativeTextLexicalSnapshot>;
   terminalMetricSnapshotDigest(proof: OriginalTextProof, lexicalReader: LinguisticLexiconStore): string | null;
@@ -43,6 +66,13 @@ export function nativeWebBindingForReader(reader: object) {
  * original text. No caller-supplied marker, new credential or mint. */
 export function matchesNativeWebOriginalText(reader: object, proof: OriginalTextProof): boolean {
   return nativeReaders.get(reader)?.matchesOriginalText(proof) === true;
+}
+
+/** The operation-selection mode shares the existing admitted-reader proof.
+ * Mere suffix preparation, a structural envelope, or a retained grant cannot
+ * authorize clarification preparation. No question, receipt or effect follows. */
+export function matchesNativeWebClarificationOperation(reader: object, proof: OriginalTextProof): boolean {
+  return nativeReaders.get(reader)?.matchesClarificationOperation(proof) === true;
 }
 
 /** A verifier, never a setter: even equal entries in a substituted reader
@@ -62,12 +92,22 @@ type NativeWebDependencies = {
  * of an active live grant cannot register an arbitrary substitute here. */
 export function createInactiveNativeWebR6TextPreparation(deps: NativeWebDependencies & {
   lexicon: LinguisticLexiconStore;
+  clarificationSelection?: InactiveNativeWebClarificationSelection;
 }) {
   if (isNativeWebDraftScopeActive()) throw new TypeError("Native Web lexical composition must precede source admission");
   const adapter = deps.lexicon;
   const authority: PreparedTextLexicalAuthority = Object.freeze({ adapter, load: adapter.load.bind(adapter) });
   const captured = Object.freeze({ revisions: structuredClone(deps.revisions), contextReader: deps.contextReader });
-  return (grant: NativeWebDraftGrant) => prepareInactiveNativeWebSource(grant, captured, "text", authority);
+  // Parse and detach at trusted construction, before the handler sees a grant.
+  const checkedSelection = inactiveClarificationSelectionSchema.safeParse(deps.clarificationSelection);
+  let remainingSelection = checkedSelection.success ? structuredClone(checkedSelection.data) : null;
+  return (grant: NativeWebDraftGrant) => {
+    // Burn on the first attempted preparation, including invalid/wrong-origin
+    // selections and rejected grants. Never defer to a later independent meal.
+    const offered = remainingSelection;
+    remainingSelection = null;
+    return prepareInactiveNativeWebSource(grant, captured, "text", authority, offered);
+  };
 }
 
 export function prepareInactiveNativeWebText(grant: NativeWebDraftGrant, deps: NativeWebDependencies): AdmittedMaterialTurn {
@@ -88,19 +128,23 @@ export function prepareInactiveNativeWebMixed(grant: NativeWebDraftGrant, deps: 
 
 function prepareInactiveNativeWebSource(grant: NativeWebDraftGrant, deps: NativeWebDependencies,
   modality: "text" | "audio" | "image" | "mixed",
-  preparedLexical?: PreparedTextLexicalAuthority): AdmittedMaterialTurn {
+  preparedLexical?: PreparedTextLexicalAuthority,
+  offeredSelection: InactiveNativeWebClarificationSelection | null = null): AdmittedMaterialTurn {
   const native = readNativeWebDraftGrant(grant);
   if (!native || (modality === "mixed" ? native.modality !== "caption" && native.modality !== "multimodal" :
       native.modality !== modality)) throw new TypeError("Native Web draft source unavailable");
   const { ownerUserId, requestRef, receivedAtMs, timeZone } = native;
   const at = new Date(receivedAtMs).toISOString();
+  if (!isNativeWebDraftGrantActive(grant, ownerUserId)) throw new TypeError("Native Web draft authority lost");
+  const selectedOperation = preparedLexical && native.modality === "text" && offeredSelection &&
+    verifiesPreparedSelectionSource(offeredSelection, native) ? offeredSelection.operation : null;
   const traceId = `web-material:${requestRef}`;
   const scope = Object.freeze({ ownerUserId, traceId,
     conversationRef: `${traceId}:standalone`, turnRef: `${traceId}:turn` });
   const operation = foodOperationEnvelopeSchema.omit({ contextSources: true }).parse({
     ...scope, schemaVersion: FOOD_OPERATION_ENVELOPE_SCHEMA_VERSION,
     idempotencyKey: traceId, effectiveTimeZone: timeZone,
-    revisions: structuredClone(deps.revisions), mealOperation: null,
+    revisions: structuredClone(deps.revisions), mealOperation: selectedOperation,
   });
   const original = sourceTurnSchema.parse({ operation, occurredAtUtc: at,
     ...("text" in native ? { text: native.text } : {}),
@@ -147,8 +191,9 @@ function prepareInactiveNativeWebSource(grant: NativeWebDraftGrant, deps: Native
     if (!admitted || native.modality !== "text" || original.text === undefined ||
         !isNativeWebDraftGrantActive(grant, ownerUserId)) return false;
     const { contextSources: _context, ...offered } = proof.operation;
-    const checked = foodOperationEnvelopeSchema.omit({ contextSources: true }).safeParse(offered);
-    return checked.success && JSON.stringify(checked.data) === JSON.stringify(operation) &&
+    // The pinned operation is already canonical. No normalization of offered
+    // evidence may turn inexact source authority into an exact original.
+    return isDeepStrictEqual(offered, operation) &&
       proof.originalDigest === sha256 && proof.sourceRef === materialSourceRef(original, "text") &&
       proof.rawText === original.text && proof.lexicalAtUtc === at;
   };
@@ -178,6 +223,9 @@ function prepareInactiveNativeWebSource(grant: NativeWebDraftGrant, deps: Native
     admitsInlineAudio: original.audio?.inline !== undefined,
     admitsInlineImage: original.image?.inline !== undefined,
     matchesOriginalText,
+    matchesClarificationOperation(proof: OriginalTextProof) {
+      return selectedOperation !== null && matchesOriginalText(proof);
+    },
     terminalMetricAdapter: preparedLexical?.adapter,
     loadTerminalMetricSnapshot,
     terminalMetricSnapshotDigest(proof: OriginalTextProof, lexicalReader: LinguisticLexiconStore) {
