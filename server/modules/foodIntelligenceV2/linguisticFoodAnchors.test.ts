@@ -256,6 +256,20 @@ describe("período entre medidas explícitas não funde duas superfícies (#1341
   });
 
   it.each([
+    "125 g de sem. 45 g de Pera",
+    "125 g de Nabo. 45 g de mais",
+    "125 g de zero. 45 g de Nabo",
+    "125 g de Nabo. 45 g de de",
+  ])("abstém por conflito sintático sem presumir papel nominal em %s", raw => {
+    const slots: FoodQuantitySourceSpans = {};
+    expect(readQuantity(raw, [], false, slots)).toMatchObject({
+      value: null, unit: null, name: raw, uncertain: true,
+    });
+    expect(slots.quantity).toBeUndefined();
+    expect(slots.name).toBeUndefined();
+  });
+
+  it.each([
     { raw: "125.5 g de Nabo", name: "Nabo", amount: "125.5 g", value: 125.5 },
     { raw: "125 g de Dr. Oetker", name: "Dr. Oetker", amount: "125 g", value: 125 },
     { raw: "Nabo,35,5 g", name: "Nabo", amount: "35,5 g", value: 35.5 },

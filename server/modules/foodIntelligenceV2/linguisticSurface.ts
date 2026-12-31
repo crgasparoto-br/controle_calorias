@@ -492,6 +492,8 @@ function isLosslessWrittenDecimal(literal: string, amount: number): boolean {
 /** A syntactic competing-measure witness, not proof of two food identities.
  * The existing metric parser and literal slots establish both shorter clauses;
  * only the canonical splitter may subsequently prove a separate owner boundary.
+ * A nominal-shaped token need not be a food or an eligible lexical role: this
+ * guard only withholds a conflicting assignment and never creates a food.
  */
 function hasCompetingMetricSentences(source: string, governedUnits: readonly GovernedUnitAlias[]): boolean {
   const separators = /\.[ \t]+(?=\S)/gu;
@@ -507,7 +509,7 @@ function hasCompetingMetricSentences(source: string, governedUnits: readonly Gov
     if (parsed.value === null || parsed.uncertain || parsed.governedAlias || !quantity || !name ||
         quantity.start !== 0 || name.end !== clause.length ||
         !/^[ \t]+[Dd][Ee][ \t]+$/u.test(clause.slice(quantity.end, name.start)) ||
-        !simpleName.test(parsed.name) || nonNominalWord.test(foldFoodSurface(parsed.name)) ||
+        !simpleName.test(parsed.name) ||
         clause.slice(name.start, name.end) !== parsed.name) return false;
     const metric = metricDecimal.exec(clause.slice(quantity.start, quantity.end));
     return metric !== null && metric[2].toLowerCase() === parsed.unit &&
