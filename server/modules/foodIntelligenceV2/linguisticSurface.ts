@@ -184,6 +184,10 @@ export function readQuantity(
   const unresolved = () => ({
     value: null, unit: null, name: source, servingText: source, uncertain: true,
   });
+  // A second complete metric-led clause after a sentence period cannot be
+  // silently absorbed into the first food name. Without a proved boundary,
+  // keep the original scope unresolved rather than attach the first amount.
+  if (hasCompetingMetricSentences(source, governedUnits)) return unresolved();
   // A-022: an interval/choice is evidence of an uncertain quantity, never
   // permission to select its first bound. Keep the entire original phrase.
   const bounds = "(?:" + quantityPattern + ")";
@@ -483,6 +487,32 @@ function isLosslessWrittenDecimal(literal: string, amount: number): boolean {
   // round-trip through the exact decimal representation of the wire number.
   return amount <= Number.MAX_SAFE_INTEGER &&
     String(amount) === (fraction ? `${integral}.${fraction}` : integral);
+}
+
+/** A syntactic competing-measure witness, not proof of two food identities.
+ * The existing metric parser and literal slots establish both shorter clauses;
+ * only the canonical splitter may subsequently prove a separate owner boundary.
+ */
+function hasCompetingMetricSentences(source: string, governedUnits: readonly GovernedUnitAlias[]): boolean {
+  const separators = /\.[ \t]+(?=\S)/gu;
+  const boundary = separators.exec(source);
+  if (!boundary || separators.exec(source)) return false;
+  const left = source.slice(0, boundary.index);
+  const right = source.slice(boundary.index + boundary[0].length).replace(/\.$/u, "");
+  return [left, right].every(clause => {
+    const slots: FoodQuantitySourceSpans = {};
+    const parsed = readQuantity(clause, governedUnits, true, slots);
+    const quantity = slots.quantity;
+    const name = slots.name;
+    if (parsed.value === null || parsed.uncertain || parsed.governedAlias || !quantity || !name ||
+        quantity.start !== 0 || name.end !== clause.length ||
+        !/^[ \t]+[Dd][Ee][ \t]+$/u.test(clause.slice(quantity.end, name.start)) ||
+        !simpleName.test(parsed.name) || nonNominalWord.test(foldFoodSurface(parsed.name)) ||
+        clause.slice(name.start, name.end) !== parsed.name) return false;
+    const metric = metricDecimal.exec(clause.slice(quantity.start, quantity.end));
+    return metric !== null && metric[2].toLowerCase() === parsed.unit &&
+      isLosslessWrittenDecimal(metric[1], parsed.value);
+  });
 }
 
 export type PendingIncrementMode = {
