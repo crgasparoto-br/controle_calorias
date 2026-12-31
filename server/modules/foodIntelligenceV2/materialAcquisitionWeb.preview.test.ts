@@ -21,7 +21,7 @@ import { digestOriginalMaterialTurn, type AdmittedMaterialTurn } from "./materia
 import type { FoodKnowledgeStore } from "./knowledgeRead";
 import { parseFoodMultisourceMaterialObservationBatch, parseFoodLexicalMaterialObservationBatch,
   type FoodLexicalMaterialResolutionDecision } from "./schemas";
-import type { GovernedLexiconEntry, LinguisticLexiconStore } from "./linguisticComprehension";
+import { diagnoseFoodMaterialClarificationEvidence, type GovernedLexiconEntry, type LinguisticLexiconStore } from "./linguisticComprehension";
 import { createMaterialContextReader, type MaterialContextReader } from "./materialAcquisitionContext";
 import { isUnqualifiedSpoonUnit } from "./linguisticSurface";
 import { pairs, roles } from "./linguisticLocalIngredientPolarity.preview.fixture";
@@ -848,6 +848,138 @@ describe("inactive R6 opt-in through the existing authenticated native Web text 
       expect((await request({ text: lexicalText, image }, account.token)).body.result.data.json.status).toBe("refused");
     });
   });
+});
+
+describe("inactive native Web affected-only written clarification evidence", () => {
+  // Existing public A-133915 fixture family, not a new reference/cohort.
+  const coffee = "Café com 1 colher de chá de açúcar", rice = "150 g de arroz";
+  const raw = coffee + ", 100 ml de leite; " + rice;
+  const literalAnchor = (sourceRef: string, input: string, literal: string) => {
+    const start = input.indexOf(literal);
+    if (start < 0) throw Error("missing independent literal");
+    return { sourceRef, span: { start, end: start + literal.length }, region: null };
+  };
+
+  it.each([
+    ["text", 5], ["audio_transcript", 5], ["text", 6], ["audio_transcript", 6],
+  ] as const)("retains the R4 affected descriptor through native %s R%s without giving it a material owner", async (modality, version) => {
+    const account = await syntheticUser("written-affected-" + modality + "-" + version), state = fixture();
+    await withNativeRoute(async grant => {
+      const admitted = modality === "text" ? state.prepare(grant) : state.prepareAudio(grant);
+      const sourceRef = "acq:" + createHash("sha256").update(JSON.stringify([
+        admitted.authenticatedOwnerUserId, admitted.original.operation.traceId,
+        admitted.original.audio ? `transcript:${admitted.original.audio.sourceRef}` : "text",
+      ])).digest("hex");
+      const anchors = [coffee, "100 ml de leite", rice].map(literal => literalAnchor(sourceRef, raw, literal));
+      const transport = createMaterialSyntheticTransport({
+        selectors: { AI_MEAL_TEXT_PROVIDER: "openai", AI_MEAL_TEXT_MODEL: "gpt-4.1-mini",
+          AI_TRANSCRIPTION_PROVIDER: "openai", AI_TRANSCRIPTION_MODEL: "whisper-1" },
+        ...(modality === "audio_transcript" ? { transcripts: [raw] } : {}),
+        reports: [JSON.stringify({ ...empty, textualOccurrences: anchors.map(({ sourceRef, span }) => ({ sourceRef, span })) })],
+      });
+      const deps = { sourceReader: admitted.sourceReader, contextReader: admitted.contextReader,
+        now: admitted.now, lexicon: state.lexical, knowledge: state.knowledge, syntheticTransport: transport.handle,
+        skipCommercialNutritionSearch: true as const };
+      const result = version === 6
+        ? await acquireMaterialTurn(admitted.original, account.user.id, { ...deps, materialContractVersion: 6 })
+        : await acquireMaterialTurn(admitted.original, account.user.id, deps);
+      expect(result.envelope.traceId).toBe(admitted.original.operation.traceId);
+      expect(result.envelope.ownerUserId).toBe(account.user.id);
+      expect(result.sourceContext.sources).toHaveLength(1);
+      expect(result.sourceContext.sources[0]).toMatchObject({ sourceRef, rawText: raw, status: "available",
+        origin: modality === "text" ? "text" : "transcription" });
+      expect(result.status).toBe("quantity_clarification");
+      expect(result.acquisition).toEqual(version === 6 ? { capability: null, attempted: false } :
+        { capability: "MEAL_TEXT", attempted: true });
+      expect(result.observations).toHaveLength(3);
+      expect(result.observations.map(row => row.surfaceSpan)).toEqual(anchors);
+      expect(result.observations.every(row => row.schemaVersion === 5)).toBe(true);
+      const [coffeeRow, affected, sibling] = result.observations;
+      expect(coffeeRow.identityHints.foodName).toBe("cafe");
+      expect(coffeeRow.materialClaims).toHaveLength(1);
+      expect(coffeeRow.materialClaims[0]).toMatchObject({
+        kind: "ingredient", binding: { status: "bound", ownerObservationId: coffeeRow.observationId },
+        ingredient: { name: "açúcar" }, amount: { value: 1, unit: "colher de chá" },
+      });
+      expect(affected).toMatchObject({ rawInput: raw, unresolvedReason: "unknown_surface",
+        identityHints: { foodName: null }, quantityHints: { value: null, unit: null },
+        materialClaims: [], evidence: [], clarificationEvidence: null, sourceScopes: [anchors[1]] });
+      expect(sibling).toMatchObject({ identityHints: { foodName: "arroz" }, quantityHints: { value: 150, unit: "g" },
+        materialClaims: [] });
+      expect(new Set(result.observations.map(row => row.observationId))).toHaveProperty("size", 3);
+      expect(result.writtenAffectedClarifications).toEqual([{
+        observationId: affected.observationId, surfaceSpan: anchors[1],
+        writtenMeasureForClarification: {
+          measure: { literal: "100 ml", value: 100, unit: "ml", anchor: literalAnchor(sourceRef, raw, "100 ml") },
+          writtenNominal: { literal: "leite", anchor: literalAnchor(sourceRef, raw, "leite") },
+        },
+      }]);
+      // Additional lineage check against the actual R4 producer using this
+      // exact source, user, revision and clock. The literals above are the oracle.
+      const original = await diagnoseFoodMaterialClarificationEvidence({ rawText: raw, sourceRef, modality,
+        ownerUserId: account.user.id, lexiconRevision: revisions.lexicon, now: admitted.now }, { load: async () => [] });
+      if (original.ok || original.reason !== "unproven-material") throw Error("expected canonical affected descriptor");
+      const originalAffected = original.affected.find(item => item.observationId === affected.observationId);
+      expect(originalAffected).toEqual(result.writtenAffectedClarifications![0]);
+      expect(originalAffected?.pendingObservation).toBeUndefined();
+      expect(original.observations.map(row => row.observationId)).toEqual([coffeeRow.observationId, sibling.observationId]);
+      expect(parseFoodMultisourceMaterialObservationBatch(result.observations, result.sourceContext).ok).toBe(true);
+      expect(result.decisions).toEqual([]);
+      expect(state.lexical.load).toHaveBeenCalledTimes(1);
+      expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+      expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+      expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+      expect(transport.observedRequests()).toHaveLength(version === 6 ? 0 : 1);
+      expect(transport.observedAudioRequests()).toHaveLength(modality === "text" ? 0 : 1);
+      expect(transport.observedProvisionalCalls()).toBe(0);
+      // No raw diagnostic object is returned by even the test's HTTP handler.
+      return { status: result.status };
+    }, async request => {
+      const response = await request(modality === "text" ? { text: raw } : { audio }, account.token);
+      expect(response.status).toBe(200);
+      expect(response.body.result.data.json).toEqual({ status: "quantity_clarification" });
+    });
+  });
+
+  it.each(["unsupported-nominal", "imprecise", "unit-conflict", "increment"] as const)(
+    "does not manufacture the affected-only descriptor for %s", async mode => {
+      const account = await syntheticUser("written-affected-" + mode), state = fixture();
+      const input = mode === "unsupported-nominal" ? coffee + ", 100 ml de inventadomo; " + rice :
+        mode === "imprecise" ? coffee + ", 15,500000000000000001 g de jaca; " + rice :
+        mode === "increment" ? coffee + " e 100 ml de leite com mais um pouco" : raw;
+      await withNativeRoute(async grant => {
+        const admitted = state.prepare(grant);
+        const entries = mode === "unit-conflict" ? [nativeLexicalEntry(admitted, {
+          term: "ml", normalizedTerm: "ml", kind: "unit_term", targetRef: "g",
+        })] : [];
+        const prepared = lexicalDependencies(admitted, state, entries, "empty");
+        const result = await acquireMaterialTurn(admitted.original, account.user.id, prepared.deps);
+        expect(result.sourceContext.sources[0].rawText).toBe(input);
+        expect(result).not.toHaveProperty("writtenAffectedClarifications");
+        expect(result.decisions).toEqual([]);
+        expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+        expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+        expect(prepared.transport.observedProvisionalCalls()).toBe(0);
+        if (mode === "increment") {
+          // An existing fully typed pending increment is a different R4
+          // representation. Retain that row, never duplicate it as an affected-only descriptor.
+          const pending = result.observations.find(row => row.clarificationEvidence !== null);
+          expect(pending?.clarificationEvidence).toMatchObject({
+            measure: { literal: "100 ml", value: 100, unit: "ml" },
+            writtenNominal: { literal: "leite" },
+          });
+          expect(pending?.identityHints.foodName).toBeNull();
+          expect(pending?.quantityHints.value).toBeNull();
+          expect(pending?.materialClaims[0]).toMatchObject({ kind: "increment",
+            binding: { status: "unresolved", reason: "owner_unknown" }, unresolvedAmount: null });
+        }
+        return { status: result.status };
+      }, async request => {
+        const response = await request({ text: input }, account.token);
+        expect(response.status).toBe(200);
+      });
+    }
+  );
 });
 
 describe("inactive native Web inline audio through authenticated boundary and R6", () => {

@@ -29,6 +29,7 @@ import { foodOperationEnvelopeSchema, parseFoodMultisourceMaterialObservationBat
   type FoodLexicalMaterialObservation, type FoodLexicalMaterialResolutionDecision,
 } from "./schemas";
 import { availableSourceStatus, unavailableSourceStatus } from "./materialMultisourceSchemas";
+import type { WrittenAffectedMeasure } from "./materialObservationSchemas";
 import { diagnoseFoodMaterialClarificationEvidence, createPinnedLinguisticReader,
   projectFoodLexicalMaterialObservation, type LinguisticLexiconStore } from "./linguisticComprehension";
 import { isUnqualifiedSpoonUnit, readWrittenMetricPhrase, readQuantity, type FoodQuantitySourceSpans } from "./linguisticSurface";
@@ -76,6 +77,12 @@ export type MaterialAcquisitionResult = {
   transcription?: NativeTranscriptionEvidence;
   /** Only the native image grant provides this pre-extraction byte lineage. */
   imagePreparation?: NativeImagePreparationEvidence;
+  /** Canonical R4 affected-only diagnostic: never a quantity/owner claim,
+   * input to C2, or outbound/persisted clarification. */
+  writtenAffectedClarifications?: ReadonlyArray<Readonly<{
+    observationId: string; surfaceSpan: FoodAnchor;
+    writtenMeasureForClarification: WrittenAffectedMeasure;
+  }>>;
 };
 /** R6 is emitted only by the explicitly selected, validated native text lane. */
 export type LexicalMaterialAcquisitionResult = Omit<MaterialAcquisitionResult, "observations" | "decisions"> & {
@@ -475,6 +482,7 @@ export async function acquireMaterialTurn(
   assertWeb();
   const envelope = foodOperationEnvelopeSchema.parse({ ...turn.operation, contextSources: context.contextSources });
   const sources: Source[] = [], rows: Row[] = [];
+  const writtenAffectedClarifications: NonNullable<MaterialAcquisitionResult["writtenAffectedClarifications"]>[number][] = [];
   const sourceContext: FoodMaterialSourceContext = {
     traceId: envelope.traceId, ownerUserId: authenticatedOwnerUserId, sources, associations: [], independence: [],
   };
@@ -487,6 +495,7 @@ export async function acquireMaterialTurn(
     status, envelope, sourceContext, observations: rows, decisions, acquisition: { capability, attempted },
     ...(transcription ? { transcription } : {}),
     ...(imagePreparation ? { imagePreparation } : {}),
+    ...(writtenAffectedClarifications.length ? { writtenAffectedClarifications } : {}),
   });
   const missingImage = () => {
     if (!imageRef) return;
@@ -605,10 +614,17 @@ export async function acquireMaterialTurn(
     // R4 may withhold a literal scope without a full pending observation
     // (e.g. an unmeasured constituent). Keep that exact disposition even
     // when an independent sibling is proven. Never invent a material fact.
-    const withheld = affected.filter(item => !item.pendingObservation).map((item): Row => ({
-      ...baseRow(source, item.surfaceSpan, modality, envelope.revisions.lexicon),
-      observationId: item.observationId,
-    }));
+    const withheld = affected.filter(item => !item.pendingObservation).map((item): Row => {
+      // R4 has already checked these exact measure/nominal anchors against
+      // the original affected span. Retain the descriptor, not a new row or
+      // material claim; the placeholder below still has no owner or quantity.
+      if (item.writtenMeasureForClarification) writtenAffectedClarifications.push({
+        observationId: item.observationId, surfaceSpan: item.surfaceSpan,
+        writtenMeasureForClarification: item.writtenMeasureForClarification,
+      });
+      return { ...baseRow(source, item.surfaceSpan, modality, envelope.revisions.lexicon),
+        observationId: item.observationId };
+    });
     withheldRows.push(...withheld);
     if (withheld.length) {
       projected.push(...withheld);
