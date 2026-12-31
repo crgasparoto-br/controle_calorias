@@ -20,7 +20,7 @@ import type { Segment } from "./linguisticSurface";
 
 // Schema-owned wire discriminants. Decoding/validation and cross-reference
 // checks use the same declared values, without a vocabulary of food names.
-const ingredientEvidenceField = z.literal("material.ingredient");
+export const ingredientEvidenceField = z.literal("material.ingredient");
 const negationEvidenceField = z.literal("material.negation");
 const incrementEvidenceField = z.literal("material.increment");
 const measuredEvidenceField = z.literal("material.amount");
@@ -31,14 +31,14 @@ const materialEvidenceFieldSchema = z.union([
   incrementEvidenceField,
   measuredEvidenceField,
 ]);
-const boundStatus = z.literal("bound");
+export const boundStatus = z.literal("bound");
 export const unresolvedStatus = z.literal("unresolved");
 const unresolvedReasonSchema = z.enum([
   "owner_ambiguous",
   "owner_unknown",
   "increment_target_unresolved",
 ]);
-const ingredientClaimKind = z.literal("ingredient");
+export const ingredientClaimKind = z.literal("ingredient");
 const negationClaimKind = z.literal("negation");
 const incrementClaimKind = z.literal("increment");
 const wholeQuantityTargetKind = z.literal("food_quantity");

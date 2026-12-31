@@ -257,7 +257,7 @@ export type { FoodLexicalMaterialObservation } from "./materialLexicalSchemas";
  * reference is embedded without a downgrade; the context source dispositions
  * are those of the separately authenticated envelope, not producer claims.
  */
-const heldState = z.literal("held");
+export const heldState = z.literal("held");
 const independentState = z.literal("independent");
 const materialDecisionBase = z.strictObject({
   ...foodResolutionDecisionSchema.shape,
