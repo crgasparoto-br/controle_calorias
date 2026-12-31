@@ -38,7 +38,7 @@ export async function withPersonalAliasTiDB<T>(
   lockedPorts: (connection: PoolConnection) => LockedPorts,
   run: (tx: PersonalAliasCreationTx) => Promise<T>,
 ): Promise<T> {
-  return withLockedPersonalAliasTransaction(pool, holderId, lockedPorts, run);
+  return withLockedPersonalAliasTransaction(pool, holderId, lockedPorts, run, true);
 }
 
 type SuccessorLockedPorts = LockedPorts & Pick<PersonalAliasSuccessorTx, "readSuccessorProof">;
