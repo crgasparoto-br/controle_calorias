@@ -1,5 +1,5 @@
 /** Inactive material acquisition: original turns -> canonical source inventory
- * -> default R5 or explicit native Web text R6 -> existing C2. Not loaded by any productive handler. No V1 extraction,
+ * -> default R5 or explicit native Web text/transcription R6 -> existing C2. Not loaded by any productive handler. No V1 extraction,
  * estimator, fallback, operation mutation or external nutrition lookup.
  *
  * The only non-local semantic transport is the pre-existing AI capability
@@ -405,11 +405,14 @@ export async function acquireMaterialTurn(
       (turn.audio !== undefined) !== nativeAudioAdmitted || (nativeInline !== undefined) !== nativeAudioAdmitted ||
       (turn.image !== undefined) !== nativeImageAdmitted || (nativeImage !== undefined) !== nativeImageAdmitted))
     throw new TypeError("Native Web draft source conflict");
-  // R6 is a separately versioned inactive preparation of the existing
-  // native standalone Web text path, never a caller-selected source or route.
-  if (lexicalRequested && (!webGrant || !webBinding?.admitsText || !turn.text || turn.audio ||
-      turn.image || verifiedGrant || requestedLexicalSuppression !== true))
-    throw new TypeError("Native Web lexical acquisition requires the standalone text grant and local-only policy");
+  // R6 admits exactly one authenticated Web scalar source: original text or
+  // the transcript derived inside this lane from its original inline audio.
+  // Mixed, visual, WhatsApp and caller-supplied transcripts remain excluded.
+  if (lexicalRequested && (!webGrant || turn.image || verifiedGrant || requestedLexicalSuppression !== true ||
+      !(webBinding?.admitsText && turn.text && !turn.audio ||
+        nativeAudioAdmitted && nativeInline && turn.audio?.transcript === null &&
+        turn.audio.confidence === undefined && !turn.text)))
+    throw new TypeError("Native Web lexical acquisition requires a standalone text or inline audio grant and local-only policy");
   const assertWeb = () => {
     if (webGrant && !isNativeWebDraftGrantActive(webGrant, authenticatedOwnerUserId))
       throw new TypeError("Native Web draft authority lost");
