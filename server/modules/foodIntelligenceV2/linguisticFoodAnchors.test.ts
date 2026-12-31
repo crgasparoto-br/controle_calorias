@@ -1,9 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
-  comprehendFoodLanguage, comprehendFoodMaterialLanguage,
+  comprehendFoodLanguage, comprehendFoodMaterialLanguage, diagnoseFoodMaterialClarificationEvidence,
   type LinguisticLexiconStore, type LinguisticRequest,
 } from "./linguisticComprehension";
 import { parseFoodMaterialObservationBatch, parseFoodObservation } from "./schemas";
+import { readQuantity, splitFoodSurface, type FoodQuantitySourceSpans } from "./linguisticSurface";
 
 import { compareC1bR3 } from "./corpus/semanticConservation1341.r3.test.support";
 import type { C1bCase } from "./corpus/semanticConservation1341.test.fixture";
@@ -178,4 +179,61 @@ describe("prova composta R3 não reinterpreta o oráculo histórico", () => {
     expect(report.diagnosticBatchComplete).toBe(false);
     expect(report.findings[0].status).not.toBe("verified");
   });
+});
+
+describe("vírgulas decimais não são delimitadores de quantidade (#1341)", () => {
+  it.each(["Nabo 35,5 g", "Nabo 1,500 g", "Nabo 125 ml", "Nabo 45 g"])(
+    "conserva a superfície ainda não interpretada de %s sem inventar medida", raw => {
+      const [segment] = splitFoodSurface(raw);
+      expect(splitFoodSurface(raw)).toEqual([{ text: raw, start: 0, end: raw.length }]);
+      const slots: FoodQuantitySourceSpans = {};
+      expect(readQuantity(segment.text, [], false, slots)).toMatchObject({
+        value: null, unit: null, name: raw,
+      });
+      expect(slots.quantity).toBeUndefined();
+    },
+  );
+
+  it.each([
+    { raw: "Nabo,35,5 g", amount: "35,5 g", value: 35.5, unit: "g" },
+    { raw: "Nabo, 35,5 g", amount: "35,5 g", value: 35.5, unit: "g" },
+    { raw: "35,5 g de Nabo", amount: "35,5 g", value: 35.5, unit: "g" },
+    { raw: "Nabo, uma fatia e meia", amount: "uma fatia e meia", value: 1.5, unit: "fatia" },
+    { raw: "Nabo,50 g", amount: "50 g", value: 50, unit: "g" },
+  ])("preserva quantidade e âncoras em $raw", ({ raw, amount, value, unit }) => {
+    const segments = splitFoodSurface(raw);
+    expect(segments).toHaveLength(1);
+    const slots: FoodQuantitySourceSpans = {};
+    expect(readQuantity(segments[0].text, [], false, slots)).toMatchObject({ name: "Nabo", value, unit });
+    expect(slots.name).toEqual(range(raw.indexOf("Nabo"), "Nabo"));
+    expect(slots.quantity).toEqual(range(raw.indexOf(amount), amount));
+  });
+
+  it("mantém ambiguidades numéricas e irmãos independentes", () => {
+    const slots: FoodQuantitySourceSpans = {};
+    expect(readQuantity("1,500 g de Nabo", [], false, slots)).toMatchObject({
+      value: null, unit: null, uncertain: true,
+    });
+    expect(slots.quantity).toBeUndefined();
+    const segments = splitFoodSurface("Nabo 35,5 g; 12 g de Pera");
+    expect(segments.map(segment => segment.text)).toEqual(["Nabo 35,5 g", "12 g de Pera"]);
+    expect(segments.map(segment => readQuantity(segment.text).value)).toEqual([null, 12]);
+    expect(splitFoodSurface("Nabo, 2 bananas").map(segment => segment.text)).toEqual(["Nabo", "2 bananas"]);
+  });
+
+  it.each(["text", "audio_transcript"] as const)(
+    "não emite evidência quantitativa falsa nem estreita a superfície no R4 %s", async modality => {
+      const raw = "Nabo 35,5 g";
+      const result = await diagnoseFoodMaterialClarificationEvidence(input(raw, modality), lexicon);
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error("Expected retained unsupported surface");
+      expect(result.observations).toHaveLength(1);
+      const [row] = result.observations;
+      expect(row.schemaVersion).toBe(4);
+      expect(row.surfaceSpan.span).toEqual(range(0, raw));
+      expect(row.quantityHints).toMatchObject({ value: null, unit: null });
+      expect(row.evidence.some(evidence => evidence.field === "quantity.value")).toBe(false);
+      expect(row.evidence.find(evidence => evidence.field === "identity.foodName")?.anchor.span).toEqual(range(0, raw));
+    },
+  );
 });

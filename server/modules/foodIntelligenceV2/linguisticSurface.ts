@@ -277,7 +277,8 @@ export function readQuantity(
   }
   // A comma-delimited trailing quantity can describe the preceding food:
   // "mortadela, uma fatia e meia". Do not manufacture another food item.
-  const trailing = /^(.+?),\s*(.+)$/u.exec(source);
+  // A decimal comma belongs to its numeral, as in splitFoodSurface.
+  const trailing = /^(.+?)(?:(?<!\d),|,(?!\d))\s*(.+)$/u.exec(source);
   if (trailing) {
     const nested = sourceSpans ? {} : undefined;
     const suffix = readQuantity(trailing[2], governedUnits, requireExplicitUnit, nested);
