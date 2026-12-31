@@ -970,11 +970,15 @@ export type FoodMaterialClarificationLanguageResult =
 /** Pure opt-in lexical production selector, not a source grant. Only the
  * native R6 admission and canonical replay may spend its exact evidence. */
 export const GOVERNED_TERMINAL_METRIC_TEXT = Symbol("governed-terminal-metric-text");
+/** Pure selector for the existing canonical affirmation production. A native
+ * operation-selection proof, not this symbol, authorizes its consumption. */
+export const BOUND_UNMEASURED_AFFIRMATION = Symbol("bound-unmeasured-affirmation");
 /** Explicit R4 diagnostic: reuses the existing splitter and pending projection.
  * No provider, operation, persistence, or legacy consumer accepts these rows. */
 export async function diagnoseFoodMaterialClarificationEvidence(
   request: LinguisticRequest, lexicon: LinguisticLexiconStore,
   governedTerminalMetricText?: typeof GOVERNED_TERMINAL_METRIC_TEXT,
+  boundUnmeasuredAffirmation?: typeof BOUND_UNMEASURED_AFFIRMATION,
 ): Promise<FoodMaterialClarificationLanguageResult> {
   if (!(request.now instanceof Date) || !Number.isFinite(request.now.getTime())) {
     return { ok: false, reason: "unsupported-input" };
@@ -985,6 +989,7 @@ export async function diagnoseFoodMaterialClarificationEvidence(
   const affectedWritten = new Map<string, WrittenAffectedMeasure>();
   const result = await collectFoodMaterialLanguage(snapshot, lexicon, {
     pending, written, affectedWritten, governedTerminalMetricText,
+    proveUnmeasuredAffirmation: boundUnmeasuredAffirmation === BOUND_UNMEASURED_AFFIRMATION ? true : undefined,
     pendingIncrementMode: { allowUnquantified: true, retainWrittenMeasure: true },
   });
   if (!("observations" in result)) return result;

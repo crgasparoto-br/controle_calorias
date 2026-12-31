@@ -8,8 +8,8 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { diagnoseFoodMaterialClarificationEvidence, foldFoodSurface, projectFoodLexicalMaterialObservation,
-  isLexicalMaterialScalarCandidate, GOVERNED_TERMINAL_METRIC_TEXT, type LinguisticLexiconStore } from "./linguisticComprehension";
-import { nativeWebTerminalMetricSnapshotDigest } from "./materialAcquisitionWeb";
+  isLexicalMaterialScalarCandidate, GOVERNED_TERMINAL_METRIC_TEXT, BOUND_UNMEASURED_AFFIRMATION, type LinguisticLexiconStore } from "./linguisticComprehension";
+import { nativeWebTerminalMetricSnapshotDigest, matchesNativeWebClarificationOperation } from "./materialAcquisitionWeb";
 import { normalizeFoodName } from "../../../scripts/import-foods/normalize_food_name";
 import { FOOD_CONTRACT_LIMITS, FOOD_QUANTITY_EPSILON, FOOD_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION, normalizeUnitToken } from "./contracts";
 import { wholeQuantityEvidenceField, unresolvedStatus } from "./materialObservationSchemas";
@@ -895,6 +895,7 @@ async function canonicalScalarProof(
   authority: CanonicalScalarAuthority | undefined,
   lexicalProfile: boolean,
   governedTerminalMetricText?: typeof GOVERNED_TERMINAL_METRIC_TEXT,
+  boundUnmeasuredAffirmation?: typeof BOUND_UNMEASURED_AFFIRMATION,
 ): Promise<{
   proof: { profile: "r4-source-exact" | "r6-lexical-source-exact"; lexicalAtUtc: string; lexiconSnapshotDigest: string };
   lexicalEligible: ReadonlySet<string>;
@@ -937,7 +938,7 @@ async function canonicalScalarProof(
             request.locale !== "pt-BR" || request.now.toISOString() !== lexicalAtUtc)
           throw new TypeError("Snapshot lexical incompatível");
         return structuredClone(entries);
-      } }, governedTerminalMetricText);
+      } }, governedTerminalMetricText, boundUnmeasuredAffirmation);
       if (produced.ok) produced.observations.forEach(remember);
       else if (produced.reason === "unproven-material") {
         produced.observations.forEach(remember);
@@ -1071,6 +1072,19 @@ export async function resolveFoodObservations(
       }, lexicon) : null;
     const expectedNativeDigest = boundNativeDigest();
     if (nativeOriginalText && expectedNativeDigest === null) throw new TypeError("Native Web lexical snapshot authority");
+    const operationProven = () => !!nativeOriginalText && !!originalText && !!lexicalAuthority &&
+      expectedNativeDigest !== null && matchesNativeWebClarificationOperation(nativeOriginalText.reader, {
+        originalDigest: nativeOriginalText.originalDigest, operation: execution,
+        sourceRef: originalText.sourceRef, rawText: originalText.rawText,
+        lexicalAtUtc: lexicalAuthority.now.toISOString(),
+      });
+    const boundAffirmation = operationProven() ? BOUND_UNMEASURED_AFFIRMATION : undefined;
+    // The selected clarification mode requires raw canonical agreement.
+    // A padded or otherwise normalized operation/source/row is not exact.
+    if (boundAffirmation && (!isDeepStrictEqual(envelopeInput, execution) ||
+        !isDeepStrictEqual(sourceContextInput, sourceContext.data) ||
+        !isDeepStrictEqual(observationsInput, observations)))
+      throw new TypeError("Native Web original text canonical evidence mismatch");
     const readOnlyStore: FoodKnowledgeStore = {
       readLocal: store.readLocal.bind(store),
       readPendingEvidence: store.readPendingEvidence.bind(store),
@@ -1081,9 +1095,10 @@ export async function resolveFoodObservations(
     const lookup = skipCommercialNutritionSearch ? undefined : externalLookup;
     const canonical = await canonicalScalarProof(
       observations, sourceContext.data, execution.revisions.lexicon, lexicalAuthority, lexicalProfile,
-      nativeOriginalText ? GOVERNED_TERMINAL_METRIC_TEXT : undefined);
+      nativeOriginalText ? GOVERNED_TERMINAL_METRIC_TEXT : undefined, boundAffirmation);
     if (nativeOriginalText && (boundNativeDigest() !== expectedNativeDigest ||
-        canonical && canonical.proof.lexiconSnapshotDigest !== expectedNativeDigest))
+        canonical && canonical.proof.lexiconSnapshotDigest !== expectedNativeDigest ||
+        !!boundAffirmation !== operationProven()))
       throw new TypeError("Native Web lexical snapshot authority lost");
     const scalarProof = canonical?.proof ?? null;
     if (scalarProof) context.now = new Date(scalarProof.lexicalAtUtc);
