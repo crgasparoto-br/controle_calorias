@@ -24,6 +24,20 @@ export type MaterialContextScope = {
   ownerUserId: number; traceId: string; conversationRef: string; turnRef: string;
 };
 type Pass = { entries: ContextEntry[] | null; nonApplicable?: boolean };
+
+// Persisted preferences are emitted with toISOString() by contextMemory.
+// Do not accept Date.parse's coercions or normalized impossible dates as
+// evidence of a current/expired record.
+function preferenceInstant(value: string): number {
+  const parsed = typeof value === "string" ? Date.parse(value) : NaN;
+  if (!Number.isFinite(parsed) || new Date(parsed).toISOString() !== value)
+    throw new TypeError("context-preference-time-invalid");
+  return parsed;
+}
+
+const preferenceScope = z.enum(["individual", "candidate_global", "global"]);
+const preferenceStatus = z.enum(["active", "inactive", "replaced", "expired", "needs_review"]);
+const preferenceSource = z.enum(["feedback", "review", "validated_source", "global_rule", "manual"]);
 export type MaterialContextReader = Readonly<{
   readSource(source: keyof ContextSources, scope: MaterialContextScope, at: Date, turnAt: Date): Promise<Pass>;
 }>;
@@ -50,19 +64,38 @@ export function createMaterialContextReader(deps: {
           if (entries === null) return { entries: null };
           // Only active, owner-bound, explicitly authored individual context;
           // never use a habit or a global/AI hypothesis as a preference.
+          if (!Array.isArray(entries)) throw new TypeError("context-preference-shape-invalid");
           return { entries: entries.flatMap(entry => {
-            if (entry.userId !== ownerUserId) throw new TypeError("context-owner-mismatch");
-            const expiresAt = entry.expiresAt === null ? null : Date.parse(entry.expiresAt);
-            // Retain an explicitly expired record as expired disposition only;
-            // it is not eligible for prompt guidance.
-            if (entry.scope !== "individual" || entry.status !== "active" &&
-                !(entry.status === "expired" && expiresAt !== null && expiresAt <= at.getTime()) ||
-                entry.replacedByMemoryId || !["feedback", "review", "manual"].includes(entry.source.sourceType) ||
-                entry.appliesToIntents.length > 0 && !entry.appliesToIntents.includes("add_foods_to_meal"))
+            if (!entry || entry.userId !== ownerUserId) throw new TypeError("context-owner-mismatch");
+            const memoryScope = preferenceScope.parse(entry.scope);
+            const status = preferenceStatus.parse(entry.status);
+            if (memoryScope !== preferenceScope.enum.individual ||
+                status !== preferenceStatus.enum.active && status !== preferenceStatus.enum.expired)
               return [];
-            const occurredAt = Date.parse(entry.updatedAt);
-            if (!Number.isFinite(occurredAt) || expiresAt !== null && !Number.isFinite(expiresAt))
+            if (entry.replacedByMemoryId !== null) {
+              if (!Number.isSafeInteger(entry.replacedByMemoryId) || entry.replacedByMemoryId <= 0)
+                throw new TypeError("context-preference-shape-invalid");
               return [];
+            }
+            const source = preferenceSource.parse(entry.source?.sourceType);
+            if (source === preferenceSource.enum.validated_source || source === preferenceSource.enum.global_rule)
+              return [];
+            if (!Array.isArray(entry.appliesToIntents) || entry.appliesToIntents.some(intent => typeof intent !== "string"))
+              throw new TypeError("context-preference-shape-invalid");
+            if (entry.appliesToIntents.length > 0 && !entry.appliesToIntents.includes("add_foods_to_meal"))
+              return [];
+
+            // An applicable but unreadable row is not a missing preference.
+            // Fail the source as a whole, including other otherwise valid rows.
+            if (!Number.isSafeInteger(entry.id) || entry.id <= 0 ||
+                typeof entry.key !== "string" || typeof entry.value !== "string")
+              throw new TypeError("context-preference-shape-invalid");
+            const occurredAt = preferenceInstant(entry.updatedAt);
+            const expiresAt = entry.expiresAt === null ? null : preferenceInstant(entry.expiresAt);
+            // Retain a legitimate expired record as an expired disposition
+            // only; an inconsistent explicit status cannot masquerade as absence.
+            if (status === preferenceStatus.enum.expired && (expiresAt === null || expiresAt > at.getTime()))
+              throw new TypeError("context-preference-time-invalid");
             return [{ ownerUserId, sourceRef: `preference:${entry.id}`, occurredAt, expiresAt,
               content: `${entry.key}: ${entry.value}` }];
           }) };
@@ -91,16 +124,26 @@ export async function readMaterialContext(reader: MaterialContextReader, scope: 
     let pass: Pass;
     try { pass = structuredClone(await read(key, { ...scope }, new Date(time), new Date(cutoff))); }
     catch { return { key, disposition: { status: "unavailable", reason: "context_read_failed", sourceRef: null } as const, guidance: [] }; }
-    if (pass.nonApplicable) return { key, disposition: { status: "not_applicable", reason: "context_not_applicable", sourceRef: null } as const, guidance: [] };
+    const invalidScope = () => ({ key, disposition: { status: "unavailable", reason: "context_scope_invalid", sourceRef: null } as const, guidance: [] });
+    if (!pass || typeof pass !== "object" || pass.nonApplicable !== undefined && typeof pass.nonApplicable !== "boolean")
+      return invalidScope();
+    if (pass.nonApplicable) {
+      // The native standalone Web adapter explicitly has no previous turn.
+      // Missing/contradictory data or another source cannot claim that status.
+      if (key !== contextSourceNames.previousMessage || !Array.isArray(pass.entries) || pass.entries.length !== 0)
+        return invalidScope();
+      return { key, disposition: { status: "not_applicable", reason: "context_not_applicable", sourceRef: null } as const, guidance: [] };
+    }
     if (pass.entries === null) return { key, disposition: { status: "unavailable", reason: "context_read_unavailable", sourceRef: null } as const, guidance: [] };
     const entries = pass.entries;
-    if (entries.some(item => item.ownerUserId !== ownerUserId ||
+    if (!Array.isArray(entries) || entries.some(item => !item || typeof item !== "object" || item.ownerUserId !== ownerUserId ||
       key === contextSourceNames.previousMessage && (item.conversationRef !== scope.conversationRef ||
-        !item.turnRef || item.turnRef === scope.turnRef || item.occurredAt >= cutoff) ||
+        typeof item.turnRef !== "string" || !item.turnRef || item.turnRef === scope.turnRef || item.occurredAt >= cutoff) ||
       !Number.isFinite(item.occurredAt) ||
       item.occurredAt > cutoff || item.expiresAt !== null && !Number.isFinite(item.expiresAt) ||
-      !item.sourceRef || item.sourceRef.includes("://") || item.sourceRef.length > 512))
-      return { key, disposition: { status: "unavailable", reason: "context_scope_invalid", sourceRef: null } as const, guidance: [] };
+      typeof item.sourceRef !== "string" || !item.sourceRef || item.sourceRef.includes("://") || item.sourceRef.length > 512 ||
+      typeof item.content !== "string"))
+      return invalidScope();
     const current = entries.filter(item => item.expiresAt === null || item.expiresAt > time)
       .sort((a, b) => b.occurredAt - a.occurredAt).slice(0, 8);
     if (!current.length) return { key, disposition: {

@@ -24,6 +24,7 @@ import { createMaterialContextReader, type MaterialContextReader } from "./mater
 import { isUnqualifiedSpoonUnit } from "./linguisticSurface";
 import { pairs, roles } from "./linguisticLocalIngredientPolarity.preview.fixture";
 import { normalizeImageForAnalysis } from "../whatsapp/imageAnalysisNormalization";
+import type { WhatsappContextMemoryEntry } from "../whatsapp/contextMemory";
 
 const sentinels = vi.hoisted(() => {
   const denied = () => { throw Error("Inactive native Web operation must not reach effects or V1"); };
@@ -193,6 +194,162 @@ afterEach(() => {
   expect(sentinels.transcribe).not.toHaveBeenCalled();
   expect(sentinels.draft).not.toHaveBeenCalled();
   expect(sentinels.effects).not.toHaveBeenCalled();
+});
+
+describe("inactive native Web preference disposition follows the read result", () => {
+  it.each([
+    "valid", "filtered", "empty", "expired", "bad-updated", "bad-expiry-with-valid",
+    "explicit-expired-future", "explicit-expired-null", "foreign-with-valid", "unavailable",
+    "contradictory-not-applicable", "malformed-pass-with-valid",
+  ] as const)("preserves context disposition and literal measured source: %s", async scenario => {
+    const account = await syntheticUser("context-" + scenario), state = fixture();
+    const past = new Date(Date.now() - 120_000).toISOString();
+    const expired = new Date(Date.now() - 60_000).toISOString();
+    const future = new Date(Date.now() + 120_000).toISOString();
+    const preference = (id: number, changes: Partial<WhatsappContextMemoryEntry> = {}): WhatsappContextMemoryEntry => ({
+      id, createdAt: past, updatedAt: past, userId: account.user.id,
+      scope: "individual", kind: "individual_preference", status: "active",
+      key: "synthetic-preference", keyHash: "synthetic-key-hash", value: `synthetic-value-${id}`,
+      valueHash: "synthetic-value-hash", confidence: 1, priority: 1,
+      appliesToIntents: ["add_foods_to_meal"], source: { sourceType: "manual" },
+      replacesMemoryId: null, replacedByMemoryId: null, expiresAt: null, disabledReason: null,
+      privacy: {
+        kind: "structured_decision", purpose: "individual_learning", retentionClass: "learning_candidate",
+        retentionDays: 180, rawTextAllowed: false, anonymizationRequired: true, globalPromotionAllowed: false,
+        origin: "synthetic-preference-fixture", scope: "user", anonymizationApplied: [], expiresAt: null,
+        policyVersion: "ai-learning-privacy-v1",
+      }, ...changes,
+    });
+    // Irrelevant same-owner records are excluded before timestamp checks.
+    // Their invalid dates cannot poison an otherwise applicable source.
+    const excluded = [
+      preference(2, { status: "inactive", updatedAt: "invalid" }),
+      preference(3, { scope: "global", updatedAt: "invalid" }),
+      preference(4, { source: { sourceType: "validated_source" }, updatedAt: "invalid" }),
+      preference(5, { appliesToIntents: ["unknown"], updatedAt: "invalid" }),
+      preference(6, { replacedByMemoryId: 42, updatedAt: "invalid" }),
+    ];
+    const valid = preference(1);
+    let rows: WhatsappContextMemoryEntry[] | null = [];
+    let forcedPass: Awaited<ReturnType<MaterialContextReader["readSource"]>> | undefined;
+    let expected: {
+      status: "available" | "absent" | "expired" | "unavailable";
+      reason: string | null; sourceRef: string | null;
+    } = { status: "unavailable", reason: "context_read_failed", sourceRef: null };
+    switch (scenario) {
+      case "valid":
+        rows = [valid, ...excluded];
+        expected = { status: "available", reason: null, sourceRef: "preference:1" };
+        break;
+      case "filtered":
+        rows = excluded;
+        expected = { status: "absent", reason: "context_empty", sourceRef: null };
+        break;
+      case "empty":
+        rows = [];
+        expected = { status: "absent", reason: "context_empty", sourceRef: null };
+        break;
+      case "expired":
+        rows = [preference(7, { status: "expired", expiresAt: expired }), preference(8, { expiresAt: expired })];
+        expected = { status: "expired", reason: "context_expired", sourceRef: null };
+        break;
+      case "bad-updated":
+        rows = [preference(9, { updatedAt: "invalid" })];
+        break;
+      case "bad-expiry-with-valid":
+        // Date.parse normalizes this impossible day; it is not a valid
+        // persisted UTC instant. A good sibling must not be used partially.
+        rows = [valid, preference(9, { expiresAt: "2026-02-30T00:00:00.000Z" })];
+        break;
+      case "explicit-expired-future":
+        rows = [preference(9, { status: "expired", expiresAt: future })];
+        break;
+      case "explicit-expired-null":
+        rows = [preference(9, { status: "expired" })];
+        break;
+      case "foreign-with-valid":
+        rows = [valid, preference(9, { userId: account.user.id + 1 })];
+        break;
+      case "unavailable":
+        rows = null;
+        expected = { status: "unavailable", reason: "context_read_unavailable", sourceRef: null };
+        break;
+      case "contradictory-not-applicable":
+        rows = [];
+        forcedPass = { nonApplicable: true, entries: null };
+        expected = { status: "unavailable", reason: "context_scope_invalid", sourceRef: null };
+        break;
+      case "malformed-pass-with-valid":
+        rows = [];
+        forcedPass = { entries: [
+          { ownerUserId: account.user.id, sourceRef: "preference:1", occurredAt: Date.parse(past),
+            expiresAt: null, content: "synthetic-preference: synthetic-value-1" },
+          { ownerUserId: account.user.id, sourceRef: "preference:9", occurredAt: Date.parse(past),
+            expiresAt: null, content: 17 as unknown as string },
+        ] };
+        expected = { status: "unavailable", reason: "context_scope_invalid", sourceRef: null };
+        break;
+    }
+    const loadPreferences = vi.fn(async (_ownerUserId: number) => rows);
+    const readHistory = vi.fn(async (_ownerUserId: number) => []);
+    const prior = vi.fn(async () => { throw Error("Standalone Web must not read a prior turn"); });
+    const reader = createMaterialContextReader({
+      habits: { findRawByUserId: readHistory }, loadPreferences, readPreviousTurn: prior,
+    });
+    state.context.readSource.mockImplementation(async (source, scope, at, turnAt) =>
+      source === "preferences" && forcedPass ? forcedPass : reader.readSource(source, scope, at, turnAt));
+    await withNativeRoute(async grant => {
+      const admitted = state.prepare(grant);
+      const result = await acquireMaterialTurn(admitted.original, admitted.authenticatedOwnerUserId,
+        state.dependencies(admitted));
+      expect(result.status).toBe("prepared");
+      expect(result.envelope.ownerUserId).toBe(account.user.id);
+      expect(result.envelope.contextSources.preferences).toEqual(expected);
+      expect(result.envelope.contextSources.previousMessage).toMatchObject({
+        status: "not_applicable", reason: "context_not_applicable", sourceRef: null });
+      expect(result.envelope.contextSources.recentHistory).toMatchObject({ status: "absent", sourceRef: null });
+      const source = result.sourceContext.sources[0];
+      expect(result.sourceContext.sources).toHaveLength(1);
+      expect(source).toMatchObject({ origin: "text", status: "available", rawText: text });
+      expect(result.observations).toHaveLength(1);
+      expect(result.observations[0]).toMatchObject({ rawInput: text,
+        surfaceSpan: { sourceRef: source.sourceRef, span: { start: 0, end: text.length }, region: null },
+        quantityHints: { value: 120, unit: "g" } });
+      expect(result.decisions).toHaveLength(1);
+      expect(result.decisions[0]).toMatchObject({ materialState: "independent",
+        observationIds: [result.observations[0].observationId], nutrition: { consumed: { calories: 60 } } });
+      const reports = state.transports[0].observedRequests();
+      expect(reports).toHaveLength(1);
+      const input = reports[0].request.input as { content: { type: string; text?: string }[] }[];
+      const raw = input[0].content[0].text;
+      if (typeof raw !== "string") throw Error("Literal context request unavailable");
+      const provided = JSON.parse(raw);
+      expect(provided.contextSources.preferences).toEqual(expected);
+      expect(provided.contextGuidance).toEqual(scenario === "valid" ? [{
+        source: "preferences", sourceRef: "preference:1", content: "synthetic-preference: synthetic-value-1",
+      }] : []);
+      expect(provided.sources).toEqual([{ sourceRef: source.sourceRef, origin: "text", status: "available", rawText: text }]);
+      expect(JSON.stringify(result.observations)).not.toContain("synthetic-preference");
+      expect(JSON.stringify(result.observations)).not.toContain("synthetic-value-");
+      expect(JSON.stringify(result.decisions)).not.toContain("synthetic-value-");
+      return { status: result.status };
+    }, async request => {
+      const response = await request({ source: "web", text }, account.token);
+      expect(response.status).toBe(200);
+      expect(response.body.result.data.json).toEqual({ status: "prepared" });
+    });
+    expect(readHistory).toHaveBeenCalledTimes(1);
+    expect(readHistory).toHaveBeenCalledWith(account.user.id);
+    expect(prior).not.toHaveBeenCalled();
+    if (forcedPass) expect(loadPreferences).not.toHaveBeenCalled();
+    else {
+      expect(loadPreferences).toHaveBeenCalledTimes(1);
+      expect(loadPreferences).toHaveBeenCalledWith(account.user.id);
+    }
+    expect(state.context.readSource).toHaveBeenCalledTimes(2);
+    expect(state.knowledge.readLocal).toHaveBeenCalledTimes(1);
+    expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+  });
 });
 
 describe("inactive native authenticated Web text, actual processDraft protected boundary", () => {
