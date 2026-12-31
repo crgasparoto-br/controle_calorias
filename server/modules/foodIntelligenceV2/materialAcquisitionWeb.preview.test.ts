@@ -15,15 +15,17 @@ import { createProcessDraftProcedure } from "../../nutritionRouter";
 import { createMemoryLocalUser, purgeMemoryLocalUser } from "../../repositories/localAuthMemoryStore";
 import { createProcessMealDraftHandler, type NativeWebDraftGrant } from "../meals/processDraftHandler";
 import { acquireMaterialTurn } from "./materialAcquisition";
-import { nativeWebBindingForReader, prepareInactiveNativeWebAudio, prepareInactiveNativeWebImage, prepareInactiveNativeWebMixed, prepareInactiveNativeWebText } from "./materialAcquisitionWeb";
+import { resolveFoodObservations } from "./resolver";
+import { createInactiveNativeWebR6TextConsumer } from "./materialAcquisitionWebR6";
+import { nativeWebBindingForReader, matchesNativeWebOriginalText, nativeWebTerminalMetricSnapshotDigest, createInactiveNativeWebR6TextPreparation, prepareInactiveNativeWebAudio, prepareInactiveNativeWebImage, prepareInactiveNativeWebMixed, prepareInactiveNativeWebText } from "./materialAcquisitionWeb";
 import { createMaterialSyntheticTransport } from "./materialAcquisitionSyntheticTransport";
 import { digestOriginalMaterialTurn, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
 import type { FoodKnowledgeStore } from "./knowledgeRead";
 import { parseFoodMultisourceMaterialObservationBatch, parseFoodLexicalMaterialObservationBatch,
   type FoodLexicalMaterialResolutionDecision } from "./schemas";
-import { diagnoseFoodMaterialClarificationEvidence, type GovernedLexiconEntry, type LinguisticLexiconStore } from "./linguisticComprehension";
+import { diagnoseFoodMaterialClarificationEvidence, GOVERNED_TERMINAL_METRIC_TEXT, projectFoodLexicalMaterialObservation, type GovernedLexiconEntry, type LinguisticLexiconStore } from "./linguisticComprehension";
 import { createMaterialContextReader, type MaterialContextReader } from "./materialAcquisitionContext";
-import { isUnqualifiedSpoonUnit } from "./linguisticSurface";
+import { isUnqualifiedSpoonUnit, readTerminalMetricSlots } from "./linguisticSurface";
 import { pairs, roles } from "./linguisticLocalIngredientPolarity.preview.fixture";
 import { normalizeImageForAnalysis } from "../whatsapp/imageAnalysisNormalization";
 import type { WhatsappContextMemoryEntry } from "../whatsapp/contextMemory";
@@ -624,6 +626,237 @@ function expectLexicalHeld(decision: FoodLexicalMaterialResolutionDecision) {
 }
 
 describe("inactive R6 opt-in through the existing authenticated native Web text procedure", () => {
+  it.each([
+    "A2 125 g", "Modelo X125 g", "Marca 2 125 g", "Marca-X 125 g", "Pera integral 125 g",
+    "Pera sem açúcar 125 g", "Pera e Nabo 125 g", "Pera 125 g 50 g", "Pera 1.500 g",
+    "Pera 125 g de Nabo", "Pera: 125 g", "Pera 125g", "cem 125 g", "g 125 g", "Pera 0 g",
+    "Pera 1/2 g", "Pera 125 g.",
+  ])("does not manufacture terminal metric slots for %s", raw => {
+    expect(readTerminalMetricSlots(raw, [])).toBeNull();
+  });
+
+  it("leaves ordinary R4 text and audio even with the lexical selector unchanged", async () => {
+    const raw = "Pera 125 g", now = new Date("2026-01-01T12:00:00Z");
+    const role: GovernedLexiconEntry = {
+      id: 301, term: "Pera", normalizedTerm: "pera", kind: "alias_surface", targetType: "food_variant",
+      targetRef: "202", locale: "pt-BR", scope: "global", userId: null, source: "imported",
+      status: "verified", confidence: 1, requiresClarification: false, current: true, validFrom: null, validTo: null,
+    };
+    const lexicon = { load: async () => [role] };
+    for (const modality of ["text", "audio_transcript"] as const) {
+      const result = await diagnoseFoodMaterialClarificationEvidence({
+        rawText: raw, modality, sourceRef: "terminal-no-admission", ownerUserId: 1, lexiconRevision: revisions.lexicon, now,
+      }, lexicon, modality === "audio_transcript" ? GOVERNED_TERMINAL_METRIC_TEXT : undefined);
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw Error("R4 observation required");
+      expect(result.observations[0].quantityHints).toMatchObject({ value: null, unit: null });
+    }
+  });
+
+  function terminalRole(owner: number, nominal = "Pera"): GovernedLexiconEntry {
+    return {
+      id: 301, term: nominal, normalizedTerm: nominal.toLowerCase(), kind: "alias_surface",
+      targetType: "food_variant", targetRef: "202", locale: "pt-BR", scope: "user", userId: owner,
+      source: "user_confirmed", status: "active", confidence: 1, requiresClarification: false,
+      current: true, validFrom: null, validTo: null,
+    };
+  }
+  function terminalTransport(source: Readonly<{ sourceRef: string; rawText: string }>) {
+    return createMaterialSyntheticTransport({
+      selectors: { AI_MEAL_TEXT_PROVIDER: "openai", AI_MEAL_TEXT_MODEL: "gpt-4.1-mini" },
+      reports: [JSON.stringify({ ...empty,
+        textualOccurrences: [{ sourceRef: source.sourceRef, span: { start: 0, end: source.rawText.length } }] })],
+    });
+  }
+
+  it.each([
+    { raw: "Pera 125 g", nominal: "Pera", metric: "125 g", value: 125, unit: "g" },
+    { raw: "Nabo 35,5 g", nominal: "Nabo", metric: "35,5 g", value: 35.5, unit: "g" },
+  ])("conserves governed terminal measure through the real inactive composition: $raw", async ({ raw, nominal, metric, value, unit }) => {
+    const account = await syntheticUser("terminal-metric"), state = fixture();
+    const entries = [terminalRole(account.user.id, nominal)];
+    const lexicon = { load: vi.fn(async () => structuredClone(entries)) };
+    // Trusted server construction precedes the native handler/grant; this is
+    // the actual inactive composition, not a caller-supplied proof or route.
+    const consume = createInactiveNativeWebR6TextConsumer({
+      revisions, contextReader: state.context, lexicon, knowledge: state.knowledge,
+      syntheticTransportForSource: source => terminalTransport(source).handle,
+    });
+    await withNativeRoute(async grant => {
+      const result = await consume(grant);
+      expect(result.status).toBe("prepared");
+      expect(result.observations).toHaveLength(1);
+      expect(result.decisions).toHaveLength(1);
+      const row = result.observations[0], decision = result.decisions[0];
+      if (row.schemaVersion !== 6 || decision.schemaVersion !== 4) throw Error("R6/d4 required");
+      expect(row.rawInput).toBe(raw);
+      expect(row.identityHints).toMatchObject({ foodName: nominal.toLowerCase(), variant: null, brand: null });
+      expect(row.alternatives).toHaveLength(1);
+      expect(row.alternatives[0].identityHints.variant).toBe("202");
+      expect(row.quantityHints).toMatchObject({ value, unit });
+      expect(row.evidence.find(item => item.field === "identity.foodName")).toMatchObject({
+        value: nominal, verified: false, anchor: { span: { start: 0, end: nominal.length } },
+      });
+      expect(row.evidence.find(item => item.field === "quantity.value")).toMatchObject({
+        value, unit, verified: false, anchor: { span: { start: raw.indexOf(metric), end: raw.length } },
+      });
+      expect(decision.scalarProof).toMatchObject({ profile: "r6-lexical-source-exact",
+        lexiconSnapshotDigest: createHash("sha256").update(JSON.stringify(entries)).digest("hex") });
+      expect(decision.materialObservation).toEqual(row);
+      expectLexicalHeld(decision);
+      expect(lexicon.load).toHaveBeenCalledTimes(1);
+      expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+      expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+      return { status: result.status };
+    }, async request => {
+      expect((await request({ text: raw }, account.token)).body.result.data.json.status).toBe("prepared");
+    });
+  });
+
+  it("denies substituted equal or changed lexical adapters before original consumption and during live replay", async () => {
+    const raw = "Pera 125 g", account = await syntheticUser("terminal-substitute"), state = fixture();
+    const entries = [terminalRole(account.user.id)];
+    const owned = { load: vi.fn(async () => structuredClone(entries)) };
+    const equal = { load: vi.fn(async () => structuredClone(entries)) };
+    const alteredEntries = [{ ...entries[0], targetRef: "999" }];
+    const altered = { load: vi.fn(async () => structuredClone(alteredEntries)) };
+    const prepare = createInactiveNativeWebR6TextPreparation({ revisions, contextReader: state.context, lexicon: owned });
+    // Even modifying the original adapter's method after construction cannot
+    // swap its captured governed read function.
+    const capturedRead = owned.load;
+    owned.load = altered.load;
+    let stale: (() => boolean) | undefined;
+    await withNativeRoute(async grant => {
+      // A live grant holder cannot construct a new composition.
+      expect(() => createInactiveNativeWebR6TextPreparation({
+        revisions, contextReader: state.context, lexicon: equal,
+      })).toThrow();
+      const admitted = prepare(grant);
+      for (const substitute of [equal, altered]) {
+        const wrong = lexicalDependencies(admitted, state, entries);
+        await expect(acquireMaterialTurn(admitted.original, account.user.id, { ...wrong.deps, lexicon: substitute })).rejects.toThrow();
+        expect(wrong.transport.observedRequests()).toHaveLength(0);
+        expect(substitute.load).not.toHaveBeenCalled();
+      }
+      const prepared = lexicalDependencies(admitted, state, entries);
+      let sourceReaderReads = 0;
+      const actualDeps = { ...prepared.deps, lexicon: owned,
+        get sourceReader() {
+          if (++sourceReaderReads !== 1) throw Error("native reader accessor accessed again");
+          return admitted.sourceReader;
+        },
+      };
+      const result = await acquireMaterialTurn(admitted.original, account.user.id, actualDeps);
+      expect(sourceReaderReads).toBe(1);
+      expect(result.status).toBe("prepared");
+      expect(result.observations).toHaveLength(1);
+      expect(result.observations[0].quantityHints).toMatchObject({ value: 125, unit: "g" });
+      expect(result.decisions[0]).toMatchObject({ materialState: "held", scalarProof: { profile: "r6-lexical-source-exact" } });
+      expect(capturedRead).toHaveBeenCalledTimes(1);
+      const originalDigest = digestOriginalMaterialTurn(admitted.original);
+      const proof = { originalDigest, operation: result.envelope, rawText: raw,
+        sourceRef: result.sourceContext.sources[0].sourceRef, lexicalAtUtc: admitted.now.toISOString() };
+      expect(matchesNativeWebOriginalText(admitted.sourceReader, proof)).toBe(true);
+      expect(matchesNativeWebOriginalText(admitted.sourceReader, { ...proof, rawText: raw + " " })).toBe(false);
+      expect(matchesNativeWebOriginalText(admitted.sourceReader, { ...proof, sourceRef: "other" })).toBe(false);
+      expect(matchesNativeWebOriginalText(admitted.sourceReader, {
+        ...proof, operation: { ...proof.operation, traceId: "other" },
+      })).toBe(false);
+      expect(matchesNativeWebOriginalText(admitted.sourceReader, {
+        ...proof, operation: { ...proof.operation, revisions: { ...proof.operation.revisions, lexicon: "other" } },
+      })).toBe(false);
+      const replay = (rows: unknown, lexicon: LinguisticLexiconStore, nativeOriginalText?: { reader: object; originalDigest: string },
+        now = admitted.now) => resolveFoodObservations(rows, {
+          sourceContext: result.sourceContext, envelope: result.envelope, authenticatedOwnerUserId: account.user.id,
+        }, state.knowledge, { materialContractVersion: 6, skipCommercialNutritionSearch: true,
+          scalarAuthority: { now, lexicon, nativeOriginalText } });
+      const genuineReader = { reader: admitted.sourceReader, originalDigest };
+      const noAdmission = await replay(result.observations, equal);
+      expect(noAdmission[0]).toMatchObject({ scalarProof: null, materialState: "held" });
+      equal.load.mockClear();
+      for (const substitute of [owned, equal, altered]) {
+        expect(nativeWebTerminalMetricSnapshotDigest(admitted.sourceReader, proof, substitute)).toBeNull();
+        await expect(replay(result.observations, substitute, genuineReader)).rejects.toThrow();
+      }
+      expect(equal.load).not.toHaveBeenCalled();
+      expect(altered.load).not.toHaveBeenCalled();
+      expect(capturedRead).toHaveBeenCalledTimes(1);
+      // A direct caller can make a structurally valid diagnostic with a
+      // substituted role, but cannot attest it as actual acquisition.
+      const fake = await diagnoseFoodMaterialClarificationEvidence({
+        rawText: raw, modality: "text", sourceRef: proof.sourceRef, ownerUserId: account.user.id,
+        lexiconRevision: revisions.lexicon, now: admitted.now,
+      }, altered, GOVERNED_TERMINAL_METRIC_TEXT);
+      expect(fake.ok).toBe(true);
+      if (!fake.ok) throw Error("expected pure diagnostic");
+      const forged = fake.observations.map(row =>
+        projectFoodLexicalMaterialObservation(row, alteredEntries, account.user.id, admitted.now));
+      expect(parseFoodLexicalMaterialObservationBatch(forged, result.sourceContext).ok).toBe(true);
+      altered.load.mockClear();
+      await expect(replay(forged, altered, genuineReader)).rejects.toThrow();
+      expect(altered.load).not.toHaveBeenCalled();
+      await expect(replay(result.observations, equal, { reader: {}, originalDigest })).rejects.toThrow();
+      await expect(replay(result.observations, equal, { reader: admitted.sourceReader, originalDigest: "0".repeat(64) })).rejects.toThrow();
+      await expect(replay(result.observations, equal, genuineReader,
+        new Date(admitted.now.getTime() + 1))).rejects.toThrow();
+      stale = () => matchesNativeWebOriginalText(admitted.sourceReader, proof);
+      expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+      expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+      return { status: result.status };
+    }, async request => {
+      expect((await request({ text: raw }, account.token)).body.result.data.json.status).toBe("prepared");
+    });
+    expect(stale).toBeDefined();
+    expect(stale!()).toBe(false);
+    expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+  });
+
+  it.each(["missing", "foreign", "expired", "revoked", "competing", "whole", "canonical"] as const)(
+    "does not bind terminal amount with %s nominal authority", async mode => {
+      const raw = "Pera 125 g", account = await syntheticUser("terminal-" + mode), state = fixture();
+      const role = terminalRole(account.user.id);
+      const entries: GovernedLexiconEntry[] = mode === "missing" ? [] :
+        mode === "foreign" ? [{ ...role, userId: account.user.id + 1000 }] :
+        mode === "expired" ? [{ ...role, validTo: new Date(0) }] :
+        mode === "revoked" ? [{ ...role, status: "revoked" }] :
+        mode === "competing" ? [role, { ...role, id: role.id + 1, targetRef: "203" }] :
+        mode === "canonical" ? [{ ...role, targetType: "canonical_term", targetRef: "pera" }] :
+        [role, { ...role, id: role.id + 1, term: raw, normalizedTerm: raw.toLowerCase(),
+          kind: "protected_token", targetType: "none", targetRef: null }];
+      const consume = createInactiveNativeWebR6TextConsumer({
+        revisions, contextReader: state.context, knowledge: state.knowledge,
+        lexicon: { load: async () => structuredClone(entries) },
+        syntheticTransportForSource: source => terminalTransport(source).handle,
+      });
+      await withNativeRoute(async grant => {
+        const result = await consume(grant);
+        expect(result.status).toBe("prepared");
+        expect(result.observations).toHaveLength(1);
+        expect(result.observations[0].rawInput).toBe(raw);
+        expect(result.observations[0].quantityHints).toMatchObject({ value: null, unit: null });
+        expect(result.observations[0].evidence.some(item => item.field === "quantity.value")).toBe(false);
+        expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+        return { status: result.status };
+      }, async request => {
+        expect((await request({ text: raw }, account.token)).body.result.data.json.status).toBe("prepared");
+      });
+    });
+
+  it("unbound historical R6 composition has no terminal lexical authority", async () => {
+    const raw = "Pera 125 g", account = await syntheticUser("terminal-unbound"), state = fixture();
+    await withNativeRoute(async grant => {
+      const admitted = state.prepare(grant);
+      const prepared = lexicalDependencies(admitted, state, [terminalRole(account.user.id)]);
+      const result = await acquireMaterialTurn(admitted.original, account.user.id, prepared.deps);
+      expect(result.status).toBe("prepared");
+      expect(result.observations[0].quantityHints).toMatchObject({ value: null, unit: null });
+      expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+      return { status: result.status };
+    }, async request => {
+      expect((await request({ text: raw }, account.token)).body.result.data.json.status).toBe("prepared");
+    });
+  });
+
   it("carries exact personal S2 source proof through real MEAL_TEXT and C2; default R5 and one-shot admission remain strict", async () => {
     const account = await syntheticUser("lexical-positive"), state = fixture(), legacy = fixture();
     vi.mocked(state.knowledge.readLocal).mockResolvedValue(riceMatch);
