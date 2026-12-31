@@ -13,7 +13,7 @@ import {
   parseFoodMaterialClarificationObservationBatch, parseFoodMaterialObservationBatch, parseFoodObservation,
   type FoodClarificationEvidence, type FoodMaterialClarificationObservation, type FoodMaterialObservation, type FoodObservation,
 } from "./schemas";
-import { parseWrittenAffectedMeasure, type WrittenAffectedMeasure } from "./materialObservationSchemas";
+import { materialClarificationObservationSchema, parseWrittenAffectedMeasure, type WrittenAffectedMeasure } from "./materialObservationSchemas";
 import { isLinguisticLexiconEntryValidAt } from "./linguisticLexiconValidity";
 import { lexicalSourceEvidenceField, lexicalCatalogEvidenceField, type FoodLexicalMaterialObservation } from "./materialLexicalSchemas";
 
@@ -976,7 +976,8 @@ export function projectFoodLexicalMaterialObservation(
   owner: number, now: Date,
 ): FoodLexicalMaterialObservation {
   const lexicalLinks: FoodLexicalMaterialObservation["lexicalLinks"] = [];
-  const origin = row.modality === "audio_transcript" ? "transcription" : "text";
+  const origin = row.modality === materialClarificationObservationSchema.shape.modality.enum.audio_transcript
+    ? "transcription" : "text";
   const units = governedUnitAliases(entries, owner, now);
   for (const step of row.normalizationPath) {
     if (step.stage !== "S2" || step.lexiconEntryId === null) continue;

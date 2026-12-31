@@ -85,7 +85,9 @@ export function foodLexicalMaterialObservationBatchSchema(contextInput: unknown)
       rows.forEach((row, index) => {
         if (row.identityHints.foodName === null && row.unresolvedReason === null ||
             row.rawInput !== source.rawText ||
-            row.modality !== (source.origin === "text" ? "text" : "audio_transcript") ||
+            row.modality !== (source.origin === "text"
+              ? materialClarificationObservationSchema.shape.modality.enum.text
+              : materialClarificationObservationSchema.shape.modality.enum.audio_transcript) ||
             !sameAnchor(row.surfaceSpan, row.sourceScopes[0]) ||
             row.surfaceSpan.sourceRef !== source.sourceRef || !validAnchor(source, row.surfaceSpan)) fail([index, "sourceScopes"]);
         const inScope = (anchor: typeof row.surfaceSpan) =>
