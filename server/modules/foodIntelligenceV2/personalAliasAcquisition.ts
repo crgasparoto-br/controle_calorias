@@ -137,10 +137,13 @@ export function createFirstPrivateAlias(deps: Readonly<{
       if (previous) {
         if (previous.fingerprint !== fingerprint) return { kind: "conflict" };
         if (previous.state === "revoked") return { kind: "previously_revoked" };
-        return { kind: "replayed", receipt: previous.receipt };
+        return { kind: "replayed", receipt: Object.freeze({ ...previous.receipt }) };
       }
 
-      const proof = await tx.readProof(target);
+      const returnedProof = await tx.readProof(target);
+      // Keep the exact confirmation values through eligibility and persistence,
+      // as the successor does. Readonly is not an object ownership boundary.
+      const proof = returnedProof ? Object.freeze({ ...returnedProof }) : null;
       const now = deps.nowMs();
       if (!proof || proof.purpose !== "first_private_alias" || !validTime(now)
         || !validTime(proof.confirmedAtMs) || !validTime(proof.validUntilMs)
@@ -191,7 +194,7 @@ async function persistPrivateAlias(
 ): Promise<Result> {
   const { holderId, normalizedAlias } = target;
   const returned = await tx.insertAndReadAlias(target, proof.confirmedAtMs);
-  const row = predecessor ? Object.freeze({ ...returned }) : returned;
+  const row = Object.freeze({ ...returned });
   if ((predecessor && row.id === predecessor.aliasId) || !id(row.id) || row.holderId !== holderId || row.variantId !== target.variantId
     || row.alias !== target.alias || row.normalizedAlias !== normalizedAlias
     || row.source !== "user_confirmed" || row.confidence !== null
@@ -213,7 +216,7 @@ async function persistPrivateAlias(
     contentHash: confirmationHash, payloadJson, capturedAtMs: row.confirmedAtMs,
     retentionUntilMs: proof.evidenceUntilMs,
   };
-  const confirmationId = await tx.insertEvidence(predecessor ? Object.freeze(evidence) : evidence);
+  const confirmationId = await tx.insertEvidence(Object.freeze(evidence));
   if ((predecessor && confirmationId === predecessor.confirmationId) || !id(confirmationId)) throw new Error("personal-alias-create: missing evidence ID");
   const receipt = Object.freeze({ aliasId: row.id, variantId: row.variantId, aliasRevision, confirmationId, confirmationHash });
   await tx.recordRequest(holderId, target.requestKey, fingerprint, receipt);

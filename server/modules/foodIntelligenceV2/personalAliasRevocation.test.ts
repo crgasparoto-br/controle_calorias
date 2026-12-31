@@ -12,7 +12,7 @@ import { createPool } from "mysql2/promise";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { foodEvidence, userFoodAliases } from "../../../drizzle/food-intelligence-v2-schema";
 import { normalizeFoodName } from "../../../scripts/import-foods/normalize_food_name";
-import { createConfirmedSuccessorPrivateAlias, createFirstPrivateAlias, type CreationReceipt, type PersonalAliasSuccessorTx, type SuccessorProof } from "./personalAliasAcquisition";
+import { createConfirmedSuccessorPrivateAlias, createFirstPrivateAlias, type CreateProof, type CreationReceipt, type PersonalAliasCreationTx, type PersonalAliasSuccessorTx, type SuccessorProof } from "./personalAliasAcquisition";
 import { withPersonalAliasSuccessorTiDB, withPersonalAliasTiDB } from "./personalAliasAcquisitionTiDB";
 import { isPersonalAliasRequestKey, isPersonalAliasSha256, personalAliasRequestKeySchema, personalAliasSha256Schema } from "./personalAliasIdentitySchemas";
 import { getDb } from "../../db";
@@ -169,6 +169,47 @@ describe("E1 primeira confirmação: fronteira de transporte", () => {
       expect(transact).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("E1 primeira confirmação: snapshots da autoridade entre operações", () => {
+  it("conserva o readback confirmado e o recibo retornado até o final da transação", async () => {
+    const now = 1_800_000_000_000;
+    const holderId = 17;
+    const command = {requestKey:"fixture_first_readback",alias:"alias sintético",variantId:22,variantRevision:"a".repeat(64)};
+    const proof = {...command,holderId,normalizedAlias:command.alias,purpose:"first_private_alias" as const,
+      confirmedAtMs:now-1000,validUntilMs:now+60_000,evidenceUntilMs:now+120_000};
+    const row = {id:12,holderId,variantId:22,alias:command.alias,normalizedAlias:command.alias,
+      source:"user_confirmed" as const,confidence:null,createdAtMs:now,confirmedAtMs:proof.confirmedAtMs};
+    const recordRequest = vi.fn<PersonalAliasCreationTx["recordRequest"]>(async () => {});
+    const tx:PersonalAliasCreationTx = {
+      readRequest:async ()=>null,readExistingAlias:async ()=>false,readProof:async ()=>proof,
+      isEligibleVariant:async ()=>true,insertAndReadAlias:async ()=>row,
+      async insertEvidence(e) {
+        expect(Object.isFrozen(e)).toBe(true);
+        expect(e).toMatchObject({holderId,variantId:22,retentionUntilMs:proof.evidenceUntilMs});
+        Object.assign(row,{id:999,variantId:999,confirmedAtMs:0});
+        return 32;
+      },
+      recordRequest,
+    };
+    const create = createFirstPrivateAlias({authenticateHolder:async()=>holderId,
+      normalizeAlias:value=>value,nowMs:()=>now,transact:async work=>work(tx)});
+    const created = await create(command);
+    expect(created).toMatchObject({kind:"created",receipt:{aliasId:12,variantId:22,confirmationId:32}});
+    if (created.kind !== "created") throw new Error("fixture: missing created receipt");
+    expect(recordRequest).toHaveBeenCalledWith(holderId,command.requestKey,expect.any(String),created.receipt);
+    const fingerprint = recordRequest.mock.calls[0][2];
+    const receipt = {...created.receipt};
+    tx.readRequest = async()=>({fingerprint,state:"active",receipt});
+    const replay = createFirstPrivateAlias({authenticateHolder:async()=>holderId,
+      normalizeAlias:value=>value,nowMs:()=>now,transact:async work=>{
+        const result = await work(tx);
+        Object.assign(receipt,{aliasId:999,variantId:999});
+        return result;
+      }});
+    expect(await replay(command)).toStrictEqual({kind:"replayed",receipt:created.receipt});
+    expect(recordRequest).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe("E1 primeiro sucessor: snapshots da autoridade entre operações", () => {
@@ -711,6 +752,7 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
       fixedClock?: number; staged?: (receipt: CreationReceipt) => never;
       checkout?: Parameters<typeof withPersonalAliasTiDB>[0];
       committed?: (receipt: CreationReceipt) => never;
+      reuseProofAfterEligibility?: (proof: CreateProof) => void;
     } = {}) {
       const holder = options.holder ?? owner;
       const approved = options.approved ?? command;
@@ -720,6 +762,7 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
         nowMs: options.fixedClock === undefined ? Date.now : () => options.fixedClock!,
         transact: async work => {
           let writtenReceipt: CreationReceipt | undefined;
+          let returnedProof: CreateProof | null = null;
           const checkout = options.checkout ?? {
             async getConnection() {
               const c = await pool.getConnection();
@@ -746,8 +789,9 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
                       AND variant_id=? AND variant_revision=? AND successor_proof_json IS NULL FOR UPDATE`,
                     [target.holderId, target.requestKey, target.alias, target.normalizedAlias, target.variantId, target.variantRevision]);
                   if (!proof) return null;
-                  return { ...target, purpose: "first_private_alias", confirmedAtMs: Number(proof.confirmed_ms),
+                  returnedProof = { ...target, purpose: "first_private_alias", confirmedAtMs: Number(proof.confirmed_ms),
                     validUntilMs: Number(proof.valid_until_ms), evidenceUntilMs: Number(proof.evidence_until_ms) };
+                  return returnedProof;
                 }
                 if (holder !== owner || target.holderId !== owner || target.normalizedAlias !== normalizedAlias ||
                     target.alias !== approved.alias || target.requestKey !== approved.requestKey ||
@@ -760,6 +804,7 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
                 if (id !== variantId || revision !== variantRevision) return false;
                 const [[r]] = await c.execute<RowDataPacket[]>(`SELECT id FROM food_variants
                   WHERE id=? AND status='active' AND governance_status='verified' FOR UPDATE`, [id]);
+                if (returnedProof) options.reuseProofAfterEligibility?.(returnedProof);
                 return r?.id === id;
               },
               async recordRequest(user,key,fingerprint,receipt) {
@@ -943,6 +988,71 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     } finally {
       await Promise.all([writer.end(), reader.end()]);
     }
+  });
+
+  it("primeira confirmação persiste somente os instantes da prova lida e autorizada, mesmo após reuso da representação", async () => {
+    const f = await firstAliasFixture("confirmation-snapshot");
+    const fixedClock = Math.floor(Date.now() / 1000) * 1000;
+    const original = await f.freezeSyntheticProof(fixedClock);
+    const baseline = await f.rows();
+    const outside = async () => {
+      const [[personal]] = await pool.execute<RowDataPacket[]>(`SELECT COUNT(*) AS total FROM user_food_aliases
+        WHERE user_id<>? AND normalized_alias=?`,[owner,f.normalizedAlias]);
+      const [[global]] = await pool.execute<RowDataPacket[]>(`SELECT COUNT(*) AS total FROM food_aliases
+        WHERE normalized_alias=?`,[f.normalizedAlias]);
+      return {personal:Number(personal.total),global:Number(global.total)};
+    };
+    const outsideBefore = await outside();
+    expect(outsideBefore).toEqual({personal:0,global:0});
+    const reused = vi.fn((value:CreateProof) => {
+      expect(value).toMatchObject(original);
+      // Simulate a mutable representation being reused by the authority after
+      // eligibility. The durable proof row stays unchanged throughout.
+      Object.assign(value,{confirmedAtMs:fixedClock-2000,validUntilMs:fixedClock+300_000,
+        evidenceUntilMs:fixedClock+360_000});
+    });
+    const created = await f.service({fixedClock,reuseProofAfterEligibility:reused})(f.command);
+    expect(reused).toHaveBeenCalledTimes(1);
+    if (created.kind !== "created") throw new Error("fixture: missing committed alias");
+    const receipt = created.receipt;
+    const cold = createPool({uri:databaseUrl!,connectionLimit:1,timezone:"Z"});
+    try {
+      const c = await cold.getConnection();
+      try {
+        await c.query("SET SESSION time_zone = '+00:00'");
+        const [[stored]] = await c.execute<RowDataPacket[]>(`SELECT
+          a.user_id,a.food_variant_id,a.alias,a.normalized_alias,
+          UNIX_TIMESTAMP(a.confirmed_at) AS confirmed_s,
+          UNIX_TIMESTAMP(e.captured_at) AS captured_s,
+          UNIX_TIMESTAMP(e.retention_until) AS retained_s,o.receipt_json,
+          e.content_hash
+          FROM user_food_aliases a JOIN food_evidence e ON e.owner_user_id=a.user_id
+          JOIN ${fixtureOperationTable} o ON o.holder=a.user_id AND o.alias_id=a.id
+          WHERE a.user_id=? AND a.id=? AND e.id=? AND o.request_key=?`,
+          [owner,receipt.aliasId,receipt.confirmationId,f.command.requestKey]);
+        expect(stored).toMatchObject({user_id:owner,food_variant_id:f.command.variantId,
+          alias:f.command.alias,normalized_alias:f.normalizedAlias,content_hash:receipt.confirmationHash});
+        expect(Number(stored.confirmed_s)*1000).toBe(original.confirmedAtMs);
+        expect(Number(stored.captured_s)*1000).toBe(original.confirmedAtMs);
+        expect(Number(stored.retained_s)*1000).toBe(original.evidenceUntilMs);
+        expect(JSON.parse(stored.receipt_json)).toStrictEqual(receipt);
+        const [row] = await drizzle(c).select().from(userFoodAliases).where(eq(userFoodAliases.id,receipt.aliasId));
+        expect(personalAliasRevision(row)).toBe(receipt.aliasRevision);
+      } finally { c.release(); }
+    } finally { await cold.end(); }
+    expect(await f.service({fixedClock:fixedClock+1})(f.command)).toStrictEqual({kind:"replayed",receipt});
+    expect(await f.rows()).toEqual({aliases:[{id:receipt.aliasId,status:"active",current_slot:1}],
+      evidence:baseline.evidence+1,operations:1});
+    expect(await outside()).toEqual(outsideBefore);
+
+    const expired = await firstAliasFixture("snapshot-expired");
+    const deadline = await expired.freezeSyntheticProof(fixedClock);
+    const expiredBefore = await expired.rows();
+    const unexpected = vi.fn();
+    expect(await expired.service({fixedClock:deadline.validUntilMs,reuseProofAfterEligibility:unexpected})(expired.command))
+      .toStrictEqual(denied);
+    expect(unexpected).not.toHaveBeenCalled();
+    expect(await expired.rows()).toStrictEqual(expiredBefore);
   });
 
   it("reverte alias e não emite evidência ou recibo se o prazo de retenção não cabe em segundos", async () => {
