@@ -92,7 +92,7 @@ export const foodMultisourceMaterialObservationSchema = z.strictObject({
 }).superRefine(validateFoodObservationFields);
 export type FoodMultisourceMaterialObservation = z.infer<typeof foodMultisourceMaterialObservationSchema>;
 
-function sameAnchor(a: FoodAnchor, b: FoodAnchor) {
+export function sameAnchor(a: FoodAnchor, b: FoodAnchor) {
   return anchorKey(a) === anchorKey(b);
 }
 function anchorKey(a: FoodAnchor) {
@@ -104,7 +104,7 @@ function utf16Boundary(text: string, at: number) {
   const before = text.charCodeAt(at - 1), after = text.charCodeAt(at);
   return !(before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff);
 }
-function contains(scope: FoodAnchor, anchor: FoodAnchor) {
+export function contains(scope: FoodAnchor, anchor: FoodAnchor) {
   if (scope.sourceRef !== anchor.sourceRef) return false;
   const span = scope.span === null ? anchor.span === null : anchor.span !== null &&
     anchor.span.start >= scope.span.start && anchor.span.end <= scope.span.end;
@@ -122,7 +122,7 @@ function overlaps(a: FoodAnchor, b: FoodAnchor) {
     b.region.y < a.region.y + a.region.height;
   return !a.span && !b.span && !a.region && !b.region;
 }
-function validAnchor(source: Source | undefined, anchor: FoodAnchor) {
+export function validAnchor(source: Source | undefined, anchor: FoodAnchor) {
   if (!source) return false;
   if (source.status === unavailableSourceStatus.value) return anchor.span === null && anchor.region === null;
   if (source.origin === "vision") return anchor.span === null && anchor.region !== null;

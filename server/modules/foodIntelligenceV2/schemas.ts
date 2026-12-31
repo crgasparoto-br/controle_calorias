@@ -11,6 +11,8 @@ import {
   FOOD_MATERIAL_OBSERVATION_SCHEMA_VERSION,
   FOOD_MATERIAL_CLARIFICATION_OBSERVATION_SCHEMA_VERSION,
   FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION,
+  FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION,
+  FOOD_LEXICAL_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION,
   FOOD_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION,
   FOOD_OBSERVATION_SCHEMA_VERSION,
   FOOD_OPERATION_ENVELOPE_SCHEMA_VERSION,
@@ -34,6 +36,7 @@ import {
 } from "./materialObservationSchemas";
 import { foodResolutionDecisionSchema, type FoodResolutionDecision } from "./decisionSchemas";
 import { foodMultisourceMaterialObservationBatchSchema, foodMultisourceMaterialObservationSchema, type FoodMultisourceMaterialObservation } from "./materialMultisourceSchemas";
+import { foodLexicalMaterialObservationBatchSchema, foodLexicalMaterialObservationSchema, type FoodLexicalMaterialObservation } from "./materialLexicalSchemas";
 
 export const foodMealOperationSchema = z.strictObject({
   action: nonEmptyText.max(60),
@@ -183,6 +186,14 @@ export function parseFoodMultisourceMaterialObservationBatch(
     foodMultisourceMaterialObservationBatchSchema(sourceContext));
 }
 
+/** R6 is an explicit lexical revision, not a widening of R5. */
+export function parseFoodLexicalMaterialObservationBatch(
+  input: unknown, sourceContext: unknown,
+): FoodContractParseResult<FoodLexicalMaterialObservation[]> {
+  return parseMaterialBatch(input, FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION,
+    foodLexicalMaterialObservationBatchSchema(sourceContext));
+}
+
 function parseMaterialBatch<T>(input: unknown, revision: number, schema: z.ZodType<T[]>): FoodContractParseResult<T[]> {
   if (Array.isArray(input) && input.length <= FOOD_CONTRACT_LIMITS.observations) {
     const incompatible = input.findIndex(row => {
@@ -240,6 +251,7 @@ export * from "./decisionSchemas";
 export type { FoodMaterialObservation, FoodMaterialClarificationObservation, FoodClarificationEvidence } from "./materialObservationSchemas";
 
 export type { FoodMultisourceMaterialObservation, FoodMaterialSourceContext } from "./materialMultisourceSchemas";
+export type { FoodLexicalMaterialObservation } from "./materialLexicalSchemas";
 
 /** New canonical decision revision. R2 validation is untouched. The material
  * reference is embedded without a downgrade; the context source dispositions
@@ -247,7 +259,7 @@ export type { FoodMultisourceMaterialObservation, FoodMaterialSourceContext } fr
  */
 const heldState = z.literal("held");
 const independentState = z.literal("independent");
-export const foodMaterialResolutionDecisionSchema = z.strictObject({
+const materialDecisionBase = z.strictObject({
   ...foodResolutionDecisionSchema.shape,
   schemaVersion: z.literal(FOOD_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION),
   ownerUserId: positiveInt,
@@ -262,7 +274,20 @@ export const foodMaterialResolutionDecisionSchema = z.strictObject({
     lexiconSnapshotDigest: z.string().regex(/^[a-f0-9]{64}$/u),
   }).nullable(),
   materialState: z.union([heldState, independentState]),
-}).superRefine((decision, ctx) => {
+});
+const lexicalMaterialDecisionBase = z.strictObject({
+  ...materialDecisionBase.shape,
+  schemaVersion: z.literal(FOOD_LEXICAL_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION),
+  materialObservation: foodLexicalMaterialObservationSchema,
+  scalarProof: z.strictObject({
+    ...materialDecisionBase.shape.scalarProof.unwrap().shape,
+    profile: z.literal("r6-lexical-source-exact"),
+  }).nullable(),
+});
+function validateMaterialDecisionFields(
+  decision: z.infer<typeof materialDecisionBase> | z.infer<typeof lexicalMaterialDecisionBase>,
+  ctx: z.RefinementCtx,
+) {
   // Common decision invariants only. This is not an observation downgrade:
   // the original R5 retains all material scopes, claims and anchors.
   const { materialObservation, sourceContextDigest, operationContextDigest,
@@ -287,5 +312,13 @@ export const foodMaterialResolutionDecisionSchema = z.strictObject({
     ctx.addIssue({ code: "custom", path: ["materialState"],
       message: "Decisão material exige a observação original; fatos retidos não autorizam proposta." });
   }
-});
+}
+export const foodMaterialResolutionDecisionSchema = materialDecisionBase.superRefine(validateMaterialDecisionFields);
 export type FoodMaterialResolutionDecision = z.infer<typeof foodMaterialResolutionDecisionSchema>;
+const resolvedLexicalStatus = z.literal("resolved");
+export const foodLexicalMaterialResolutionDecisionSchema = lexicalMaterialDecisionBase.superRefine((decision, ctx) => {
+  validateMaterialDecisionFields(decision, ctx);
+  if (decision.materialState === independentState.value && decision.status !== resolvedLexicalStatus.value)
+    ctx.addIssue({ code: "custom", path: ["materialState"], message: "Prova lexical sem resolução governada completa permanece retida." });
+});
+export type FoodLexicalMaterialResolutionDecision = z.infer<typeof foodLexicalMaterialResolutionDecisionSchema>;

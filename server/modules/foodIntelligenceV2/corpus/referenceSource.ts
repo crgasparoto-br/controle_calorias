@@ -38,8 +38,13 @@ export const CANONICAL_ADR_PATH =
 // confirmed that §8.12.2 clarifies all four existing Gate A blockers without
 // changing any of the 20 declared corpus sections in the corrected edition.
 // CI remains required before integration.
+// #1308/#1313: opt-in R6 lexical extension, only specification header and
+// new unnumbered §4 subsection. Previous edition:
+// ed482aba87929d96f3b0a258669ad213e23ff6fff1f1099ac59ec459e255e3f5.
+// Explicit independent reference-source review is required before integration;
+// no historic evidence, labels, declared references or criteria are changed.
 export const CANONICAL_ADR_SHA256 =
-  "ed482aba87929d96f3b0a258669ad213e23ff6fff1f1099ac59ec459e255e3f5";
+  "fcf6429556d0419a2791a4a2ed19ba417340b42222f66f035974074ca1ae35f2";
 
 export interface CanonicalReference {
   readonly path: string;
