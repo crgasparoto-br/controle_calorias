@@ -43,8 +43,13 @@ export const CANONICAL_ADR_PATH =
 // ed482aba87929d96f3b0a258669ad213e23ff6fff1f1099ac59ec459e255e3f5.
 // Explicit independent reference-source review is required before integration;
 // no historic evidence, labels, declared references or criteria are changed.
+// #1341/#1308/#1297: proportional technical acceptance, 2026-12-31.
+// All numbered headings retained; changes limited to specification header,
+// R5 ownership note and §20. No corpus labels, reference sections or
+// learning/calibration holdout rules changed. Independent source review and
+// CI are required before integration; this pin is not an acceptance result.
 export const CANONICAL_ADR_SHA256 =
-  "fcf6429556d0419a2791a4a2ed19ba417340b42222f66f035974074ca1ae35f2";
+  "2cbc1bfece5da3be0c9430324bb4cc0c1f859a62f42d6ea7b2b288bd99bc8a5f";
 
 export interface CanonicalReference {
   readonly path: string;
