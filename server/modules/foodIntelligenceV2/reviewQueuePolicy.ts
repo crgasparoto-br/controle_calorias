@@ -341,8 +341,16 @@ export function projectCapacityAlertPreview(
   // Require actual estimates for every ranked case and no unassessed cases.
   const allFit = fitting.length > 0 && outside.length === 0 &&
     unknown.length === 0 && pendingAssessment.length === 0;
+  // Spending already over budget establishes overload, independently of the
+  // work still outstanding. A fully fitting queue cannot contradict that
+  // historical observation; only excess outstanding demand conflicts here.
+  const outstanding = minutesForWeek(
+    input.outstandingDemandMinutes, capacity.timeZone, capacity.weekStartDate
+  );
+  const demandExceedsRemaining = capacity.remainingMinutes !== null &&
+    outstanding !== null && outstanding > capacity.remainingMinutes;
   if ((exceedsCapacity === false && outside.length > 0) ||
-      (exceedsCapacity === true && allFit)) {
+      (demandExceedsRemaining && allFit)) {
     return {
       status: "inconsistent",
       capacity,
