@@ -25,9 +25,11 @@ export const FOOD_MATERIAL_CLARIFICATION_OBSERVATION_SCHEMA_VERSION = 4;
 
 /** Procedência material multissource opt-in; sem consumidor produtivo. */
 export const FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION = 5;
+export const FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION = 6;
 
 /** Decisão material inativa, preservando observação R5. */
 export const FOOD_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION = 3;
+export const FOOD_LEXICAL_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION = 4;
 
 /** `schemaVersion` aceito por `FoodResolutionDecision` (§5). */
 export const FOOD_RESOLUTION_DECISION_SCHEMA_VERSION = 2;

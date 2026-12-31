@@ -7,9 +7,10 @@
  */
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { diagnoseFoodMaterialClarificationEvidence, type LinguisticLexiconStore } from "./linguisticComprehension";
+import { diagnoseFoodMaterialClarificationEvidence, foldFoodSurface, projectFoodLexicalMaterialObservation,
+  isLexicalMaterialScalarCandidate, type LinguisticLexiconStore } from "./linguisticComprehension";
 import { normalizeFoodName } from "../../../scripts/import-foods/normalize_food_name";
-import { FOOD_CONTRACT_LIMITS, FOOD_QUANTITY_EPSILON, FOOD_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION, normalizeUnitToken } from "./contracts";
+import { FOOD_CONTRACT_LIMITS, FOOD_QUANTITY_EPSILON, FOOD_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION, normalizeUnitToken } from "./contracts";
 import { wholeQuantityEvidenceField, unresolvedStatus } from "./materialObservationSchemas";
 import { foodMaterialSourceContextSchema, availableSourceStatus, unavailableSourceStatus } from "./materialMultisourceSchemas";
 import { canPreserveAcceptedIdentity, discardSupersededDerivedEvidence,
@@ -27,8 +28,9 @@ import {
   type FoodExternalLookup, type FoodKnowledgeStore, type GovernedFoodMatch,
 } from "./knowledgeRead";
 import {
-  parseFoodObservation, parseFoodResolutionDecision, parseFoodMultisourceMaterialObservationBatch, parseFoodOperationEnvelope,
+  parseFoodObservation, parseFoodResolutionDecision, parseFoodMultisourceMaterialObservationBatch, parseFoodLexicalMaterialObservationBatch, parseFoodOperationEnvelope,
   foodMaterialResolutionDecisionSchema, type FoodMaterialResolutionDecision,
+  foodLexicalMaterialResolutionDecisionSchema, type FoodLexicalMaterialResolutionDecision, type FoodLexicalMaterialObservation,
   type FoodResolutionObservation, type FoodMultisourceMaterialObservation, type FoodMaterialSourceContext,
   type FoodObservation, type FoodResolutionDecision,
   type FoodEvidence,
@@ -259,7 +261,7 @@ function soleHypothesisIsRedundant(
 }
 
 function sourceCompatibleWithExplicitAttributes(
-  observation: FoodResolutionObservation, match: GovernedFoodMatch,
+  observation: FoodResolutionObservation, match: GovernedFoodMatch, exactLexicalTarget?: string,
 ): boolean {
   // #1302 currently returns a governed variant label, not a full materiality
   // proof snapshot. Do not silently drop explicit attributes when a generic
@@ -276,6 +278,11 @@ function sourceCompatibleWithExplicitAttributes(
       match.matchedBarcode?.trim() !== barcode)) return false;
   const governed = normalizeFoodName(match.variantName);
   const observed = normalizeFoodName(observation.identityHints.foodName ?? "");
+  // R6 canonical_term licenses a lexical surface, never an opaque variant
+  // identifier. The governed store must independently return the exact
+  // asserted canonical label, not a generic-family or competing alias hit.
+  if (exactLexicalTarget !== undefined && (foldFoodSurface(observation.identityHints.foodName ?? "") !== exactLexicalTarget ||
+      foldFoodSurface(match.variantName) !== exactLexicalTarget || match.matchingEvidence !== "exact_variant")) return false;
   const assertions = [
     observation.identityHints.variant,
     ...observation.identityHints.preparation,
@@ -408,7 +415,10 @@ function prepareResolutionInput(observationInput: FoodObservation, context: Food
   return { observation: parsed.value, previous, detached };
 }
 
-type MaterialScalarInput = { observation: FoodMultisourceMaterialObservation };
+type MaterialScalarInput = {
+  observation: FoodMultisourceMaterialObservation | FoodLexicalMaterialObservation;
+  exactLexicalTarget?: string;
+};
 const materialScalarInputs = new WeakSet<MaterialScalarInput>();
 
 export type FoodResolutionAttemptOptions = {
@@ -446,8 +456,10 @@ export async function resolveFoodObservation(
   observationInput: FoodObservation | MaterialScalarInput, context: FoodResolverContext,
   store: FoodKnowledgeStore, options?: FoodResolutionAttemptOptions | FoodExternalLookup,
 ): Promise<FoodResolutionDecision | FoodResolutionAttempt> {
-  const prepared = materialScalarInputs.has(observationInput as MaterialScalarInput)
-    ? { observation: (observationInput as MaterialScalarInput).observation, previous: null, detached: null }
+  const materialInput = materialScalarInputs.has(observationInput as MaterialScalarInput)
+    ? observationInput as MaterialScalarInput : null;
+  const prepared = materialInput
+    ? { observation: materialInput.observation, previous: null, detached: null }
     : prepareResolutionInput(observationInput as FoodObservation, context);
   const { previous, detached } = prepared;
   let observation: FoodResolutionObservation = prepared.observation;
@@ -609,7 +621,8 @@ export async function resolveFoodObservation(
     // an external provider or staged knowledge from an unaccepted turn.
     const knowledge = await readThroughGovernedKnowledge(request, store, previous ? undefined : externalLookup);
     const eligibleMatch = knowledge.kind === "match" &&
-      sourceCompatibleWithExplicitAttributes(effectiveObservation, knowledge) ? knowledge : null;
+      sourceCompatibleWithExplicitAttributes(effectiveObservation, knowledge, materialInput?.exactLexicalTarget)
+      ? knowledge : null;
     const conflictingHypotheses = observation.alternatives.length > 0 &&
       !soleHypothesisIsRedundant(observation, eligibleMatch);
     const identityEvidenceConflict = eligibleMatch !== null && (
@@ -872,11 +885,15 @@ type CanonicalScalarAuthority = { now: Date; lexicon: LinguisticLexiconStore };
  * narrow gate, not a new interpretation or alternate resolver.
  */
 async function canonicalScalarProof(
-  rows: readonly FoodMultisourceMaterialObservation[],
+  rows: readonly (FoodMultisourceMaterialObservation | FoodLexicalMaterialObservation)[],
   inventory: FoodMaterialSourceContext,
   lexiconRevision: string,
   authority: CanonicalScalarAuthority | undefined,
-): Promise<{ profile: "r4-source-exact"; lexicalAtUtc: string; lexiconSnapshotDigest: string } | null> {
+  lexicalProfile: boolean,
+): Promise<{
+  proof: { profile: "r4-source-exact" | "r6-lexical-source-exact"; lexicalAtUtc: string; lexiconSnapshotDigest: string };
+  lexicalEligible: ReadonlySet<string>;
+} | null> {
   if (!authority || !(authority.now instanceof Date) || !Number.isFinite(authority.now.getTime()) ||
       inventory.sources.some(item => item.status !== availableSourceStatus.value ||
         item.origin !== "text" && item.origin !== "transcription") ||
@@ -893,6 +910,14 @@ async function canonicalScalarProof(
     const lexicalAtUtc = now.toISOString();
     const lexiconSnapshotDigest = createHash("sha256").update(JSON.stringify(entries)).digest("hex");
     const canonical: unknown[] = [];
+    const lexicalEligible = new Set<string>();
+    const remember = (row: Parameters<typeof projectFoodLexicalMaterialObservation>[0]) => {
+      if (!lexicalProfile) { canonical.push(row); return; }
+      const projected = projectFoodLexicalMaterialObservation(row, entries, inventory.ownerUserId, now);
+      canonical.push(projected);
+      if (isLexicalMaterialScalarCandidate(projected))
+        lexicalEligible.add(projected.observationId);
+    };
     for (const source of inventory.sources) {
       if (source.status !== availableSourceStatus.value || source.origin !== "text" && source.origin !== "transcription")
         return null;
@@ -908,12 +933,12 @@ async function canonicalScalarProof(
           throw new TypeError("Snapshot lexical incompatível");
         return structuredClone(entries);
       } });
-      if (produced.ok) canonical.push(...produced.observations);
+      if (produced.ok) produced.observations.forEach(remember);
       else if (produced.reason === "unproven-material") {
-        canonical.push(...produced.observations);
+        produced.observations.forEach(remember);
         for (const affected of produced.affected) {
           if (!affected.pendingObservation) return null;
-          canonical.push(affected.pendingObservation);
+          remember(affected.pendingObservation);
         }
       } else return null;
     }
@@ -924,11 +949,15 @@ async function canonicalScalarProof(
     for (const original of rows) {
       const { schemaVersion, sourceScopes, associationId, ...scalarAndMaterial } = original;
       const index = canonical.findIndex((value, i) => !matched.has(i) &&
-        isDeepStrictEqual(value, { ...scalarAndMaterial, schemaVersion: 4 }));
+        isDeepStrictEqual(value, lexicalProfile ? original : { ...scalarAndMaterial, schemaVersion: 4 }));
       if (index < 0) return null;
       matched.add(index);
     }
-    return { profile: "r4-source-exact", lexicalAtUtc, lexiconSnapshotDigest };
+    return {
+      proof: { profile: lexicalProfile ? "r6-lexical-source-exact" : "r4-source-exact",
+        lexicalAtUtc, lexiconSnapshotDigest },
+      lexicalEligible,
+    };
   } catch {
     return null;
   }
@@ -943,6 +972,14 @@ export type MaterialBatchOptions = {
   materialContractVersion: 5;
   skipCommercialNutritionSearch: boolean;
   externalLookup?: FoodExternalLookup;
+  scalarAuthority?: CanonicalScalarAuthority;
+};
+
+/** Lexical preparation does not authorize an external provisional read. */
+export type LexicalMaterialBatchOptions = {
+  materialContractVersion: typeof FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION;
+  skipCommercialNutritionSearch: true;
+  externalLookup?: never;
   scalarAuthority?: CanonicalScalarAuthority;
 };
 
@@ -967,12 +1004,17 @@ export function resolveFoodObservations(
   observations: unknown, context: MaterialBatchContext, store: FoodKnowledgeStore,
   options: MaterialBatchOptions,
 ): Promise<FoodMaterialResolutionDecision[]>;
+export function resolveFoodObservations(
+  observations: unknown, context: MaterialBatchContext, store: FoodKnowledgeStore,
+  options: LexicalMaterialBatchOptions,
+): Promise<FoodLexicalMaterialResolutionDecision[]>;
 export async function resolveFoodObservations(
   observationsInput: unknown, batchContext: Omit<FoodResolverContext, "previousDecision"> | MaterialBatchContext,
-  store: FoodKnowledgeStore, options?: FoodResolutionBatchAttemptOptions | FoodExternalLookup | MaterialBatchOptions,
-): Promise<FoodResolutionDecision[] | FoodResolutionAttempt[] | FoodMaterialResolutionDecision[]> {
+  store: FoodKnowledgeStore, options?: FoodResolutionBatchAttemptOptions | FoodExternalLookup | MaterialBatchOptions | LexicalMaterialBatchOptions,
+): Promise<FoodResolutionDecision[] | FoodResolutionAttempt[] | FoodMaterialResolutionDecision[] | FoodLexicalMaterialResolutionDecision[]> {
   if (typeof options === "object" && "materialContractVersion" in options &&
-      options.materialContractVersion === 5 && "sourceContext" in batchContext) {
+      (options.materialContractVersion === 5 || options.materialContractVersion === FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION) && "sourceContext" in batchContext) {
+    const lexicalProfile = options.materialContractVersion === FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION;
     // Freeze this operation's adapter choices by value/function reference
     // before the first suspension. Lexical IO must not reopen an originally
     // suppressed external lookup or replace the approved read endpoints.
@@ -981,14 +1023,17 @@ export async function resolveFoodObservations(
     const sourceContext = foodMaterialSourceContextSchema.safeParse(sourceContextInput);
     if (!sourceContext.success)
       throw new TypeError("Material multimodal: lote, contexto ou autoridade incompatível");
-    const parsed = parseFoodMultisourceMaterialObservationBatch(observationsInput, sourceContext.data);
+    const parsed = lexicalProfile
+      ? parseFoodLexicalMaterialObservationBatch(observationsInput, sourceContext.data)
+      : parseFoodMultisourceMaterialObservationBatch(observationsInput, sourceContext.data);
     const envelope = parseFoodOperationEnvelope(envelopeInput);
     if (!parsed.ok || !envelope.ok ||
         !Number.isSafeInteger(authenticatedOwnerUserId) || authenticatedOwnerUserId <= 0 ||
         envelope.value.ownerUserId !== authenticatedOwnerUserId ||
         sourceContext.data.ownerUserId !== authenticatedOwnerUserId ||
         sourceContext.data.traceId !== envelope.value.traceId ||
-        typeof skipCommercialNutritionSearch !== "boolean") {
+        typeof skipCommercialNutritionSearch !== "boolean" ||
+        lexicalProfile && (skipCommercialNutritionSearch !== true || externalLookup !== undefined)) {
       throw new TypeError("Material multimodal: lote, contexto ou autoridade incompatível");
     }
     const observations = parsed.value;
@@ -1013,8 +1058,9 @@ export async function resolveFoodObservations(
     // The current governed external provisional boundary, not the uncalibrated
     // historical semantic catalog search. Local reads remain enabled.
     const lookup = skipCommercialNutritionSearch ? undefined : externalLookup;
-    const scalarProof = await canonicalScalarProof(observations, sourceContext.data,
-      execution.revisions.lexicon, lexicalAuthority);
+    const canonical = await canonicalScalarProof(observations, sourceContext.data,
+      execution.revisions.lexicon, lexicalAuthority, lexicalProfile);
+    const scalarProof = canonical?.proof ?? null;
     if (scalarProof) context.now = new Date(scalarProof.lexicalAtUtc);
     // An unresolved owner may affect any non-independent observation. Explicit
     // independence is an authenticated adapter declaration, not an inference
@@ -1026,8 +1072,13 @@ export async function resolveFoodObservations(
     const sourceContextDigest = createHash("sha256").update(JSON.stringify(sourceContext.data)).digest("hex");
     const operationContextDigest = createHash("sha256").update(JSON.stringify(execution)).digest("hex");
     const unavailableSource = sourceContext.data.sources.some(source => source.status === unavailableSourceStatus.value);
-    return Promise.all(observations.map(async observation => {
-      const held = scalarProof === null || unavailableSource || observation.identityHints.foodName === null ||
+    const result = await Promise.all(observations.map(async observation => {
+      const lexicalTarget = lexicalProfile ? foldFoodSurface(observation.identityHints.foodName ?? "") : undefined;
+      const physical = lexicalProfile && observation.quantityHints.value !== null && observation.quantityHints.unit !== null
+        ? amount(observation.quantityHints.value, observation.quantityHints.unit) : null;
+      let held = scalarProof === null || unavailableSource || observation.identityHints.foodName === null ||
+        lexicalProfile && (!canonical?.lexicalEligible.has(observation.observationId) ||
+          !lexicalTarget || physical === null || physical.basis === "serving") ||
         // Vision-only candidate is not a verified identity, even with a region.
         !observation.evidence.some(item => item.field === "identity.foodName" && item.origin !== "vision") ||
         observation.quantityHints.visiblePackageQuantity !== null ||
@@ -1040,28 +1091,51 @@ export async function resolveFoodObservations(
         });
       let scalar: FoodResolutionDecision;
       if (held) {
-        // Keep the entire original R5 observation attached to the decision.
+        // Keep the entire original material observation attached to the decision.
         // No lookup or scalar calculation for a material-dependent owner.
         scalar = initialResolutionDecision(observation, context, [], null);
         scalar.reasonCodes = [unavailableSource ? "context_unavailable" : "policy_not_calibrated"];
       } else {
-        // Input remains R5, including its source information. This caller has
+        // Input remains the selected material revision, including its source information. This caller has
         // no material claims by construction; the scalar core is unchanged.
-        const prepared = { observation };
+        const prepared: MaterialScalarInput = { observation,
+          ...(lexicalTarget !== undefined ? { exactLexicalTarget: lexicalTarget } : {}) };
         materialScalarInputs.add(prepared);
         try {
           scalar = await resolveFoodObservation(prepared, context, readOnlyStore, lookup);
         } finally {
           materialScalarInputs.delete(prepared);
         }
+        // The lexical proof licenses the scoped read, not an estimate or
+        // partial target. Retain the original row if governed C2 cannot
+        // complete the exact match, including disagreement about its label.
+        if (lexicalProfile && scalar.status !== "resolved") {
+          held = true;
+          scalar = initialResolutionDecision(observation, context, [], null);
+          scalar.reasonCodes = ["policy_not_calibrated"];
+        }
       }
-      return foodMaterialResolutionDecisionSchema.parse({
-        ...scalar, schemaVersion: FOOD_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION,
+      const decision = {
+        ...scalar, schemaVersion: lexicalProfile ? FOOD_LEXICAL_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION : FOOD_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION,
         materialObservation: observation, sourceContextDigest, operationContextDigest, scalarProof,
         contextSources: execution.contextSources,
         materialState: held ? "held" : "independent",
-      });
+      };
+      return lexicalProfile ? foodLexicalMaterialResolutionDecisionSchema.parse(decision)
+        : foodMaterialResolutionDecisionSchema.parse(decision);
     }));
+    // Each row is parsed before its promise settles, as in R5. A foreign
+    // decision revision is never dropped or converted to satisfy an overload.
+    if (lexicalProfile) {
+      if (!result.every((row): row is FoodLexicalMaterialResolutionDecision =>
+        row.schemaVersion === FOOD_LEXICAL_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION))
+        throw new TypeError("Material lexical: revisão de decisão incompatível");
+      return result;
+    }
+    if (!result.every((row): row is FoodMaterialResolutionDecision =>
+      row.schemaVersion === FOOD_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION))
+      throw new TypeError("Material: revisão de decisão incompatível");
+    return result;
   }
   if ("sourceContext" in batchContext || typeof options === "object" && "materialContractVersion" in options)
     throw new TypeError("Material multimodal: versão ou contexto incompatível");

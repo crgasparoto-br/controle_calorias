@@ -4,7 +4,7 @@
  * Fonte: ADR Food Intelligence Resolver V2 §4.1–4.2 e §7.1.1.
  */
 import { z } from "zod";
-import { DEFAULT_FOOD_LOCALE, FOOD_CONTRACT_LIMITS, FOOD_INPUT_TYPES, FOOD_MATERIAL_CLARIFICATION_OBSERVATION_SCHEMA_VERSION, FOOD_MATERIAL_OBSERVATION_SCHEMA_VERSION } from "./contracts";
+import { DEFAULT_FOOD_LOCALE, FOOD_CONTRACT_LIMITS, FOOD_INPUT_TYPES, FOOD_MATERIAL_CLARIFICATION_OBSERVATION_SCHEMA_VERSION, FOOD_MATERIAL_OBSERVATION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION } from "./contracts";
 import { foodQualifierSchema } from "./schemaShared";
 import { foldFoodSurface, readQuantity, recognizedUnit, splitFoodSurface, trimSpan } from "./linguisticSurface";
 import type { ExplicitIngredientAffirmation, ExplicitIngredientMeasure, ExplicitIngredientNegation, PendingIncrementCue, PendingIncrementMode, FoodQuantitySourceSpans, GovernedUnitAlias, MaterialSegmentSyntax, Segment, Span } from "./linguisticSurface";
@@ -13,8 +13,9 @@ import {
   parseFoodMaterialClarificationObservationBatch, parseFoodMaterialObservationBatch, parseFoodObservation,
   type FoodClarificationEvidence, type FoodMaterialClarificationObservation, type FoodMaterialObservation, type FoodObservation,
 } from "./schemas";
-import { parseWrittenAffectedMeasure, type WrittenAffectedMeasure } from "./materialObservationSchemas";
+import { materialClarificationObservationSchema, parseWrittenAffectedMeasure, type WrittenAffectedMeasure } from "./materialObservationSchemas";
 import { isLinguisticLexiconEntryValidAt } from "./linguisticLexiconValidity";
+import { lexicalSourceEvidenceField, lexicalCatalogEvidenceField, type FoodLexicalMaterialObservation } from "./materialLexicalSchemas";
 
 export type LinguisticModality = "text" | "audio_transcript" | "image";
 export type LexiconKind =
@@ -964,6 +965,66 @@ export async function diagnoseFoodMaterialClarificationEvidence(
       return writtenMeasureForClarification ? { ...row, writtenMeasureForClarification } : row;
     }),
   };
+}
+
+/** R6 preserves the actual R4 facts, with explicit S2-to-source links.
+ * The supplied entries must be the same pinned snapshot used by R4. A link
+ * is not a second lexical choice, nor an authorization to resolve targetRef.
+ */
+export function projectFoodLexicalMaterialObservation(
+  row: FoodMaterialClarificationObservation, entries: readonly GovernedLexiconEntry[],
+  owner: number, now: Date,
+): FoodLexicalMaterialObservation {
+  const lexicalLinks: FoodLexicalMaterialObservation["lexicalLinks"] = [];
+  const origin = row.modality === materialClarificationObservationSchema.shape.modality.enum.audio_transcript
+    ? "transcription" : "text";
+  const units = governedUnitAliases(entries, owner, now);
+  for (const step of row.normalizationPath) {
+    if (step.stage !== "S2" || step.lexiconEntryId === null) continue;
+    const candidates = entries.filter(item => item.id === step.lexiconEntryId && applicable(item, owner, now));
+    if (candidates.length !== 1) continue;
+    const entry = candidates[0];
+    const quantitySlot = units.some(alias => alias.entryId === entry.id ||
+      alias.candidates.some(candidate => candidate.entryId === entry.id));
+    const literals = row.evidence.filter(item => item.origin === origin && item.anchor.span !== null &&
+      item.field === (quantitySlot ? lexicalSourceEvidenceField.enum["quantity.value"] : lexicalSourceEvidenceField.enum["identity.foodName"]));
+    const catalog = row.evidence.filter(item => item.origin === "catalog" &&
+      item.field === (quantitySlot ? lexicalCatalogEvidenceField.enum["quantity.unit"] : lexicalCatalogEvidenceField.enum["identity.foodName"]) &&
+      typeof item.value === "string" && foldFoodSurface(item.value) === foldFoodSurface(entry.normalizedTerm));
+    // R4 supplies the source-local amount span. Do not search the whole
+    // utterance for a unit or derive a new nominal boundary here.
+    if (literals.length !== 1 || catalog.length > 1 ||
+        quantitySlot && catalog.length !== 1 ||
+        !quantitySlot && (typeof literals[0].value !== "string" ||
+          foldFoodSurface(literals[0].value) !== foldFoodSurface(entry.normalizedTerm))) continue;
+    lexicalLinks.push({ lexiconEntryId: entry.id, sourceEvidenceId: literals[0].evidenceId,
+      catalogEvidenceId: catalog[0]?.evidenceId ?? null });
+  }
+  const alternatives = row.alternatives.map(alternative => {
+    const link = lexicalLinks.find(item => alternative.hypothesisId === "lex-" + item.lexiconEntryId ||
+      alternative.hypothesisId === "unit-" + item.lexiconEntryId);
+    return !link ? alternative : { ...alternative,
+      evidenceIds: [...new Set([...alternative.evidenceIds, link.sourceEvidenceId,
+        ...(link.catalogEvidenceId === null ? [] : [link.catalogEvidenceId])])] };
+  });
+  return { ...row, schemaVersion: FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION,
+    sourceScopes: [row.surfaceSpan], associationId: null, lexicalLinks, alternatives };
+}
+
+/** Only selected, exact canonical-term S2 evidence is eligible for the
+ * existing governed C2 read. A food_variant target is an opaque hypothesis:
+ * without an independent governed variant binding it remains retained.
+ */
+export function isLexicalMaterialScalarCandidate(row: FoodLexicalMaterialObservation): boolean {
+  const steps = row.normalizationPath.filter(step => step.stage === "S2");
+  // The existing LCL decides the lexical type/eligibility. Every selected
+  // S2 has its actual source and catalogue link; the existing unresolved
+  // dispositions and hypotheses veto credit rather than being reinterpreted.
+  return steps.length > 0 && steps.length === row.lexicalLinks.length &&
+    row.lexicalLinks.every(link => link.catalogEvidenceId !== null) &&
+    row.alternatives.length === 0 && row.unresolvedReason === null &&
+    row.identityHints.qualifiers.length === 0 && row.identityHints.foodName !== null &&
+    row.quantityHints.value !== null && row.quantityHints.unit !== null;
 }
 
 async function diagnosePendingIncrements<P extends IncrementProfile>(
