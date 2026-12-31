@@ -1,5 +1,5 @@
-/** Opt-in R5 acquisition: original turns -> canonical source inventory -> R5
- * -> existing C2. Not loaded by any productive handler. No V1 extraction,
+/** Inactive material acquisition: original turns -> canonical source inventory
+ * -> default R5 or explicit native Web text R6 -> existing C2. Not loaded by any productive handler. No V1 extraction,
  * estimator, fallback, operation mutation or external nutrition lookup.
  *
  * The only non-local semantic transport is the pre-existing AI capability
@@ -21,14 +21,16 @@ import { AiOperationalError, parseJsonOutput } from "../../_core/ai/policyExecut
 import { getAiUsageGate } from "../../_core/ai/usageGate";
 import { getCurrentAiUsageScope } from "../../_core/ai/usageContext";
 import { inferMealLabelByTime } from "../../mealLabelResolver";
-import { FOOD_CONTRACT_LIMITS, DEFAULT_FOOD_LOCALE, FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION } from "./contracts";
+import { FOOD_CONTRACT_LIMITS, DEFAULT_FOOD_LOCALE, FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION } from "./contracts";
 import { foodAnchorSchema } from "./schemaShared";
-import { foodOperationEnvelopeSchema, parseFoodMultisourceMaterialObservationBatch,
+import { foodOperationEnvelopeSchema, parseFoodMultisourceMaterialObservationBatch, parseFoodLexicalMaterialObservationBatch,
   type FoodAnchor, type FoodMaterialResolutionDecision, type FoodMaterialSourceContext,
   type FoodMultisourceMaterialObservation, type FoodOperationEnvelope,
+  type FoodLexicalMaterialObservation, type FoodLexicalMaterialResolutionDecision,
 } from "./schemas";
 import { availableSourceStatus, unavailableSourceStatus } from "./materialMultisourceSchemas";
-import { diagnoseFoodMaterialClarificationEvidence, createPinnedLinguisticReader, type LinguisticLexiconStore } from "./linguisticComprehension";
+import { diagnoseFoodMaterialClarificationEvidence, createPinnedLinguisticReader,
+  projectFoodLexicalMaterialObservation, type LinguisticLexiconStore } from "./linguisticComprehension";
 import { isUnqualifiedSpoonUnit, readWrittenMetricPhrase, readQuantity, type FoodQuantitySourceSpans } from "./linguisticSurface";
 import { resolveFoodObservations } from "./resolver";
 import type { FoodKnowledgeStore } from "./knowledgeRead";
@@ -74,6 +76,11 @@ export type MaterialAcquisitionResult = {
   transcription?: NativeTranscriptionEvidence;
   /** Only the native image grant provides this pre-extraction byte lineage. */
   imagePreparation?: NativeImagePreparationEvidence;
+};
+/** R6 is emitted only by the explicitly selected, validated native text lane. */
+export type LexicalMaterialAcquisitionResult = Omit<MaterialAcquisitionResult, "observations" | "decisions"> & {
+  observations: FoodLexicalMaterialObservation[];
+  decisions: FoodLexicalMaterialResolutionDecision[];
 };
 
 /** Transport DTO only. A model reports locations, raw OCR and visual
@@ -201,7 +208,7 @@ function appendImageReports(turn: SourceTurn, imageRef: string, report: Report,
   }
   return true;
 }
-function completeTextReports(rows: Row[], report: Report): boolean {
+function completeTextReports(rows: readonly Pick<Row, "surfaceSpan">[], report: Report): boolean {
   // A provider cannot introduce or erase an occurrence. R4 owns material
   // semantics and exact boundaries; the transport reports whole source scopes.
   const scopes = rows.flatMap(row => row.surfaceSpan.span ? [{
@@ -328,24 +335,44 @@ async function acquireNativeInlineTranscript(
 
 /** Actual inactive product capability. All source and context reads are
  * adapter-owned and read-only; no code short-circuits to V1. The return is
- * a provisional R5 batch and domain decisions, never an accepted meal.
+ * a provisional material batch and domain decisions, never an accepted meal.
  */
+type MaterialAcquisitionDependencies = {
+  contextReader: MaterialContextReader;
+  lexicon: LinguisticLexiconStore;
+  knowledge: FoodKnowledgeStore;
+  sourceReader: MaterialOriginalTurnReader;
+  /** Module-owned data-only transport; never an arbitrary SDK factory. */
+  syntheticTransport: MaterialSyntheticTransport;
+  /** Authenticated operation clock, distinct from original event time. */
+  now: Date;
+  skipCommercialNutritionSearch?: boolean;
+  materialContractVersion?: typeof FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION;
+};
+type LexicalMaterialAcquisitionDependencies = Omit<MaterialAcquisitionDependencies,
+  "materialContractVersion" | "skipCommercialNutritionSearch"> & {
+  /** Trusted internal composition only; never part of sourceTurnSchema. */
+  materialContractVersion: typeof FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION;
+  skipCommercialNutritionSearch: true;
+};
+export function acquireMaterialTurn(
+  input: unknown, authenticatedOwnerUserId: number, deps: LexicalMaterialAcquisitionDependencies,
+): Promise<MaterialAcquisitionResult | LexicalMaterialAcquisitionResult>;
+export function acquireMaterialTurn(
+  input: unknown, authenticatedOwnerUserId: number, deps: MaterialAcquisitionDependencies,
+): Promise<MaterialAcquisitionResult>;
 export async function acquireMaterialTurn(
-  input: unknown,
-  authenticatedOwnerUserId: number,
-  deps: {
-    contextReader: MaterialContextReader;
-    lexicon: LinguisticLexiconStore;
-    knowledge: FoodKnowledgeStore;
-    sourceReader: MaterialOriginalTurnReader;
-    /** Module-owned data-only transport; never an arbitrary SDK factory. */
-    syntheticTransport: MaterialSyntheticTransport;
-    /** Authenticated operation clock, distinct from original event time. */
-    now: Date;
-    skipCommercialNutritionSearch?: boolean;
-  },
-): Promise<MaterialAcquisitionResult> {
+  input: unknown, authenticatedOwnerUserId: number,
+  deps: MaterialAcquisitionDependencies | LexicalMaterialAcquisitionDependencies,
+): Promise<MaterialAcquisitionResult | LexicalMaterialAcquisitionResult> {
   const turn = sourceTurnSchema.parse(input);
+  const offeredContractVersion = deps.materialContractVersion;
+  const contractVersion = offeredContractVersion === undefined
+    ? FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION : offeredContractVersion;
+  const lexicalRequested = contractVersion === FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION;
+  const requestedLexicalSuppression = lexicalRequested ? deps.skipCommercialNutritionSearch : undefined;
+  if (contractVersion !== FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION && !lexicalRequested)
+    throw new TypeError("Material acquisition contract version");
   if (!Number.isSafeInteger(authenticatedOwnerUserId) || authenticatedOwnerUserId <= 0 ||
       turn.operation.ownerUserId !== authenticatedOwnerUserId ||
       turn.operation.conversationRef === null || turn.operation.turnRef === null ||
@@ -378,13 +405,19 @@ export async function acquireMaterialTurn(
       (turn.audio !== undefined) !== nativeAudioAdmitted || (nativeInline !== undefined) !== nativeAudioAdmitted ||
       (turn.image !== undefined) !== nativeImageAdmitted || (nativeImage !== undefined) !== nativeImageAdmitted))
     throw new TypeError("Native Web draft source conflict");
+  // R6 is a separately versioned inactive preparation of the existing
+  // native standalone Web text path, never a caller-selected source or route.
+  if (lexicalRequested && (!webGrant || !webBinding?.admitsText || !turn.text || turn.audio ||
+      turn.image || verifiedGrant || requestedLexicalSuppression !== true))
+    throw new TypeError("Native Web lexical acquisition requires the standalone text grant and local-only policy");
   const assertWeb = () => {
     if (webGrant && !isNativeWebDraftGrantActive(webGrant, authenticatedOwnerUserId))
       throw new TypeError("Native Web draft authority lost");
   };
   assertWeb();
   const dispatch = consumeMaterialSyntheticTransport(deps.syntheticTransport);
-  if (!dispatch) throw new TypeError("Material acquisition transport authority");
+  if (!dispatch || lexicalRequested && dispatch.externalLookup !== undefined)
+    throw new TypeError("Material acquisition transport authority");
   const readOriginal = deps.sourceReader.readOriginalTurn.bind(deps.sourceReader);
   const contextReader = { readSource: deps.contextReader.readSource.bind(deps.contextReader) };
   const lexicalRead = deps.lexicon.load.bind(deps.lexicon);
@@ -409,7 +442,7 @@ export async function acquireMaterialTurn(
     } : readPending,
     stagePendingEvidence: async () => false,
   };
-  const skipCommercialNutritionSearch = deps.skipCommercialNutritionSearch ?? true;
+  const skipCommercialNutritionSearch = lexicalRequested ? requestedLexicalSuppression : deps.skipCommercialNutritionSearch ?? true;
   if (typeof skipCommercialNutritionSearch !== "boolean") throw new TypeError("Material acquisition commercial policy");
   const occurredAt = new Date(turn.occurredAtUtc);
   const now = deps.now instanceof Date ? new Date(deps.now.getTime()) : new Date(NaN);
@@ -530,6 +563,7 @@ export async function acquireMaterialTurn(
     ownerUserId: authenticatedOwnerUserId, revision: envelope.revisions.lexicon, lexicalAtUtc,
   });
   let textualUnproven = false, textualUnavailable = false;
+  let lexicalProjection: FoodLexicalMaterialObservation[] | null = null;
   const withheldRows: Row[] = [];
   for (const source of sources) {
     if (source.origin !== "text" && source.origin !== "transcription") continue;
@@ -556,6 +590,13 @@ export async function acquireMaterialTurn(
     const proven = produced.ok ? produced.observations : "observations" in produced ?
       [...produced.observations, ...affected.flatMap(item => item.pendingObservation ? [item.pendingObservation] : [])] : [];
     if (!produced.ok) textualUnproven = true;
+    if (lexicalRequested && produced.ok) {
+      // Preserve all actual R4 rows, including hypotheses, with the same
+      // snapshot and clock used to produce them. No R5-to-R6 conversion.
+      try { lexicalProjection = produced.observations.map(row =>
+        projectFoodLexicalMaterialObservation(row, entries, authenticatedOwnerUserId, now)); }
+      catch { lexicalProjection = null; }
+    }
     const projected = proven.map((row): Row => ({ ...row, schemaVersion: FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION,
       sourceScopes: [row.surfaceSpan], associationId: null }));
     // R4 may withhold a literal scope without a full pending observation
@@ -590,6 +631,19 @@ export async function acquireMaterialTurn(
     missingImage();
     return disposition("quantity_clarification", null, false);
   }
+  let lexicalRows: FoodLexicalMaterialObservation[] | null = null;
+  if (lexicalRequested) {
+    // Source/producer failures retain the existing diagnostic disposition,
+    // never a finer lexical claim. Only the complete validated R6 batch can
+    // reach extraction and C2. Existing R5 callers are untouched.
+    if (textualUnproven) return disposition("quantity_clarification", null, false);
+    const checkedLexical = parseFoodLexicalMaterialObservationBatch(lexicalProjection ?? [], sourceContext);
+    if (!checkedLexical.ok) return disposition("invalid_acquisition", null, false);
+    lexicalRows = checkedLexical.value;
+  }
+  const reportDisposition = (status: AcquisitionStatus, capability: Capability, attempted: boolean) =>
+    lexicalRows === null ? disposition(status, capability, attempted) :
+      { ...disposition(status, capability, attempted), observations: lexicalRows, decisions: [] };
   const capability: Capability = turn.image ? "MEAL_VISION" : "MEAL_TEXT";
   const content = [{
     type: "input_text" as const,
@@ -608,14 +662,28 @@ export async function acquireMaterialTurn(
     verifiedGrant ? () => ensureCurrentVerifiedSourceAllowed(verifiedGrant) : undefined);
   if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
   assertWeb();
-  if (!acquired.report) { missingImage(); return disposition("provider_unavailable", capability, acquired.attempted); }
+  if (!acquired.report) { missingImage(); return reportDisposition("provider_unavailable", capability, acquired.attempted); }
   const report = acquired.report;
   if (!turn.image && (report.ocrBlocks.length || report.visualObservations.length)) {
-    return disposition("source_conflict", capability, acquired.attempted);
+    return reportDisposition("source_conflict", capability, acquired.attempted);
   }
-  if (!completeTextReports(rows, report)) {
+  if (!completeTextReports(lexicalRows ?? rows, report)) {
     missingImage();
-    return disposition(report.textualOccurrences.length ? "source_conflict" : "empty_acquisition", capability, acquired.attempted);
+    return reportDisposition(report.textualOccurrences.length ? "source_conflict" : "empty_acquisition", capability, acquired.attempted);
+  }
+  if (lexicalRows !== null) {
+    // The transport supplies only occurrence coverage. The native grant is
+    // still required for the actual C2 read and its return. R6 independently
+    // replays LCL with the pinned original and snapshot, with no external lookup.
+    assertWeb();
+    const decisions = await resolveFoodObservations(lexicalRows,
+      { sourceContext, envelope, authenticatedOwnerUserId }, knowledge, {
+        materialContractVersion: FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION,
+        scalarAuthority: { now, lexicon: pinnedLexicon },
+        skipCommercialNutritionSearch: true,
+      });
+    assertWeb();
+    return { ...disposition("prepared", capability, acquired.attempted), observations: lexicalRows, decisions };
   }
   const rewindImage = () => {
     while (sources.some(item => item.origin === "ocr" || item.origin === "vision")) {

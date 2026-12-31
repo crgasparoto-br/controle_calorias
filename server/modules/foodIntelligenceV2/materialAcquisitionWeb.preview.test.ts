@@ -19,7 +19,9 @@ import { nativeWebBindingForReader, prepareInactiveNativeWebAudio, prepareInacti
 import { createMaterialSyntheticTransport } from "./materialAcquisitionSyntheticTransport";
 import { digestOriginalMaterialTurn, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
 import type { FoodKnowledgeStore } from "./knowledgeRead";
-import { parseFoodMultisourceMaterialObservationBatch } from "./schemas";
+import { parseFoodMultisourceMaterialObservationBatch, parseFoodLexicalMaterialObservationBatch,
+  type FoodLexicalMaterialResolutionDecision } from "./schemas";
+import type { GovernedLexiconEntry, LinguisticLexiconStore } from "./linguisticComprehension";
 import { createMaterialContextReader, type MaterialContextReader } from "./materialAcquisitionContext";
 import { isUnqualifiedSpoonUnit } from "./linguisticSurface";
 import { pairs, roles } from "./linguisticLocalIngredientPolarity.preview.fixture";
@@ -569,6 +571,275 @@ wav.writeUInt32LE(8000, 24); wav.writeUInt32LE(16000, 28);
 wav.writeUInt16LE(2, 32); wav.writeUInt16LE(16, 34); wav.write("data", 36); wav.writeUInt32LE(4, 40);
 const audio = { base64: wav.toString("base64"), mimeType: "audio/wav", fileName: "synthetic.wav" };
 const audioDigest = createHash("sha256").update(wav).digest("hex");
+
+const lexicalText = "5 g de meu arroz";
+const riceMatch = {
+  ...match, foodId: 201, variantId: 202, profileId: 203, sourceId: 204,
+  variantName: "Arroz", sourceReference: "https://example.invalid/arroz",
+  nutrition: { ...match.nutrition, caloriesKcal: 100, proteinG: 2, carbG: 20, fatG: 1 },
+};
+function nativeLexicalEntry(admitted: AdmittedMaterialTurn,
+  overrides: Partial<GovernedLexiconEntry> = {}): GovernedLexiconEntry {
+  return {
+    id: 301, term: "meu arroz", normalizedTerm: "meu arroz", kind: "alias_surface",
+    targetType: "canonical_term", targetRef: "arroz", locale: "pt-BR", scope: "user",
+    userId: admitted.authenticatedOwnerUserId, source: "user_confirmed", status: "active",
+    confidence: 1, requiresClarification: false, current: true,
+    validFrom: new Date(admitted.now.getTime() - 60_000), validTo: null, ...overrides,
+  };
+}
+function lexicalDependencies(admitted: AdmittedMaterialTurn, state: ReturnType<typeof fixture>,
+  entries: readonly GovernedLexiconEntry[], report: "exact" | "empty" | "wrong" | "malformed" = "exact", provisionalMiss = false) {
+  const sourceRef = "acq:" + createHash("sha256").update(JSON.stringify([
+    admitted.authenticatedOwnerUserId, admitted.original.operation.traceId, "text",
+  ])).digest("hex");
+  const raw = admitted.original.text ?? lexicalText;
+  const transport = createMaterialSyntheticTransport({
+    selectors: { AI_MEAL_TEXT_PROVIDER: "openai", AI_MEAL_TEXT_MODEL: "gpt-4.1-mini" },
+    provisionalMiss,
+    reports: [JSON.stringify(report === "malformed" ? {} : report === "empty" ? empty : {
+      ...empty, textualOccurrences: [{ sourceRef, span: { start: 0,
+        end: raw.length - (report === "wrong" ? 1 : 0) } }],
+    })],
+  });
+  const lexicon = { load: vi.fn(async (_request: Parameters<LinguisticLexiconStore["load"]>[0]) => structuredClone(entries)) };
+  return { transport, lexicon, deps: {
+    sourceReader: admitted.sourceReader, contextReader: admitted.contextReader,
+    now: admitted.now, lexicon, knowledge: state.knowledge, syntheticTransport: transport.handle,
+    materialContractVersion: 6 as const, skipCommercialNutritionSearch: true as const,
+  } };
+}
+function expectLexicalHeld(decision: FoodLexicalMaterialResolutionDecision) {
+  expect(decision.materialState).toBe("held");
+  expect(decision.status).toBe("unknown");
+  expect(decision.nextAction).toBe("clarify");
+  expect(decision.quantity.grams).toBeNull();
+  expect(decision.quantity.value).toBeNull();
+  expect(decision.nutrition.consumed).toBeNull();
+  expect(decision.identity.variantId).toBeNull();
+}
+
+describe("inactive R6 opt-in through the existing authenticated native Web text procedure", () => {
+  it("carries exact personal S2 source proof through real MEAL_TEXT and C2; default R5 and one-shot admission remain strict", async () => {
+    const account = await syntheticUser("lexical-positive"), state = fixture(), legacy = fixture();
+    vi.mocked(state.knowledge.readLocal).mockResolvedValue(riceMatch);
+    let sequence = 0;
+    let retained: AdmittedMaterialTurn | undefined;
+    await withNativeRoute(async grant => {
+      const currentState = sequence++ === 0 ? state : legacy;
+      const admitted = currentState.prepare(grant);
+      const entries = [nativeLexicalEntry(admitted)];
+      const prepared = lexicalDependencies(admitted, currentState, entries);
+      const { materialContractVersion: _profile, ...r5Deps } = prepared.deps;
+      if (currentState === legacy) {
+        const result = await acquireMaterialTurn(admitted.original, account.user.id, r5Deps);
+        expect(result.status).toBe("invalid_acquisition");
+        expect(result.observations).toHaveLength(1);
+        expect(result.observations[0].schemaVersion).toBe(5);
+        expect(result.observations[0].rawInput).toBe(lexicalText);
+        expect(result.observations[0].evidence.some(item => item.origin === "catalog")).toBe(true);
+        expect(result.decisions).toEqual([]);
+        expect(legacy.knowledge.readLocal).not.toHaveBeenCalled();
+        expect(prepared.transport.observedRequests()).toHaveLength(1);
+        return { status: result.status };
+      }
+      retained = admitted;
+      const result = await acquireMaterialTurn(admitted.original, account.user.id, prepared.deps);
+      expect(result.status).toBe("prepared");
+      expect(result.acquisition).toEqual({ capability: "MEAL_TEXT", attempted: true });
+      expect(result.envelope.ownerUserId).toBe(account.user.id);
+      expect(result.envelope.traceId).toBe(admitted.original.operation.traceId);
+      expect(result.envelope.contextSources.previousMessage.status).toBe("not_applicable");
+      expect(result.sourceContext.sources).toHaveLength(1);
+      expect(result.sourceContext.sources[0].rawText).toBe(lexicalText);
+      expect(result.observations).toHaveLength(1);
+      expect(result.decisions).toHaveLength(1);
+      const row = result.observations[0], decision = result.decisions[0];
+      if (row.schemaVersion !== 6 || decision.schemaVersion !== 4) throw Error("R6/d4 required");
+      expect(parseFoodLexicalMaterialObservationBatch(result.observations, result.sourceContext).ok).toBe(true);
+      expect(parseFoodMultisourceMaterialObservationBatch(result.observations, result.sourceContext).ok).toBe(false);
+      expect(row.identityHints.foodName).toBe("arroz");
+      expect(row.lexicalLinks).toHaveLength(1);
+      expect(row.lexicalLinks[0].lexiconEntryId).toBe(entries[0].id);
+      const literal = row.evidence.find(item => item.evidenceId === row.lexicalLinks[0].sourceEvidenceId)!;
+      const catalogue = row.evidence.find(item => item.evidenceId === row.lexicalLinks[0].catalogEvidenceId)!;
+      expect(literal).toMatchObject({ origin: "text", value: "meu arroz",
+        anchor: { sourceRef: result.sourceContext.sources[0].sourceRef, span: { start: 7, end: 16 } } });
+      expect(row.evidence.find(item => item.field === "quantity.value")).toMatchObject({
+        origin: "text", value: 5, unit: "g", anchor: { span: { start: 0, end: 3 } },
+      });
+      expect(catalogue).toMatchObject({ origin: "catalog", verified: false, sourceId: null });
+      expect(decision.materialObservation).toEqual(row);
+      expect(decision.scalarProof).toEqual({
+        profile: "r6-lexical-source-exact", lexicalAtUtc: admitted.now.toISOString(),
+        lexiconSnapshotDigest: createHash("sha256").update(JSON.stringify(entries)).digest("hex"),
+      });
+      expect(decision.materialState).toBe("independent");
+      expect(decision.status).toBe("resolved");
+      expect(decision.identity.variantId).toBe(riceMatch.variantId);
+      expect(decision.quantity.grams).toBe(5);
+      expect(decision.nutrition.consumed?.calories).toBe(5);
+      expect(prepared.lexicon.load).toHaveBeenCalledTimes(1);
+      expect(prepared.lexicon.load).toHaveBeenCalledWith({
+        locale: "pt-BR", ownerUserId: account.user.id, revision: revisions.lexicon, now: admitted.now,
+      });
+      expect(state.knowledge.readLocal).toHaveBeenCalledTimes(1);
+      expect(state.knowledge.readLocal).toHaveBeenCalledWith(expect.objectContaining({
+        userId: account.user.id, normalizedName: "arroz", now: admitted.now,
+      }));
+      expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+      expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+      expect(prepared.transport.observedRequests()).toHaveLength(1);
+      expect(prepared.transport.observedProvisionalCalls()).toBe(0);
+      // A second transport does not re-admit the same consumed original.
+      const replay = lexicalDependencies(admitted, state, entries);
+      await expect(acquireMaterialTurn(admitted.original, account.user.id, replay.deps)).rejects.toThrow();
+      expect(replay.lexicon.load).not.toHaveBeenCalled();
+      expect(replay.transport.observedRequests()).toHaveLength(0);
+      expect(state.context.readSource).toHaveBeenCalledTimes(2);
+      expect(state.knowledge.readLocal).toHaveBeenCalledTimes(1);
+      return { status: result.status };
+    }, async request => {
+      expect((await request({ text: lexicalText }, account.token)).body.result.data.json.status).toBe("prepared");
+      expect((await request({ text: lexicalText }, account.token)).body.result.data.json.status).toBe("invalid_acquisition");
+    });
+    expect(retained).toBeDefined();
+    const expiredGrant = retained!;
+    const expired = lexicalDependencies(expiredGrant, state, [nativeLexicalEntry(expiredGrant)]);
+    await expect(acquireMaterialTurn(expiredGrant.original, account.user.id, expired.deps)).rejects.toThrow();
+    expect(expired.lexicon.load).not.toHaveBeenCalled();
+    expect(expired.transport.observedRequests()).toHaveLength(0);
+    expect(state.knowledge.readLocal).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["missing", "foreign", "expired", "revoked", "competing", "opaque_variant"] as const)(
+    "retains %s lexical source without governed quantity or external lookup", async mode => {
+      const account = await syntheticUser("lexical-" + mode), state = fixture();
+      await withNativeRoute(async grant => {
+        const admitted = state.prepare(grant);
+        const personal = nativeLexicalEntry(admitted);
+        const entries: GovernedLexiconEntry[] = mode === "missing" ? [] :
+          mode === "foreign" ? [{ ...personal, userId: account.user.id + 1000 }] :
+          mode === "expired" ? [{ ...personal, validTo: new Date(admitted.now.getTime() - 1) }] :
+          mode === "revoked" ? [{ ...personal, status: "revoked" }] :
+          mode === "competing" ? [personal, { ...personal, id: personal.id + 1, targetRef: "feijão" }] :
+          [{ ...personal, targetType: "food_variant", targetRef: String(riceMatch.variantId) }];
+        const prepared = lexicalDependencies(admitted, state, entries);
+        const result = await acquireMaterialTurn(admitted.original, account.user.id, prepared.deps);
+        expect(result.status).toBe("prepared");
+        expect(result.observations).toHaveLength(1);
+        expect(result.decisions).toHaveLength(1);
+        const row = result.observations[0], decision = result.decisions[0];
+        if (row.schemaVersion !== 6 || decision.schemaVersion !== 4) throw Error("R6/d4 required");
+        expect(row.rawInput).toBe(lexicalText);
+        expect(decision.materialObservation).toEqual(row);
+        expectLexicalHeld(decision);
+        if (mode === "competing" || mode === "opaque_variant") {
+          expect(row.alternatives).toHaveLength(mode === "competing" ? 2 : 1);
+          expect(row.alternatives.every(item => item.evidenceIds.length > 0)).toBe(true);
+          if (mode === "opaque_variant") expect(row.alternatives[0].identityHints.variant).toBe(String(riceMatch.variantId));
+        } else {
+          expect(row.lexicalLinks).toEqual([]);
+        }
+        expect(prepared.transport.observedRequests()).toHaveLength(1);
+        expect(prepared.transport.observedProvisionalCalls()).toBe(0);
+        expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+        expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+        expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+        return { status: result.status };
+      }, async request => {
+        expect((await request({ text: lexicalText }, account.token)).body.result.data.json.status).toBe("prepared");
+      });
+    }
+  );
+
+  it.each(["empty", "wrong", "malformed", "wrong_target", "unavailable", "bare_spoon"] as const)(
+    "keeps %s failure distinct and never fabricates a lexical proposal", async mode => {
+      const account = await syntheticUser("lexical-" + mode), state = fixture();
+      if (mode === "wrong_target") vi.mocked(state.knowledge.readLocal).mockResolvedValue({
+        ...riceMatch, variantId: 999, variantName: "Arroz (integral)",
+      });
+      const raw = mode === "bare_spoon" ? "uma colher de arroz" : lexicalText;
+      await withNativeRoute(async grant => {
+        const admitted = state.prepare(grant);
+        const prepared = lexicalDependencies(admitted, state, [nativeLexicalEntry(admitted)],
+          mode === "empty" || mode === "wrong" || mode === "malformed" ? mode : "exact");
+        if (mode === "unavailable") prepared.lexicon.load.mockRejectedValue(new Error("synthetic unavailable"));
+        const result = await acquireMaterialTurn(admitted.original, account.user.id, prepared.deps);
+        expect(result.sourceContext.sources[0].rawText).toBe(raw);
+        if (mode === "wrong_target") {
+          expect(result.status).toBe("prepared");
+          expect(result.decisions).toHaveLength(1);
+          const decision = result.decisions[0];
+          if (decision.schemaVersion !== 4) throw Error("R6/d4 required");
+          expectLexicalHeld(decision);
+          expect(state.knowledge.readLocal).toHaveBeenCalledTimes(1);
+        } else {
+          expect(result.status).toBe(mode === "empty" ? "empty_acquisition" : mode === "wrong" ? "source_conflict" :
+            mode === "malformed" ? "provider_unavailable" : mode === "unavailable" ? "source_unavailable" : "quantity_clarification");
+          expect(result.decisions).toEqual([]);
+          expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+        }
+        const reached = mode === "empty" || mode === "wrong" || mode === "malformed" || mode === "wrong_target";
+        expect(result.observations).toHaveLength(1);
+        expect(result.observations[0].schemaVersion).toBe(reached ? 6 : 5);
+        if (reached) expect(parseFoodLexicalMaterialObservationBatch(result.observations, result.sourceContext).ok).toBe(true);
+        expect(prepared.transport.observedRequests()).toHaveLength(reached ? 1 : 0);
+        expect(prepared.transport.observedProvisionalCalls()).toBe(0);
+        expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+        return { status: result.status };
+      }, async request => {
+        expect((await request({ text: raw }, account.token)).status).toBe(200);
+      });
+    }
+  );
+
+  it("rejects foreign or unmarked original authority, a provisional callback and native media before downstream access", async () => {
+    const account = await syntheticUser("lexical-scope"), state = fixture(), audioState = fixture(), mixedState = fixture();
+    const { input: image } = await imageFixture();
+    let sequence = 0;
+    await withNativeRoute(async grant => {
+      const index = sequence++;
+      if (index > 0) {
+        const target = index === 1 ? audioState : mixedState;
+        const admitted = index === 1 ? target.prepareAudio(grant) : target.prepareMixed(grant);
+        const prepared = lexicalDependencies(admitted, target, []);
+        await expect(acquireMaterialTurn(admitted.original, account.user.id, prepared.deps)).rejects.toThrow();
+        expect(prepared.lexicon.load).not.toHaveBeenCalled();
+        expect(prepared.transport.observedRequests()).toHaveLength(0);
+        expect(prepared.transport.observedAudioRequests()).toHaveLength(0);
+        target.noAcquisition();
+        return { status: "refused" };
+      }
+      const admitted = state.prepare(grant);
+      const entries = [nativeLexicalEntry(admitted)];
+      const foreign = lexicalDependencies(admitted, state, entries);
+      await expect(acquireMaterialTurn(admitted.original, account.user.id + 1000, foreign.deps)).rejects.toThrow();
+      const wrapped = lexicalDependencies(admitted, state, entries);
+      await expect(acquireMaterialTurn(admitted.original, account.user.id, {
+        ...wrapped.deps, sourceReader: { readOriginalTurn: (scope: Parameters<AdmittedMaterialTurn["sourceReader"]["readOriginalTurn"]>[0]) => admitted.sourceReader.readOriginalTurn(scope) },
+      })).rejects.toThrow();
+      const invalidPolicy = lexicalDependencies(admitted, state, entries);
+      await expect(Reflect.apply(acquireMaterialTurn, null, [admitted.original, account.user.id,
+        { ...invalidPolicy.deps, skipCommercialNutritionSearch: false }])).rejects.toThrow();
+      await expect(Reflect.apply(acquireMaterialTurn, null, [admitted.original, account.user.id,
+        { ...invalidPolicy.deps, materialContractVersion: null }])).rejects.toThrow();
+      const provisional = lexicalDependencies(admitted, state, entries, "exact", true);
+      await expect(acquireMaterialTurn(admitted.original, account.user.id, provisional.deps)).rejects.toThrow();
+      for (const value of [foreign, wrapped, invalidPolicy, provisional]) {
+        expect(value.lexicon.load).not.toHaveBeenCalled();
+        expect(value.transport.observedRequests()).toHaveLength(0);
+        expect(value.transport.observedProvisionalCalls()).toBe(0);
+      }
+      state.noAcquisition();
+      return { status: "refused" };
+    }, async request => {
+      expect((await request({ text: lexicalText }, account.token)).body.result.data.json.status).toBe("refused");
+      expect((await request({ audio }, account.token)).body.result.data.json.status).toBe("refused");
+      expect((await request({ text: lexicalText, image }, account.token)).body.result.data.json.status).toBe("refused");
+    });
+  });
+});
 
 describe("inactive native Web inline audio through authenticated boundary and R5", () => {
   it("binds admitted exact bytes to real transcription capability and the same material result as text", async () => {
