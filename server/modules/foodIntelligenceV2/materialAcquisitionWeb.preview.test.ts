@@ -1951,6 +1951,105 @@ describe("inactive native Web caption and full multisource turns", () => {
     expect(state.transports[0].observedProvisionalCalls()).toBe(0);
   });
 
+  // H04 independently authored contrast: identical admitted caption/image/audio
+  // and synthetic vision report policy; only derived transcript meaning changes.
+  it.each([
+    { transcript: "uma colher de aveia", ambiguous: true },
+    { transcript: "25 g de aveia", ambiguous: false },
+  ])("native full mixed turn: spoon ambiguity controls vision admission ($transcript)", async ({ transcript, ambiguous }) => {
+    const account = await syntheticUser("mixed-spoon-" + ambiguous), state = fixture();
+    const { input } = await imageFixture();
+    const caption = "100 g de manga";
+    expect(caption.slice(0, 5)).toBe("100 g");
+    expect(caption.slice(9, 14)).toBe("manga");
+    expect(transcript.slice(0, ambiguous ? 10 : 4)).toBe(ambiguous ? "uma colher" : "25 g");
+    expect(transcript.slice(ambiguous ? 14 : 8, ambiguous ? 19 : 13)).toBe("aveia");
+    await withNativeRoute(async grant => {
+      const admitted = state.prepareMixed(grant);
+      expect(admitted.original.text).toBe(caption);
+      expect(admitted.original.audio?.inline).toEqual(audio);
+      expect(admitted.original.image?.inline).toEqual(input);
+      expect(admitted.original.operation.mealOperation).toBeNull();
+      const result = await acquireMaterialTurn(admitted.original, account.user.id,
+        state.mixedDependencies(admitted, mixedReport(admitted, caption, transcript), transcript));
+      expect(result.transcription).toMatchObject({ status: "transcribed", attempted: true,
+        originalSha256: digestOriginalMaterialTurn(admitted.original),
+        transcriptSha256: createHash("sha256").update(transcript).digest("hex") });
+      expect(result.imagePreparation).toMatchObject({ status: "normalized",
+        originalSha256: digestOriginalMaterialTurn(admitted.original) });
+      expect(result.status).toBe(ambiguous ? "quantity_clarification" : "prepared");
+      expect(result.acquisition).toEqual(ambiguous ? { capability: null, attempted: false } :
+        { capability: "MEAL_VISION", attempted: true });
+      const sources = result.sourceContext.sources;
+      expect(sources.map(s => [s.origin, s.rawText, s.status])).toEqual([
+        ["text", caption, "available"], ["transcription", transcript, "available"],
+        ["vision", null, ambiguous ? "unavailable" : "available"],
+      ]);
+      expect(new Set(sources.map(s => s.sourceRef)).size).toBe(3);
+      expect(result.sourceContext.associations).toEqual([]);
+      expect(result.sourceContext.independence).toEqual([]);
+      expect(result.observations).toHaveLength(3);
+      const [captionRow, audioRow, imageRow] = result.observations;
+      const anchor = (index: number, start: number, end: number) =>
+        ({ sourceRef: sources[index].sourceRef, span: { start, end }, region: null });
+      expect(captionRow.surfaceSpan).toEqual(anchor(0, 0, 14));
+      expect(captionRow.quantityHints).toMatchObject({ value: 100, unit: "g" });
+      expect(captionRow.evidence).toContainEqual(expect.objectContaining({
+        field: "quantity.value", origin: "text", value: 100, unit: "g", verified: false,
+        anchor: anchor(0, 0, 5) }));
+      expect(captionRow.evidence).toContainEqual(expect.objectContaining({
+        field: "identity.foodName", origin: "text", value: "manga", verified: false,
+        anchor: anchor(0, 9, 14) }));
+      expect(audioRow.rawInput).toBe(transcript);
+      expect(audioRow.surfaceSpan).toEqual(anchor(1, 0, ambiguous ? 19 : 13));
+      expect(audioRow.associationId).toBeNull();
+      if (ambiguous) {
+        // Canonical R4 may retain the bare spoon or an explicitly withheld row.
+        // Neither case licenses a physical measure, sibling scope or nutrition.
+        const q = audioRow.quantityHints;
+        if (q.value === null) {
+          expect(q.unit).toBeNull();
+          expect(audioRow.unresolvedReason).toBe("unknown_surface");
+        } else {
+          expect(q.value).toBe(1);
+          expect(isUnqualifiedSpoonUnit(q.unit)).toBe(true);
+        }
+        expect(result.decisions).toEqual([]);
+        expect(imageRow.surfaceSpan).toEqual({ sourceRef: sources[2].sourceRef, span: null, region: null });
+        expect(imageRow).toMatchObject({ identityHints: { foodName: null },
+          quantityHints: { value: null, unit: null }, materialClaims: [], evidence: [] });
+      } else {
+        expect(audioRow.quantityHints).toMatchObject({ value: 25, unit: "g" });
+        expect(audioRow.evidence).toContainEqual(expect.objectContaining({
+          field: "quantity.value", origin: "transcription", value: 25, unit: "g", verified: false,
+          anchor: anchor(1, 0, 4) }));
+        expect(audioRow.evidence).toContainEqual(expect.objectContaining({
+          field: "identity.foodName", origin: "transcription", value: "aveia", verified: false,
+          anchor: anchor(1, 8, 13) }));
+        expect(imageRow.surfaceSpan).toEqual({ sourceRef: sources[2].sourceRef, span: null, region: imageRegion });
+        expect(imageRow.quantityHints).toMatchObject({ value: null, unit: null });
+        expect(result.decisions).toHaveLength(3);
+        expect(result.decisions.flatMap(d => d.observationIds).sort())
+          .toEqual(result.observations.map(row => row.observationId).sort());
+        for (const decision of result.decisions) expect(decision).toMatchObject({
+          materialState: "held", nutrition: { consumed: null }, quantity: { grams: null } });
+      }
+      expect(parseFoodMultisourceMaterialObservationBatch(result.observations, result.sourceContext).ok).toBe(true);
+      return { status: result.status };
+    }, async request => {
+      const response = await request({ text: caption, image: input, audio }, account.token);
+      expect(response.status).toBe(200);
+      expect(response.body.result.data.json).toEqual({ status: ambiguous ? "quantity_clarification" : "prepared" });
+    });
+    expect(state.transports).toHaveLength(1);
+    expect(state.transports[0].observedAudioRequests()).toHaveLength(1);
+    expect(state.transports[0].observedRequests()).toHaveLength(ambiguous ? 0 : 1);
+    expect(state.transports[0].observedProvisionalCalls()).toBe(0);
+    expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+    expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+    expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+  });
+
   it("native caption preserves the incompatible S2 sibling and withheld constituent without validating the R5 batch", async () => {
     const account = await syntheticUser("caption-s2-hold"), state = fixture();
     const { input } = await imageFixture(), expected = pairs[0], raw = expected.positive;
