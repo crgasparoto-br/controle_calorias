@@ -2,6 +2,8 @@
 
 **Escopo:** inventário, não parecer original, experimento novo ou aceite. A [issue #1341][issue] distingue a reprodução dos casos rastreáveis da [PR #1339][pr1339] do estudo prospectivo reservado. Passar um diagnóstico não substitui nenhuma das duas obrigações.
 
+> **Revisão 31/12/2026 (após integração auditada da ADR `2026-12-31-revisao-1341-aceite-proporcional-1`):** este inventário permanece intacto como registro histórico. Regressões materiais rastreáveis na fronteira LCL e prova prospectiva independente ficam na #1341; os seis controles H01–H06 completos são responsabilidade de #1308 e condição de conclusão D1, com as fronteiras e controles originais. Não constitui aprovação retroativa, não autoriza abrir reserva e F34 permanece incompleto. A disposição histórica abaixo não substitui o procedimento vigente de §20.
+
 ## Controles H01–H06 do F34
 
 A coluna V1 registra as reproduções já documentadas no baseline `2e2660f8067dd2aaa5342baf8843a735e6e0f316` e HEAD histórico `13edeb594131f18c231b6c8a118d1a1995386c73`. A fonte é o blob `a379dbb81fd3f2ed40490e7c1cd9db424719f7e9` do teste histórico. A coluna V2 não presume equivalência de contrato; as sondagens documentadas usaram `3027bda2cd5e22f008d0a7d27242f204f5ade444`.
