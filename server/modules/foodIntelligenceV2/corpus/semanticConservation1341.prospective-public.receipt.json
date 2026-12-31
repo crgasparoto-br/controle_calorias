@@ -1,0 +1,6 @@
+{
+  "purpose": "PUBLIC_REFERENCE_FROZEN_BEFORE_CI",
+  "candidate": "98de63b8295ed6cf02dcce48c64378eb31d056a6",
+  "referenceSha256": "3730851a25ff2189e912c7c3d43956a4cef25de8d5f9aded9c92310dd242e385",
+  "authorReferenceUrl": "https://github.com/crgasparoto-br/controle_calorias/blob/1b57e8f333436edd3a348c621f922acbcfa813fc/server/modules/foodIntelligenceV2/corpus/semanticConservation1341.prospective-public.reference.json"
+}
