@@ -692,6 +692,57 @@ describe("prévia inativa de alerta consolidado de capacidade", () => {
     });
   });
 
+  const zeroSnapshot = {
+    ...fullSnapshot,
+    cases: fullSnapshot.cases.map(row => ({ ...row, minutes: 0 })),
+  };
+  const spentOverBudget = {
+    ...input, cases: rankedOnly, spentMinutesThisWeek: minute(61),
+  };
+
+  it.each([null, 0])("gasto já excedido e demanda %s não contradizem uma fila que cabe", demand => {
+    const request = {
+      ...spentOverBudget, outstandingDemandMinutes: demand === null ? null : minute(demand),
+    };
+    const before = JSON.stringify(request);
+    const estimated = projectEstimatedReviewPrefix(request, zeroSnapshot);
+    expect(estimated.fitting.map(({id, deadlineDate}) => ({id, deadlineDate}))).toEqual([
+      {id:1, deadlineDate:"2026-03-11"}, {id:2, deadlineDate:"2026-03-12"},
+      {id:3, deadlineDate:"2026-03-16"}, {id:4, deadlineDate:null},
+    ]);
+    expect(estimated.outside).toEqual([]);
+    expect(estimated.unknown).toEqual([]);
+    expect(projectCapacityAlertPreview(request, zeroSnapshot)).toMatchObject({
+      status:"overload_preview", basis:"aggregate_only",
+      capacity:{remainingMinutes:0, exceedsCapacity:true},
+      cases:[], unattributedRankedIds:[], pendingAssessmentIds:[], pendingAssessmentCount:0,
+    });
+    expect(JSON.stringify(request)).toBe(before);
+  });
+
+  it("distingue demanda incompatível e igualdade ao orçamento com a mesma fila", () => {
+    const demand = { ...spentOverBudget, outstandingDemandMinutes: minute(1) };
+    expect(projectCapacityAlertPreview(demand, zeroSnapshot)).toMatchObject({
+      status:"inconsistent", capacity:{remainingMinutes:0, exceedsCapacity:true},
+      evidence:{aggregate:"overloaded", ordered:"fits", caseIds:[1,2,3,4]},
+    });
+    // With genuinely outstanding work, preserve ordered attribution even
+    // when the entire weekly allowance has already been consumed.
+    const positiveSnapshot = {...zeroSnapshot, cases:zeroSnapshot.cases.map(row =>
+      row.id === 1 ? {...row, minutes:1} : row)};
+    expect(projectCapacityAlertPreview(demand, positiveSnapshot)).toMatchObject({
+      status:"overload_preview", basis:"ordered_estimates", cases:[
+        {id:1,deadlineDate:"2026-03-11"},{id:2,deadlineDate:"2026-03-12"},
+        {id:3,deadlineDate:"2026-03-16"},{id:4,deadlineDate:null},
+      ],
+    });
+    expect(projectCapacityAlertPreview({
+      ...spentOverBudget, spentMinutesThisWeek: minute(60), outstandingDemandMinutes:minute(0),
+    },zeroSnapshot)).toMatchObject({
+      status:"not_overloaded", capacity:{remainingMinutes:0, exceedsCapacity:false},
+    });
+  });
+
   it("não infere conflito inverso se a fila, a estimativa ou o vínculo ainda são incompletos", () => {
     const aggregate = { ...input, outstandingDemandMinutes: minute(2) };
     for (const [queue, snapshot] of [
@@ -733,6 +784,31 @@ describe("prévia inativa de alerta consolidado de capacidade", () => {
         ...snapshot, spentMinutesThisWeek: {...bind(59), asOfMs: asOfMs + offset},
       }, byCase)).toMatchObject({
         status: "unknown", capacity: {remainingMinutes: null, exceedsCapacity: null},
+      });
+    });
+
+    it("mantém excedente do gasto sem inventar conflito com a fila vinculada", () => {
+      const spent = {...snapshot, caseSnapshot:{...caseSnapshot, cases:rankedOnly},
+        spentMinutesThisWeek:bind(61)};
+      const zero = {...zeroSnapshot, snapshotId};
+      // Unbound demand is unknown, not evidence of a conflict.
+      for (const demand of [null, bind(0), {...bind(1),snapshotId:"different-revision"}]) {
+        expect(projectCapacityAlertPreviewForSnapshot({
+          ...spent, outstandingDemandMinutes:demand,
+        },zero)).toMatchObject({
+          status:"overload_preview", basis:"aggregate_only", capacity:{remainingMinutes:0,exceedsCapacity:true},
+          cases:[], unattributedRankedIds:[], pendingAssessmentIds:[], pendingAssessmentCount:0,
+        });
+      }
+      expect(projectCapacityAlertPreviewForSnapshot({
+        ...spent, outstandingDemandMinutes:bind(1),
+      },zero)).toMatchObject({
+        status:"inconsistent", evidence:{aggregate:"overloaded",ordered:"fits",caseIds:[1,2,3,4]},
+      });
+      expect(projectCapacityAlertPreviewForSnapshot({
+        ...spent, spentMinutesThisWeek:bind(60), outstandingDemandMinutes:bind(0),
+      },zero)).toMatchObject({
+        status:"not_overloaded", capacity:{remainingMinutes:0,exceedsCapacity:false},
       });
     });
 
