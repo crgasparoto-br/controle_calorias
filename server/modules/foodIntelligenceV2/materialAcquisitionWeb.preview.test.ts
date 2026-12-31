@@ -589,13 +589,17 @@ function nativeLexicalEntry(admitted: AdmittedMaterialTurn,
   };
 }
 function lexicalDependencies(admitted: AdmittedMaterialTurn, state: ReturnType<typeof fixture>,
-  entries: readonly GovernedLexiconEntry[], report: "exact" | "empty" | "wrong" | "malformed" = "exact", provisionalMiss = false) {
+  entries: readonly GovernedLexiconEntry[], report: "exact" | "empty" | "wrong" | "malformed" = "exact", provisionalMiss = false,
+  transcript?: string, enableTranscription = true) {
   const sourceRef = "acq:" + createHash("sha256").update(JSON.stringify([
-    admitted.authenticatedOwnerUserId, admitted.original.operation.traceId, "text",
+    admitted.authenticatedOwnerUserId, admitted.original.operation.traceId,
+    admitted.original.audio ? `transcript:${admitted.original.audio.sourceRef}` : "text",
   ])).digest("hex");
-  const raw = admitted.original.text ?? lexicalText;
+  const raw = admitted.original.text ?? transcript ?? lexicalText;
   const transport = createMaterialSyntheticTransport({
-    selectors: { AI_MEAL_TEXT_PROVIDER: "openai", AI_MEAL_TEXT_MODEL: "gpt-4.1-mini" },
+    selectors: { AI_MEAL_TEXT_PROVIDER: "openai", AI_MEAL_TEXT_MODEL: "gpt-4.1-mini",
+      AI_TRANSCRIPTION_PROVIDER: "openai", AI_TRANSCRIPTION_MODEL: "whisper-1" },
+    ...(transcript !== undefined ? { transcripts: [transcript], enableTranscription } : {}),
     provisionalMiss,
     reports: [JSON.stringify(report === "malformed" ? {} : report === "empty" ? empty : {
       ...empty, textualOccurrences: [{ sourceRef, span: { start: 0,
@@ -794,7 +798,7 @@ describe("inactive R6 opt-in through the existing authenticated native Web text 
     }
   );
 
-  it("rejects foreign or unmarked original authority, a provisional callback and native media before downstream access", async () => {
+  it("rejects foreign or unmarked original authority, a provisional callback and mixed media before downstream access", async () => {
     const account = await syntheticUser("lexical-scope"), state = fixture(), audioState = fixture(), mixedState = fixture();
     const { input: image } = await imageFixture();
     let sequence = 0;
@@ -803,8 +807,13 @@ describe("inactive R6 opt-in through the existing authenticated native Web text 
       if (index > 0) {
         const target = index === 1 ? audioState : mixedState;
         const admitted = index === 1 ? target.prepareAudio(grant) : target.prepareMixed(grant);
-        const prepared = lexicalDependencies(admitted, target, []);
-        await expect(acquireMaterialTurn(admitted.original, account.user.id, prepared.deps)).rejects.toThrow();
+        const prepared = lexicalDependencies(admitted, target, [], "exact", false, lexicalText);
+        // Standalone audio is now enabled only with its exact native binding;
+        // an unmarked reader cannot gain authority from the same bytes.
+        const deps = index === 1 ? {
+          ...prepared.deps, sourceReader: { readOriginalTurn: admitted.sourceReader.readOriginalTurn },
+        } : prepared.deps;
+        await expect(acquireMaterialTurn(admitted.original, account.user.id, deps)).rejects.toThrow();
         expect(prepared.lexicon.load).not.toHaveBeenCalled();
         expect(prepared.transport.observedRequests()).toHaveLength(0);
         expect(prepared.transport.observedAudioRequests()).toHaveLength(0);
@@ -839,6 +848,199 @@ describe("inactive R6 opt-in through the existing authenticated native Web text 
       expect((await request({ text: lexicalText, image }, account.token)).body.result.data.json.status).toBe("refused");
     });
   });
+});
+
+describe("inactive native Web inline audio through authenticated boundary and R6", () => {
+  it("proves the same lexical term and physical measure through native transcription and written text", async () => {
+    const account = await syntheticUser("lexical-audio-positive"), state = fixture(), textState = fixture(), legacy = fixture();
+    for (const current of [state, textState, legacy]) vi.mocked(current.knowledge.readLocal).mockResolvedValue(riceMatch);
+    let sequence = 0;
+    const outcomes: { variantId: number | null; grams: number | null; calories: number | undefined }[] = [];
+    await withNativeRoute(async grant => {
+      const index = sequence++;
+      const current = index === 0 ? state : index === 1 ? textState : legacy;
+      const admitted = index === 1 ? current.prepare(grant) : current.prepareAudio(grant);
+      const entries = [nativeLexicalEntry(admitted)];
+      const prepared = lexicalDependencies(admitted, current, entries, "exact", false, index === 1 ? undefined : lexicalText);
+      const originalSha256 = digestOriginalMaterialTurn(admitted.original);
+      if (current === legacy) {
+        const { materialContractVersion: _profile, ...r5Deps } = prepared.deps;
+        const result = await acquireMaterialTurn(admitted.original, account.user.id, r5Deps);
+        expect(result.status).toBe("invalid_acquisition");
+        expect(result.observations).toHaveLength(1);
+        expect(result.observations[0].schemaVersion).toBe(5);
+        expect(result.observations[0].evidence.some(item => item.origin === "catalog")).toBe(true);
+        expect(result.decisions).toEqual([]);
+        expect(prepared.transport.observedAudioRequests()).toHaveLength(1);
+        expect(prepared.transport.observedRequests()).toHaveLength(1);
+        expect(current.knowledge.readLocal).not.toHaveBeenCalled();
+        return { status: result.status };
+      }
+      const result = await acquireMaterialTurn(admitted.original, account.user.id, prepared.deps);
+      const origin = index === 1 ? "text" : "transcription";
+      expect(result.status).toBe("prepared");
+      expect(result.acquisition).toEqual({ capability: "MEAL_TEXT", attempted: true });
+      expect(result.envelope.ownerUserId).toBe(account.user.id);
+      expect(result.envelope.traceId).toBe(admitted.original.operation.traceId);
+      expect(result.sourceContext.sources).toHaveLength(1);
+      const source = result.sourceContext.sources[0];
+      expect(source).toMatchObject({ origin, rawText: lexicalText, status: "available" });
+      expect(source).not.toHaveProperty("transcriptionConfidence");
+      expect(result.observations).toHaveLength(1);
+      expect(result.decisions).toHaveLength(1);
+      const row = result.observations[0], decision = result.decisions[0];
+      if (row.schemaVersion !== 6 || decision.schemaVersion !== 4) throw Error("R6/d4 required");
+      expect(parseFoodLexicalMaterialObservationBatch(result.observations, result.sourceContext).ok).toBe(true);
+      expect(row).toMatchObject({ rawInput: lexicalText, modality: index === 1 ? "text" : "audio_transcript",
+        identityHints: { foodName: "arroz" }, quantityHints: { value: 5, unit: "g" } });
+      expect(row.lexicalLinks).toHaveLength(1);
+      expect(row.lexicalLinks[0].lexiconEntryId).toBe(entries[0].id);
+      expect(row.evidence.find(item => item.evidenceId === row.lexicalLinks[0].sourceEvidenceId)).toMatchObject({
+        origin, value: "meu arroz", confidence: null,
+        anchor: { sourceRef: source.sourceRef, span: { start: 7, end: 16 } },
+      });
+      expect(row.evidence.find(item => item.field === "quantity.value")).toMatchObject({
+        origin, value: 5, unit: "g", confidence: null,
+        anchor: { sourceRef: source.sourceRef, span: { start: 0, end: 3 } },
+      });
+      expect(row.evidence.find(item => item.evidenceId === row.lexicalLinks[0].catalogEvidenceId)).toMatchObject({
+        origin: "catalog", verified: false, sourceId: null,
+      });
+      expect(decision.materialObservation).toEqual(row);
+      expect(decision.scalarProof).toEqual({ profile: "r6-lexical-source-exact", lexicalAtUtc: admitted.now.toISOString(),
+        lexiconSnapshotDigest: createHash("sha256").update(JSON.stringify(entries)).digest("hex") });
+      expect(decision).toMatchObject({ materialState: "independent", status: "resolved",
+        identity: { variantId: riceMatch.variantId }, quantity: { grams: 5 }, nutrition: { consumed: { calories: 5 } } });
+      outcomes.push({ variantId: decision.identity.variantId, grams: decision.quantity.grams,
+        calories: decision.nutrition.consumed?.calories });
+      expect(prepared.lexicon.load).toHaveBeenCalledTimes(1);
+      expect(prepared.lexicon.load).toHaveBeenCalledWith({
+        locale: "pt-BR", ownerUserId: account.user.id, revision: revisions.lexicon, now: admitted.now,
+      });
+      expect(current.knowledge.readLocal).toHaveBeenCalledTimes(1);
+      expect(current.knowledge.readLocal).toHaveBeenCalledWith(expect.objectContaining({
+        userId: account.user.id, normalizedName: "arroz", now: admitted.now,
+      }));
+      expect(current.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+      expect(current.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+      expect(prepared.transport.observedProvisionalCalls()).toBe(0);
+      expect(prepared.transport.observedRequests()).toHaveLength(1);
+      if (index === 0) {
+        expect(result.transcription).toEqual({ originalSha256, bytesSha256: audioDigest, mimeType: audio.mimeType,
+          sourceRef: source.sourceRef, attempted: true, status: "transcribed",
+          transcriptSha256: createHash("sha256").update(lexicalText).digest("hex") });
+        expect(prepared.transport.observedAudioRequests()).toEqual([{ provider: "openai", model: "whisper-1",
+          mimeType: audio.mimeType, size: wav.length, sha256: audioDigest }]);
+        const request = prepared.transport.observedRequests()[0].request;
+        const content = (request.input as { content: { type: string; text: string }[] }[])[0].content;
+        expect(JSON.parse(content[0].text).sources).toEqual([{ sourceRef: source.sourceRef, origin,
+          status: "available", rawText: lexicalText }]);
+        expect(content[0].text).not.toContain(audio.base64);
+        const replay = lexicalDependencies(admitted, current, entries, "exact", false, lexicalText);
+        await expect(acquireMaterialTurn(admitted.original, account.user.id, replay.deps)).rejects.toThrow();
+        expect(replay.lexicon.load).not.toHaveBeenCalled();
+        expect(replay.transport.observedAudioRequests()).toHaveLength(0);
+        expect(replay.transport.observedRequests()).toHaveLength(0);
+        expect(current.knowledge.readLocal).toHaveBeenCalledTimes(1);
+      } else {
+        expect(result).not.toHaveProperty("transcription");
+        expect(prepared.transport.observedAudioRequests()).toHaveLength(0);
+      }
+      return { status: result.status };
+    }, async request => {
+      for (const [input, expected] of [[{ audio }, "prepared"], [{ text: lexicalText }, "prepared"],
+        [{ audio }, "invalid_acquisition"]] as const) {
+        const response = await request(input, account.token);
+        expect(response.status).toBe(200);
+        expect(response.body.result.data.json.status).toBe(expected);
+      }
+    });
+    // Independent reference for this synthetic literal; no recognition claim.
+    expect(outcomes).toEqual([{ variantId: 202, grams: 5, calories: 5 }, { variantId: 202, grams: 5, calories: 5 }]);
+  });
+
+  it.each(["empty", "disabled", "foreign", "expired", "revoked", "competing"] as const)(
+    "conserves %s audio disposition without an unsupported lexical proposal", async mode => {
+      const account = await syntheticUser("lexical-audio-" + mode), state = fixture();
+      await withNativeRoute(async grant => {
+        const admitted = state.prepareAudio(grant);
+        const own = nativeLexicalEntry(admitted);
+        const entries: GovernedLexiconEntry[] = mode === "foreign" ? [{ ...own, userId: account.user.id + 1000 }] :
+          mode === "expired" ? [{ ...own, validTo: new Date(admitted.now.getTime() - 1) }] :
+          mode === "revoked" ? [{ ...own, status: "revoked" }] :
+          mode === "competing" ? [own, { ...own, id: own.id + 1, targetRef: "feijão" }] : [own];
+        const prepared = lexicalDependencies(admitted, state, entries, "exact", false,
+          mode === "empty" ? "" : lexicalText, mode !== "disabled");
+        const result = await acquireMaterialTurn(admitted.original, account.user.id, prepared.deps);
+        expect(result.sourceContext.sources).toHaveLength(1);
+        expect(result.observations).toHaveLength(1);
+        if (mode === "empty" || mode === "disabled") {
+          expect(result.status).toBe("source_unavailable");
+          expect(result.transcription).toMatchObject({ status: "unavailable", attempted: mode === "empty", transcriptSha256: null });
+          expect(result.sourceContext.sources[0]).toMatchObject({ origin: "transcription", status: "unavailable", rawText: null });
+          expect(result.observations[0].schemaVersion).toBe(5);
+          expect(result.observations[0].identityHints.foodName).toBeNull();
+          expect(result.decisions).toEqual([]);
+          expect(result.acquisition).toEqual({ capability: null, attempted: false });
+          expect(prepared.lexicon.load).not.toHaveBeenCalled();
+          expect(prepared.transport.observedRequests()).toHaveLength(0);
+        } else {
+          expect(result.status).toBe("prepared");
+          expect(result.transcription?.status).toBe("transcribed");
+          expect(result.sourceContext.sources[0]).toMatchObject({ origin: "transcription", status: "available", rawText: lexicalText });
+          expect(result.observations[0].rawInput).toBe(lexicalText);
+          expect(result.decisions).toHaveLength(1);
+          const row = result.observations[0], decision = result.decisions[0];
+          if (row.schemaVersion !== 6 || decision.schemaVersion !== 4) throw Error("R6/d4 required");
+          expect(parseFoodLexicalMaterialObservationBatch(result.observations, result.sourceContext).ok).toBe(true);
+          expect(decision.materialObservation).toEqual(row);
+          expectLexicalHeld(decision);
+          if (mode === "competing") {
+            expect(row.alternatives).toHaveLength(2);
+            expect(row.alternatives.every(item => item.evidenceIds.length > 0)).toBe(true);
+          } else expect(row.lexicalLinks).toEqual([]);
+          expect(prepared.transport.observedRequests()).toHaveLength(1);
+        }
+        expect(prepared.transport.observedAudioRequests()).toHaveLength(mode === "disabled" ? 0 : 1);
+        expect(prepared.transport.observedProvisionalCalls()).toBe(0);
+        expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+        expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+        expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+        return { status: result.status };
+      }, async request => {
+        const response = await request({ audio }, account.token);
+        expect(response.status).toBe(200);
+        expect(response.body.result.data.json.status).toBe(mode === "empty" || mode === "disabled" ? "source_unavailable" : "prepared");
+      });
+    }
+  );
+
+  it.each(["bytes", "caller-transcript", "other-owner", "callback"] as const)(
+    "rejects %s audio authority before any downstream access", async mode => {
+      const account = await syntheticUser("lexical-audio-bind-" + mode), state = fixture();
+      await withNativeRoute(async grant => {
+        const admitted = state.prepareAudio(grant);
+        const original = structuredClone(admitted.original);
+        if (!original.audio?.inline) throw Error("missing original audio");
+        if (mode === "bytes") original.audio.inline.base64 = Buffer.from("other bytes").toString("base64");
+        if (mode === "caller-transcript") original.audio.transcript = lexicalText;
+        const prepared = lexicalDependencies(admitted, state, [nativeLexicalEntry(admitted)],
+          "exact", mode === "callback", lexicalText);
+        await expect(acquireMaterialTurn(original, mode === "other-owner" ? account.user.id + 1000 : account.user.id,
+          prepared.deps)).rejects.toThrow();
+        expect(prepared.lexicon.load).not.toHaveBeenCalled();
+        expect(prepared.transport.observedAudioRequests()).toHaveLength(0);
+        expect(prepared.transport.observedRequests()).toHaveLength(0);
+        expect(prepared.transport.observedProvisionalCalls()).toBe(0);
+        state.noAcquisition();
+        return { status: "refused" };
+      }, async request => {
+        const response = await request({ audio }, account.token);
+        expect(response.status).toBe(200);
+        expect(response.body.result.data.json.status).toBe("refused");
+      });
+    }
+  );
 });
 
 describe("inactive native Web inline audio through authenticated boundary and R5", () => {
