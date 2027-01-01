@@ -56,6 +56,39 @@ class SearchRegion extends React.Component<SearchRegionProps, Record<string, nev
   }
 }
 
+type RecentRegionProps = Readonly<{
+  id: string;
+  hidden: boolean;
+  restoreFocus(): void;
+  children: React.ReactNode;
+}>;
+
+// Background publication can remove the focused control before a layout
+// effect sees it. Capture only a descendant of the still-visible region.
+class RecentRegion extends React.Component<RecentRegionProps, Record<string, never>, Element | null> {
+  private readonly section = React.createRef<HTMLElement>();
+
+  getSnapshotBeforeUpdate(previous: RecentRegionProps): Element | null {
+    if (previous.hidden || this.props.hidden) return null;
+    const section = this.section.current;
+    const active = section?.ownerDocument.activeElement;
+    return section && active && active !== section && section.contains(active) ? active : null;
+  }
+
+  componentDidUpdate(_previous: RecentRegionProps, _state: Record<string, never>, former: Element | null) {
+    const section = this.section.current;
+    if (!former || !section || !section.isConnected || this.props.hidden || section.contains(former)) return;
+    const document = section.ownerDocument;
+    const active = document.activeElement;
+    if (active === document.body || active === document.documentElement) this.props.restoreFocus();
+  }
+
+  render() {
+    const { id, hidden, children } = this.props;
+    return <section ref={this.section} id={id} aria-labelledby={`${id}-title`} hidden={hidden}>{children}</section>;
+  }
+}
+
 /** Isolated preview, not mounted by FoodsPage. No transport, selection of a
  * food entity, or write effect: navigation moves only the literal into Search. */
 export function RecentDiarySearchHandoffPreview({ port }: Readonly<{ port: Port }>) {
@@ -134,7 +167,8 @@ export function RecentDiarySearchHandoffPreview({ port }: Readonly<{ port: Port 
         <button type="button" aria-controls={searchId} aria-pressed={current.panel === "search"}
           onClick={() => navigate("search")}>Busca</button>
       </div>
-      <section id={recentId} aria-labelledby={`${recentId}-title`} hidden={current.panel !== "recent"}>
+      <RecentRegion id={recentId} hidden={current.panel !== "recent"}
+        restoreFocus={() => recentTitle.current?.focus()}>
         <h2 id={`${recentId}-title`} ref={recentTitle} tabIndex={-1}>Recentes</h2>
         {port.kind === "inactive" && <p>Prévia de atalhos inativa.</p>}
         {port.kind === "loading" && <p role="status">Buscando atalhos do diário…</p>}
@@ -169,7 +203,7 @@ export function RecentDiarySearchHandoffPreview({ port }: Readonly<{ port: Port 
             Carregar mais
           </button>
         )}
-      </section>
+      </RecentRegion>
       <SearchRegion id={searchId} scope={port.scope} hidden={current.panel !== "search"}
         restoreFocus={() => recentTitle.current?.focus()}>
         <h2 id={`${searchId}-title`}>Busca</h2>
