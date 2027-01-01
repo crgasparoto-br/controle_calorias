@@ -2126,19 +2126,21 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
 });
 
 const r6ProcessTitle = "recovers the same signed R6 source after actual process loss without domain effects";
+const r6SnapshotTitle = "preserves the first authorized R6 held snapshot across transaction and process loss";
 const r6DisposableDatabase = "mysql://root@127.0.0.1:4000/controle_calorias";
 const r6ChildPhase = process.env.FOOD_V2_WA_R6_FIXTURE_CHILD;
 const r6DisposableExecution = () => process.env.NODE_ENV === "test" &&
   process.env.WHATSAPP_RESTART_TIDB_REGRESSION === "1" && process.env.DATABASE_URL === r6DisposableDatabase;
 if (r6ChildPhase !== undefined && (!r6DisposableExecution() ||
-    !["crash", "busy", "recover"].includes(r6ChildPhase)))
+    !["crash", "busy", "recover", "snapshot-stage", "snapshot-commit", "snapshot-read"].includes(r6ChildPhase)))
   throw Error("invalid isolated R6 process fixture");
 
 describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB ownership", () => {
-  async function runScenario(processRecovery: boolean) {
+  async function runScenario(processRecovery: boolean, durableSnapshot = false) {
     if ((processRecovery || r6ChildPhase !== undefined) && !r6DisposableExecution())
       throw Error("R6 process proof requires the exact disposable workflow database");
-    if (r6ChildPhase !== undefined && !processRecovery) throw Error("incorrect isolated R6 child test");
+    if (r6ChildPhase !== undefined && (!processRecovery || durableSnapshot !== r6ChildPhase.startsWith("snapshot-")))
+      throw Error("incorrect isolated R6 child test");
     const exchangeDir = r6ChildPhase === undefined ? null : process.env.FOOD_V2_WA_R6_FIXTURE_DIRECTORY;
     if (r6ChildPhase !== undefined && !exchangeDir) throw Error("missing isolated R6 exchange");
     const plan = exchangeDir ? JSON.parse(readFileSync(join(exchangeDir, "plan.json"), "utf8")) as {
@@ -2149,7 +2151,7 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
     if (r6ChildPhase !== undefined && !plan) throw Error("empty isolated R6 fixture plan");
     if (plan && (![plan.owner.userId, plan.owner.connectionId, plan.owner.conversationId, plan.occurredAtMs]
       .every(value => Number.isSafeInteger(value) && value > 0) ||
-        plan.messageId !== plan.owner.messageId + ".r6-process"))
+        plan.messageId !== plan.owner.messageId + (durableSnapshot ? ".r6-snapshot" : ".r6-process")))
       throw Error("invalid isolated R6 fixture plan");
     const sql = await mysql.createConnection(process.env.DATABASE_URL!);
     const userIds: number[] = [];
@@ -2259,29 +2261,67 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
     type Acquired = import("./modules/foodIntelligenceV2/materialAcquisition").MaterialAcquisitionResult |
       import("./modules/foodIntelligenceV2/materialAcquisition").LexicalMaterialAcquisitionResult;
     type AcquisitionEvidence = { loads: number; dispatches: number; admissions: number; entries: LexicalEntry[]; admittedDigest: string | null };
+    type CapturedScope = {
+      connection: NonNullable<Awaited<ReturnType<typeof connections.findMaterialActiveConnections>>>[number];
+      record: NonNullable<Awaited<ReturnType<typeof messages.findVerifiedMaterialSource>>>;
+    };
     type RunInput = {
       owner: Owner; input: ReturnType<typeof signed>; token: string;
       selection?: Selection; selectedOrigin?: ReturnType<typeof origin>;
       beforeExecution?: (admission: Admitted) => Promise<void>; replayFactory?: boolean;
-      afterExecution?: (acquired: Acquired, evidence: AcquisitionEvidence) => Promise<void>;
+      afterExecution?: (acquired: Acquired, evidence: AcquisitionEvidence, admitted: Admitted, actualToken: string,
+        capture: () => CapturedScope) => Promise<void>;
+      readSnapshot?: (admitted: Admitted, actualToken: string, capture: () => CapturedScope) => Promise<Acquired>;
     };
     const run = async (input: RunInput) => {
       const { owner, token } = input;
       const entries = roleEntries(owner);
-      let loads = 0, dispatches = 0, admissions = 0;
+      let loads = 0, dispatches = 0, admissions = 0, acquisitionCalls = 0;
+      let issuedToken: string | null = null;
       let admittedDigest: string | null = null;
-      const lexicon = { load: async () => { loads++; return structuredClone(entries); } };
+      const lexicon = { load: async () => {
+        loads++;
+        if (input.readSnapshot) throw Error("snapshot recovery must never load lexical producer");
+        return structuredClone(entries);
+      } };
       const service = createMessageLifecycleService({ conversationRepository: messages, processingClaimRepository: claims,
         processingHeartbeatTimeoutMs: processRecovery ? 120_000 : 30_000,
-        processingHeartbeatIntervalMs: 120_000, ownerTokenFactory: () => token });
+        processingHeartbeatIntervalMs: 120_000, ownerTokenFactory: () => {
+          if (durableSnapshot && issuedToken !== null) throw Error("duplicate fixture owner token issuance");
+          issuedToken = token; return token;
+        } });
+      let nativeConnections: Awaited<ReturnType<typeof connections.findMaterialActiveConnections>> = null;
+      let nativeRecord: Awaited<ReturnType<typeof messages.findVerifiedMaterialSource>> = null;
+      const capture = (): CapturedScope => {
+        if (!nativeConnections || nativeConnections.length !== 1 || !nativeRecord)
+          throw Error("fixture native source capture unavailable");
+        return structuredClone({ connection: nativeConnections[0], record: nativeRecord });
+      };
+      // Observe actual native port reads, not a supplied projection.
+      const scopedConnections = durableSnapshot ? { ...connections,
+        async findMaterialActiveConnections(phone: string) {
+          const result = await connections.findMaterialActiveConnections(phone);
+          if (nativeConnections === null) nativeConnections = structuredClone(result);
+          return result;
+        } } : connections;
+      const scopedMessages = durableSnapshot ? { ...messages,
+        async findVerifiedMaterialSource(query: Parameters<typeof messages.findVerifiedMaterialSource>[0]) {
+          const result = await messages.findVerifiedMaterialSource(query);
+          nativeRecord = structuredClone(result);
+          return result;
+        } } : messages;
       const deps = {
-        now: new Date(), expectedChannelId: channel, syntheticSigningKey: key, connections, messages,
+        now: new Date(), expectedChannelId: channel, syntheticSigningKey: key,
+        connections: scopedConnections, messages: scopedMessages,
         policy: { effectiveTimeZone: "America/Sao_Paulo", revisions },
         contextReader: { readSource: async () => ({ entries: [] }) },
       };
       const consume = async (admitted: Admitted) => {
         admissions++;
         admittedDigest = digestOriginalMaterialTurn(admitted.original);
+        if (issuedToken === null) throw Error("native claim token unavailable");
+        const actualToken = issuedToken;
+        if (input.readSnapshot) return input.readSnapshot(admitted, actualToken, capture);
         const ref = "acq:" + createHash("sha256").update(JSON.stringify([
           admitted.authenticatedOwnerUserId, admitted.original.operation.traceId, "text",
         ])).digest("hex");
@@ -2293,6 +2333,7 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
         let acquired: Acquired;
         try {
           await input.beforeExecution?.(admitted);
+          acquisitionCalls++;
           acquired = await acquireMaterialTurn(admitted.original, admitted.authenticatedOwnerUserId, {
             sourceReader: admitted.sourceReader, contextReader: admitted.contextReader, now: admitted.now,
             syntheticTransport: transport.handle, lexicon,
@@ -2305,7 +2346,7 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
             },
           });
         } finally { dispatches += transport.observedRequests().length; }
-        await input.afterExecution?.(acquired, { loads, dispatches, admissions, entries, admittedDigest });
+        await input.afterExecution?.(acquired, { loads, dispatches, admissions, entries, admittedDigest }, admitted, actualToken, capture);
         return acquired;
       };
       const handlePost = createInactiveVerifiedWhatsAppClarificationPost(deps, lifecycle, lexicon,
@@ -2341,11 +2382,12 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
         expect(await post()).toBe(204);
         if (input.replayFactory) expect(await post()).toBe(204);
         expect(outcomes).toHaveLength(input.replayFactory ? 2 : 1);
-        return { outcome: outcomes[0], replay: outcomes[1], loads, dispatches, admissions, entries, admittedDigest };
+        return { outcome: outcomes[0], replay: outcomes[1], loads, dispatches, admissions, entries, admittedDigest, acquisitionCalls };
       } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
     };
     type RunResult = Awaited<ReturnType<typeof run>>;
-    const assertPrepared = (acquired: Acquired, result: AcquisitionEvidence, owner: Owner, selection: Selection, id: string) => {
+    const assertPrepared = (acquired: Acquired, result: Pick<AcquisitionEvidence, "entries" | "admittedDigest">,
+      owner: Owner, selection: Selection, id: string) => {
       if (!("clarificationProposal" in acquired) || !acquired.clarificationProposal)
         throw Error("actual canonical held clarification required");
       const proposal = acquired.clarificationProposal;
@@ -2384,17 +2426,17 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
       expect(proposal.originalDigest).toBe(result.admittedDigest);
       expect(proposal).not.toHaveProperty("questionRef");
       expect(proposal).not.toHaveProperty("receipt");
-      expect(result.loads).toBe(1);
-      expect(result.dispatches).toBe(1);
-      expect(result.admissions).toBe(1);
       return { operationKey: proposal.operationKey, sourceRef: source.sourceRef, traceId: proposal.traceId };
     };
     const assertHeld = (result: RunResult, owner: Owner, selection: Selection, id: string) => {
       expect(result.outcome.status).toBe("diagnostic");
       if (result.outcome.status !== "diagnostic") throw Error("synthetic R6 acquisition unavailable");
+      expect(result.loads).toBe(1);
+      expect(result.dispatches).toBe(1);
+      expect(result.admissions).toBe(1);
       return assertPrepared(result.outcome.result, result, owner, selection, id);
     };
-    const assertNoEffects = async (owner: Owner, rowId: number) => {
+    const assertNoEffects = async (owner: Owner, rowId: number, snapshotId?: number) => {
       const [all] = await sql.execute<RowDataPacket[]>(
         "SELECT id, direction FROM whatsappConversationMessages WHERE userId=?", [owner.userId]);
       expect(all.map(row => ({ id: Number(row.id), direction: row.direction })))
@@ -2405,7 +2447,7 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
       const [pending] = await sql.execute<RowDataPacket[]>("SELECT id FROM whatsappPendingOperations WHERE userId=?", [owner.userId]);
       expect(links).toHaveLength(0);
       expect(meals).toHaveLength(0);
-      expect(pending).toHaveLength(0);
+      expect(pending.map(row => Number(row.id))).toEqual(snapshotId === undefined ? [] : [snapshotId]);
       expect(networkCalls).toBe(0);
       expect(knowledgeReads).toBe(0);
       expect(knowledgeWrites).toBe(0);
@@ -2418,7 +2460,297 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
       expect(result.dispatches).toBe(0);
     };
 
+    // Fixture-only representation. This is deliberately outside both the
+    // production pending-operation contract and its generic repository.
+    const fixtureType = "food_v2_r6_held_fixture_v1", fixtureState = "r6_fixture_held", fixtureOrigin = "ci-r6-snapshot";
+    const sha = (bytes: string) => createHash("sha256").update(bytes, "utf8").digest("hex");
+    const exactFields = (value: object, names: string[]) => expect(Object.keys(value).sort()).toEqual([...names].sort());
+    type Snapshot = { contract: typeof fixtureType; materialVersion: 6; ownerUserId: number;
+      connectionId: number; conversationId: number; messageId: number; selection: Selection; expiresAtUtc: string;
+      originalDigest: string; entries: LexicalEntry[]; result: Acquired };
+    type Stored = { id: number; bytes: string; digest: string; result: Acquired };
+    const schemaModule = durableSnapshot ? await import("./modules/foodIntelligenceV2/schemas") : null;
+    const sourceSchemas = durableSnapshot ? await import("./modules/foodIntelligenceV2/materialMultisourceSchemas") : null;
+    const keyFor = (admitted: Admitted) => "ci:r6:" + sha(JSON.stringify([
+      admitted.authenticatedOwnerUserId, admitted.original.operation.idempotencyKey]));
+    const scopeFor = (admitted: Admitted) => {
+      const op = admitted.original.operation;
+      if (op.conversationRef === null || op.turnRef === null) throw Error("fixture source scope unavailable");
+      return { ownerUserId: op.ownerUserId, traceId: op.traceId, conversationRef: op.conversationRef, turnRef: op.turnRef };
+    };
+    const decode = (offered: unknown, admitted: Admitted, owner: Owner, selection: Selection,
+      id: string, rowId: number, context: Acquired["envelope"]["contextSources"], now: number) => {
+      if (!schemaModule || !sourceSchemas) throw Error("snapshot fixture unavailable");
+      const wrapper = offered as { bytes: string; digest: string };
+      exactFields(wrapper, ["bytes", "digest"]);
+      expect(typeof wrapper.bytes).toBe("string");
+      expect(wrapper.bytes.length).toBeLessThan(200_000);
+      expect(Buffer.from(wrapper.bytes, "utf8").toString("utf8")).toBe(wrapper.bytes);
+      expect(wrapper.digest).toBe(sha(wrapper.bytes));
+      const record = JSON.parse(wrapper.bytes) as Snapshot;
+      expect(JSON.stringify(record)).toBe(wrapper.bytes);
+      exactFields(record, ["contract", "materialVersion", "ownerUserId", "connectionId", "conversationId",
+        "messageId", "selection", "expiresAtUtc", "originalDigest", "entries", "result"]);
+      expect(record).toMatchObject({ contract: fixtureType, materialVersion: 6, ownerUserId: owner.userId,
+        connectionId: owner.connectionId, conversationId: owner.conversationId, messageId: rowId,
+        originalDigest: digestOriginalMaterialTurn(admitted.original) });
+      expect(record.selection).toEqual(selection);
+      expect(record.expiresAtUtc).toBe(new Date(Math.floor(Date.parse(selection.expiresAtUtc) / 1000) * 1000).toISOString());
+      expect(Date.parse(record.expiresAtUtc)).toBeGreaterThan(now);
+      // The exact two synthetic governed entries observed on the first
+      // load, not a fresh lexical acquisition or a production role proof.
+      expect(record.entries).toEqual(roleEntries(owner));
+      const result = record.result;
+      exactFields(result, ["status", "envelope", "sourceContext", "observations", "decisions", "acquisition", "clarificationProposal"]);
+      expect(schemaModule.foodOperationEnvelopeSchema.parse(result.envelope)).toEqual(result.envelope);
+      expect(result.envelope).toEqual({ ...admitted.original.operation, contextSources: context });
+      expect(Object.values(context).every(value => value.status === "absent")).toBe(true);
+      expect(sourceSchemas.foodMaterialSourceContextSchema.parse(result.sourceContext)).toEqual(result.sourceContext);
+      expect(result.sourceContext).toMatchObject({ ownerUserId: owner.userId, traceId: result.envelope.traceId,
+        associations: [], independence: [] });
+      const parsed = schemaModule.parseFoodLexicalMaterialObservationBatch(result.observations, result.sourceContext);
+      if (!parsed.ok) throw Error("invalid stored lexical batch");
+      expect(parsed.value).toEqual(result.observations);
+      expect(schemaModule.foodLexicalMaterialResolutionDecisionSchema.parse(result.decisions[0])).toEqual(result.decisions[0]);
+      expect(result.acquisition).toEqual({ capability: "MEAL_TEXT", attempted: true });
+      if (!("clarificationProposal" in result) || !result.clarificationProposal) throw Error("missing fixture proposal");
+      const proposal = result.clarificationProposal;
+      exactFields(proposal, ["reason", "operationKey", "ownerUserId", "traceId", "operation", "observationId", "claimId",
+        "owner", "ingredient", "originalDigest", "sourceContextDigest", "operationContextDigest", "revisions", "scalarProof"]);
+      expect(proposal.sourceContextDigest).toBe(sha(JSON.stringify(sourceSchemas.foodMaterialSourceContextSchema.parse(result.sourceContext))));
+      expect(proposal.operationContextDigest).toBe(sha(JSON.stringify(schemaModule.foodOperationEnvelopeSchema.parse(result.envelope))));
+      expect(proposal.scalarProof.lexiconSnapshotDigest).toBe(sha(JSON.stringify(record.entries)));
+      expect(Date.parse(proposal.scalarProof.lexicalAtUtc)).toBeGreaterThanOrEqual(Date.parse(selection.selectedAtUtc));
+      expect(Date.parse(proposal.scalarProof.lexicalAtUtc)).toBeLessThan(Date.parse(record.expiresAtUtc));
+      for (const participant of [proposal.owner, proposal.ingredient]) {
+        exactFields(participant, ["evidenceId", "literal", "anchor"]);
+        const evidence = result.observations[0].evidence.filter(entry => entry.evidenceId === participant.evidenceId);
+        expect(evidence).toHaveLength(1);
+        expect(evidence[0]).toMatchObject({ value: participant.literal, anchor: participant.anchor });
+      }
+      assertPrepared(result, { entries: record.entries, admittedDigest: record.originalDigest }, owner, selection, id);
+      return { record, wrapper };
+    };
+    // Only used by this isolated snapshot experiment. The exact token
+    // returned by the native lifecycle factory and live opaque source grant
+    // must agree with the locked source/claim, never with caller JSON alone.
+    const transactSnapshot = async (admitted: Admitted, owner: Owner, selection: Selection, id: string,
+      rowId: number, actualToken: string, captured: CapturedScope,
+      work: (now: number, assertLive: () => void) => Promise<Stored>): Promise<Stored> => {
+      const { verifiedGrantForSourceReader, verifiedReaderAdmitsOriginalText } = await import("./modules/whatsapp/verifiedTextIngress");
+      const { ensureCurrentVerifiedSourceAllowed, isCurrentVerifiedSourceScopeActive } = await import("./_core/effectFenceContext");
+      const grant = verifiedGrantForSourceReader(admitted.sourceReader);
+      const live = () => Boolean(grant && isCurrentVerifiedSourceScopeActive() &&
+        verifiedReaderAdmitsOriginalText(admitted.sourceReader, grant) &&
+        admitted.authenticatedOwnerUserId === owner.userId &&
+        Math.floor(Date.parse(selection.expiresAtUtc) / 1000) * 1000 > Date.now());
+      if (!grant || !live()) throw Error("fixture native authority unavailable");
+      // Heartbeat uses the real repository; never ask it to update while
+      // the separate transaction owns the claim lock.
+      await ensureCurrentVerifiedSourceAllowed(grant);
+      const phones = getWhatsAppPhoneNumberVariants(owner.phoneNumber);
+      expect(phones.length).toBeGreaterThanOrEqual(1);
+      expect(phones.length).toBeLessThanOrEqual(2);
+      expect(phones).toContain(owner.phoneNumber);
+      const time = (value: unknown) => {
+        if (!(value instanceof Date) || !Number.isFinite(value.getTime())) throw Error("invalid fixture authority clock");
+        return value.getTime();
+      };
+      let stored: Stored;
+      await sql.query("BEGIN PESSIMISTIC");
+      try {
+        // Match the native lock order and canonical phone-variant scope,
+        // not merely the fixture connection ID.
+        const [connectionRows] = await sql.execute<RowDataPacket[]>(
+          "SELECT * FROM whatsappConnections WHERE status='active' AND phoneNumber IN (" + phones.map(() => "?").join(",") + ") ORDER BY id LIMIT 2 FOR UPDATE", phones);
+        expect(connectionRows).toHaveLength(1);
+        expect(connectionRows[0]).toEqual(captured.connection);
+        expect(connectionRows[0]).toMatchObject({ id: owner.connectionId, userId: owner.userId,
+          phoneNumber: owner.phoneNumber, status: "active" });
+        expect(time(connectionRows[0].createdAt)).toBeLessThanOrEqual(occurredAtMs);
+        expect(time(connectionRows[0].updatedAt)).toBeLessThanOrEqual(occurredAtMs);
+        const [messageRows] = await sql.execute<RowDataPacket[]>(
+          "SELECT * FROM whatsappConversationMessages WHERE id=? AND userId=? FOR UPDATE", [rowId, owner.userId]);
+        expect(messageRows).toHaveLength(1);
+        const message = messageRows[0];
+        expect(message).toMatchObject({ conversationId: owner.conversationId, externalMessageId: id,
+          idempotencyKey: "whatsapp:inbound:" + id, direction: "inbound", channel: "whatsapp", contentType: "text",
+          rawTextStored: 0, text: null, sanitizedText: admitted.original.text, processedAt: null,
+          mediaMimeType: null, mediaStorageKey: null, transcript: null, sanitizedTranscript: null, captionText: null,
+          respondsToMessageId: null });
+        expect({ ...message, rawTextStored: Boolean(message.rawTextStored) }).toEqual(captured.record.message);
+        expect(time(message.occurredAt)).toBe(occurredAtMs);
+        expect(typeof message.privacyPolicyVersion).toBe("string");
+        expect(message.privacyPolicyVersion).not.toBe("");
+        expect(message.privacyPolicyVersion).toBe(captured.record.message.privacyPolicyVersion);
+        const retentionMs = time(message.retentionExpiresAt);
+        expect(retentionMs).toBe(time(captured.record.message.retentionExpiresAt));
+        expect(retentionMs).toBeGreaterThanOrEqual(Date.parse(selection.expiresAtUtc));
+        const [conversationRows] = await sql.execute<RowDataPacket[]>(
+          "SELECT * FROM whatsappConversations WHERE id=? AND userId=? FOR UPDATE", [owner.conversationId, owner.userId]);
+        expect(conversationRows).toHaveLength(1);
+        expect(conversationRows[0]).toEqual(captured.record.conversation);
+        expect(conversationRows[0]).toMatchObject({ id: owner.conversationId, userId: owner.userId,
+          phoneNumber: owner.phoneNumber, whatsappConnectionId: owner.connectionId, status: "active", endedAt: null });
+        const createdMs = time(message.createdAt);
+        expect(createdMs).toBeGreaterThanOrEqual(occurredAtMs);
+        expect(time(conversationRows[0].startedAt)).toBeLessThanOrEqual(createdMs);
+        expect(time(conversationRows[0].createdAt)).toBeLessThanOrEqual(createdMs);
+        // Only the isolated original and explicitly empty context ports.
+        const [siblings] = await sql.execute<RowDataPacket[]>(
+          "SELECT id FROM whatsappConversationMessages WHERE conversationId=? AND id<>? FOR UPDATE", [owner.conversationId, rowId]);
+        expect(siblings).toHaveLength(0);
+        const [links] = await sql.execute<RowDataPacket[]>(
+          "SELECT id FROM whatsappMessageDomainLinks WHERE messageId=? FOR UPDATE", [rowId]);
+        expect(links).toHaveLength(0);
+        const [claimRows] = await sql.execute<RowDataPacket[]>(
+          "SELECT ownerToken, heartbeatAt FROM whatsappMessageProcessingClaims WHERE messageId=? FOR UPDATE", [rowId]);
+        expect(claimRows).toHaveLength(1);
+        expect(claimRows[0].ownerToken).toBe(actualToken);
+        const heartbeatMs = time(claimRows[0].heartbeatAt);
+        const assertLive = () => {
+          const now = Date.now();
+          if (!live() || retentionMs <= now || createdMs > now || time(conversationRows[0].lastActivityAt) > now ||
+              heartbeatMs < now - 120_000 || heartbeatMs > Math.ceil(now / 1000) * 1000)
+            throw Error("fixture native authority expired");
+          // Native takeover uses strict lt(staleBefore). The upper bound
+          // permits only the actual TIMESTAMP(0) whole-second precision.
+        };
+        assertLive();
+        stored = await work(Date.now(), assertLive);
+        assertLive();
+        await sql.commit();
+      } catch (error) { await sql.rollback(); throw error; }
+      // Outside the rollback handler: losing authority after commit does
+      // not undo the snapshot that has already been persisted.
+      try { await ensureCurrentVerifiedSourceAllowed(grant); }
+      catch (cause) { throw Error("fixture snapshot committed before authority was lost", { cause }); }
+      return stored;
+    };
+    const readLocked = async (admitted: Admitted, owner: Owner, selection: Selection, id: string, rowId: number,
+      context: Acquired["envelope"]["contextSources"], now: number, assertLive: () => void): Promise<Stored | null> => {
+      const [rows] = await sql.execute<RowDataPacket[]>(
+        "SELECT * FROM whatsappPendingOperations WHERE dedupeKey=? FOR UPDATE", [keyFor(admitted)]);
+      assertLive();
+      if (rows.length === 0) return null;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ userId: owner.userId, type: fixtureType, origin: fixtureOrigin,
+        state: fixtureState, version: 1, consumedAt: null });
+      const offered = typeof rows[0].target === "string" ? JSON.parse(rows[0].target) : rows[0].target;
+      const { record, wrapper } = decode(offered, admitted, owner, selection, id, rowId, context, Math.max(now, Date.now()));
+      expect(rows[0].expiresAt.getTime()).toBe(Date.parse(record.expiresAtUtc));
+      return { id: Number(rows[0].id), ...wrapper, result: record.result };
+    };
+    const requireEmptySnapshot = async (...args: Parameters<typeof readLocked>) => {
+      if (await readLocked(...args)) throw Error("fixture snapshot already exists");
+    };
+    const snapshotRows = async (owner: Owner) => (await sql.execute<RowDataPacket[]>(
+      "SELECT id, type, state, origin, version, target, expiresAt FROM whatsappPendingOperations WHERE userId=?", [owner.userId]))[0];
     try {
+      if (durableSnapshot && plan && exchangeDir && r6ChildPhase) {
+        const owner = plan.owner, input = signed(owner, plan.messageId);
+        expect(input.rawBody.toString("base64")).toBe(plan.rawBodyBase64);
+        expect(input.signature).toBe(plan.signature);
+        const token = "r6-" + r6ChildPhase;
+        const write = (value: object) => writeFileSync(join(exchangeDir, r6ChildPhase + ".json"),
+          JSON.stringify({ pid: process.pid, ...value }), { flag: "wx", mode: 0o600 });
+        const terminate = () => { process.kill(process.pid, "SIGKILL"); throw Error("fixture process survived SIGKILL"); };
+        if (r6ChildPhase !== "snapshot-read") {
+          await run({ owner, input, token, selection: plan.selection,
+            async afterExecution(acquired, evidence, admitted, actualToken, capture) {
+              expect([evidence.loads, evidence.dispatches, evidence.admissions]).toEqual([1, 1, 1]);
+              assertPrepared(acquired, evidence, owner, plan.selection, plan.messageId);
+              if (!("clarificationProposal" in acquired) || !acquired.clarificationProposal) throw Error("fixture proposal missing");
+              expect(acquired.clarificationProposal.scalarProof.lexicalAtUtc).toBe(admitted.now.toISOString());
+              const rowId = await assertInbound(owner, plan.messageId);
+              const record: Snapshot = { contract: fixtureType, materialVersion: 6, ownerUserId: owner.userId,
+                connectionId: owner.connectionId, conversationId: owner.conversationId, messageId: rowId,
+                selection: plan.selection, expiresAtUtc: new Date(Math.floor(Date.parse(plan.selection.expiresAtUtc) / 1000) * 1000).toISOString(),
+                originalDigest: evidence.admittedDigest!, entries: evidence.entries, result: acquired };
+              const bytes = JSON.stringify(record), digest = sha(bytes);
+              decode({ bytes, digest }, admitted, owner, plan.selection, plan.messageId,
+                rowId, acquired.envelope.contextSources, Date.now());
+              const stored = await transactSnapshot(admitted, owner, plan.selection, plan.messageId, rowId, actualToken, capture(), async (now, assertLive) => {
+                await requireEmptySnapshot(admitted, owner, plan.selection, plan.messageId, rowId, acquired.envelope.contextSources, now, assertLive);
+                assertLive();
+                const [inserted] = await sql.execute<ResultSetHeader>(
+                  "INSERT INTO whatsappPendingOperations (userId,type,target,dedupeKey,origin,state,version,expiresAt) VALUES (?,?,?,?,?,?,?,?)",
+                  [owner.userId, fixtureType, JSON.stringify({ bytes, digest }), keyFor(admitted), fixtureOrigin,
+                    fixtureState, 1, new Date(record.expiresAtUtc)]);
+                expect(inserted.affectedRows).toBe(1);
+                const checked = await readLocked(admitted, owner, plan.selection, plan.messageId, rowId, acquired.envelope.contextSources, now, assertLive);
+                if (!checked) throw Error("fixture snapshot missing after insert");
+                expect(checked).toEqual({ id: inserted.insertId, bytes, digest, result: acquired });
+                if (r6ChildPhase === "snapshot-stage") { write({ rowId, snapshotId: checked.id, digest }); terminate(); }
+                return checked;
+              });
+              await assertNoEffects(owner, rowId, stored.id);
+              // Commit completed while the exact native claim was owned;
+              // the lifecycle has not yet released it.
+              write({ rowId, snapshotId: stored.id, bytes: stored.bytes, digest: stored.digest });
+              terminate();
+            },
+          });
+          throw Error("snapshot write fixture returned instead of exiting");
+        }
+        let recovered: Stored | null = null, released: Admitted | null = null, previousToken: string | null = null;
+        let previousCapture: CapturedScope | null = null;
+        const result = await run({ owner, input, token, selection: plan.selection,
+          async readSnapshot(admitted, actualToken, capture) {
+            const scope = scopeFor(admitted);
+            const original = await admitted.sourceReader.readOriginalTurn({ ...scope, admissionAtUtc: admitted.now.toISOString() });
+            expect(original).toEqual({ original: admitted.original, sha256: digestOriginalMaterialTurn(admitted.original) });
+            const { readMaterialContext } = await import("./modules/foodIntelligenceV2/materialAcquisitionContext");
+            const context = await readMaterialContext(admitted.contextReader, scope, admitted.now, new Date(admitted.original.occurredAtUtc));
+            expect(context.guidance).toEqual([]);
+            const rowId = await assertInbound(owner, plan.messageId);
+            const captured = capture();
+            const stored = await transactSnapshot(admitted, owner, plan.selection, plan.messageId, rowId, actualToken, captured, async (now, assertLive) => {
+              const read = await readLocked(admitted, owner, plan.selection, plan.messageId, rowId, context.contextSources, now, assertLive);
+              if (!read) throw Error("durable fixture snapshot unavailable");
+              await expect(requireEmptySnapshot(admitted, owner, plan.selection, plan.messageId, rowId,
+                context.contextSources, now, assertLive)).rejects.toThrow("fixture snapshot already exists");
+              // The existing row prevents a second insertion. No mutation
+              // or compare-and-overwrite path exists in this fixture.
+              const conflicting = JSON.parse(read.bytes) as Snapshot;
+              conflicting.originalDigest = "0".repeat(64);
+              const changed = JSON.stringify(conflicting);
+              expect(changed).not.toBe(read.bytes);
+              expect(() => decode({ bytes: changed, digest: sha(changed) }, admitted, owner, plan.selection,
+                plan.messageId, rowId, context.contextSources, now)).toThrow();
+              return read;
+            });
+            recovered = stored; released = admitted; previousToken = actualToken; previousCapture = captured;
+            const check = (offered: unknown, selected = plan.selection, when = Date.now()) =>
+              decode(offered, admitted, owner, selected, plan.messageId, rowId, context.contextSources, when);
+            expect(() => check({ bytes: stored.bytes, digest: "0".repeat(64) })).toThrow();
+            for (const mutate of [(v: Snapshot) => { v.materialVersion = 5 as unknown as 6; },
+              (v: Snapshot) => { v.ownerUserId++; }, (v: Snapshot) => { v.connectionId++; },
+              (v: Snapshot) => { v.originalDigest = "0".repeat(64); }]) {
+              const value: Snapshot = JSON.parse(stored.bytes); mutate(value);
+              const changed = JSON.stringify(value);
+              expect(() => check({ bytes: changed, digest: sha(changed) })).toThrow();
+            }
+            expect(() => check({ bytes: stored.bytes, digest: stored.digest }, plan.selection,
+              Date.parse(plan.selection.expiresAtUtc))).toThrow();
+            return stored.result;
+          },
+        });
+        expect(result.outcome.status).toBe("diagnostic");
+        expect([result.loads, result.dispatches, result.acquisitionCalls, result.admissions]).toEqual([0, 0, 0, 1]);
+        const stored = recovered as Stored | null;
+        const staleReader = released as Admitted | null;
+        const staleToken = previousToken as string | null;
+        const staleCapture = previousCapture as CapturedScope | null;
+        if (!stored || !staleReader || !staleToken || !staleCapture) throw Error("fixture recovery did not read");
+        const rowId = await assertInbound(owner, plan.messageId);
+        expect(await readClaim(rowId)).toHaveLength(0);
+        await expect(transactSnapshot(staleReader, owner, plan.selection, plan.messageId, rowId, staleToken, staleCapture,
+          async () => { throw Error("released reader reached transaction"); })).rejects.toThrow("fixture native authority unavailable");
+        await assertNoEffects(owner, rowId, stored.id);
+        write({ rowId, snapshotId: stored.id, bytes: stored.bytes, digest: stored.digest });
+        return;
+      }
       if (processRecovery && plan && exchangeDir && r6ChildPhase) {
         const owner = plan.owner;
         const request = signed(owner, plan.messageId);
@@ -2430,6 +2762,7 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
         if (r6ChildPhase === "crash") {
           const unexpected = await run({ owner, input: request, selection: plan.selection, token,
             async afterExecution(acquired, evidence) {
+              expect([evidence.loads, evidence.dispatches, evidence.admissions]).toEqual([1, 1, 1]);
               const identity = assertPrepared(acquired, evidence, owner, plan.selection, plan.messageId);
               const rowId = await assertInbound(owner, plan.messageId);
               expect(await readClaim(rowId)).toEqual([{ messageId: rowId, ownerToken: token }]);
@@ -2468,7 +2801,7 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
         const fixture = await seed();
         const owner: Owner = { userId: fixture.userId, phoneNumber: fixture.phoneNumber, messageId: fixture.messageId,
           connectionId: fixture.connectionId, conversationId: fixture.conversationId };
-        const messageId = owner.messageId + ".r6-process";
+        const messageId = owner.messageId + (durableSnapshot ? ".r6-snapshot" : ".r6-process");
         const request = signed(owner, messageId);
         const selection = select(owner);
         const exchange = mkdtempSync(join(tmpdir(), "food-v2-wa-r6-process-"));
@@ -2478,9 +2811,9 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
           }), { flag: "wx", mode: 0o600 });
           const require = createRequire(import.meta.url);
           const runner = join(dirname(require.resolve("vitest/package.json")), "vitest.mjs");
-          const child = (phase: "crash" | "busy" | "recover") => {
+          const child = (phase: "crash" | "busy" | "recover" | "snapshot-stage" | "snapshot-commit" | "snapshot-read") => {
             const attempt = spawnSync(process.execPath, [runner, "run", fileURLToPath(import.meta.url),
-              "--testNamePattern", r6ProcessTitle, "--pool=threads", "--maxWorkers=1", "--minWorkers=1"], {
+              "--testNamePattern", durableSnapshot ? r6SnapshotTitle : r6ProcessTitle, "--pool=threads", "--maxWorkers=1", "--minWorkers=1"], {
               env: {
                 PATH: dirname(process.execPath) + ":/usr/bin:/bin", NODE_ENV: "test",
                 DATABASE_URL: r6DisposableDatabase, WHATSAPP_RESTART_TIDB_REGRESSION: "1",
@@ -2490,7 +2823,7 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
               encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL", maxBuffer: 256 * 1024,
             });
             if (attempt.error) throw attempt.error;
-            if (phase === "crash") {
+            if (phase === "crash" || phase === "snapshot-stage" || phase === "snapshot-commit") {
               expect(attempt.signal, attempt.stderr || attempt.stdout).toBe("SIGKILL");
               expect(attempt.status).toBeNull();
             } else {
@@ -2502,6 +2835,58 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
             expect(witness.pid).not.toBe(process.pid);
             return witness;
           };
+          if (durableSnapshot) {
+            const stage = child("snapshot-stage");
+            const rowId = await assertInbound(owner, messageId);
+            expect(stage.rowId).toBe(rowId);
+            expect(await snapshotRows(owner)).toHaveLength(0);
+            const age = async (token: string) => {
+              expect(await readClaim(rowId)).toEqual([{ messageId: rowId, ownerToken: token }]);
+              const [aged] = await sql.execute<ResultSetHeader>(
+                "UPDATE whatsappMessageProcessingClaims SET heartbeatAt=? WHERE messageId=? AND ownerToken=?",
+                [new Date(Date.now() - 180_000), rowId, token]);
+              expect(aged.affectedRows).toBe(1);
+            };
+            await age("r6-snapshot-stage");
+            const committed = child("snapshot-commit");
+            expect(committed.rowId).toBe(rowId);
+            const before = await snapshotRows(owner);
+            expect(before).toHaveLength(1);
+            expect(before[0]).toMatchObject({ id: committed.snapshotId, type: fixtureType, state: fixtureState, origin: fixtureOrigin, version: 1 });
+            await age("r6-snapshot-commit");
+            const recovered = child("snapshot-read");
+            expect(recovered).toMatchObject({ rowId, snapshotId: committed.snapshotId,
+              bytes: committed.bytes, digest: committed.digest });
+            expect(new Set([process.pid, stage.pid, committed.pid, recovered.pid]).size).toBe(4);
+            expect(await snapshotRows(owner)).toEqual(before);
+            expect(await readClaim(rowId)).toHaveLength(0);
+            await assertNoEffects(owner, rowId, committed.snapshotId);
+            const deniedRead = async () => { throw Error("rejected native source reached snapshot reader"); };
+            const foreign = await seed();
+            const wrong = await run({ owner, input: request, token: "r6-snapshot-other",
+              selection: { ...selection, ownerUserId: foreign.userId,
+                schedule: { ...selection.schedule, ownerUserId: foreign.userId } }, readSnapshot: deniedRead });
+            assertBlocked(wrong, "turn_conflict");
+            expect(wrong.admissions).toBe(0);
+            const [foreignMessages] = await sql.execute<RowDataPacket[]>("SELECT id FROM whatsappConversationMessages WHERE userId=?", [foreign.userId]);
+            expect(foreignMessages).toHaveLength(0);
+            expect(await snapshotRows(foreign)).toHaveLength(0);
+            const expired = await run({ owner, input: request, token: "r6-snapshot-expired",
+              selection: { ...selection, expiresAtUtc: new Date(Date.now() - 1).toISOString() }, readSnapshot: deniedRead });
+            assertBlocked(expired, "turn_conflict");
+            expect(expired.admissions).toBe(0);
+            const [disabled] = await sql.execute<ResultSetHeader>("UPDATE whatsappConnections SET status='disabled' WHERE id=? AND userId=?",
+              [owner.connectionId, owner.userId]);
+            expect(disabled.affectedRows).toBe(1);
+            const revoked = await run({ owner, input: request, token: "r6-snapshot-revoked",
+              selection, readSnapshot: deniedRead });
+            assertBlocked(revoked, "connection_unavailable");
+            expect(revoked.admissions).toBe(0);
+            expect(await snapshotRows(owner)).toEqual(before);
+            expect(await readClaim(rowId)).toHaveLength(0);
+            await assertNoEffects(owner, rowId, committed.snapshotId);
+            return;
+          }
           const first = child("crash");
           const rowId = await assertInbound(owner, messageId);
           expect(first.rowId).toBe(rowId);
@@ -2656,4 +3041,5 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
   it("binds the held proposal to one signed persisted source and fences stale owners without domain effects",
     () => runScenario(false), 60_000);
   it(r6ProcessTitle, () => runScenario(true), 120_000);
+  it(r6SnapshotTitle, () => runScenario(true, true), 120_000);
 });
