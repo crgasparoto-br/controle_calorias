@@ -64,9 +64,9 @@ const halfAfterUnit = new RegExp("^(" + quantityPattern + ")(?:\\s+(?:de\\s+)?|(
 const counted = new RegExp("^(" + quantityPattern + ")\\s+(?:de\\s+)?", "iu");
 // One vocabulary for the existing soft list delimiters and decimal's
 // malformed boundary. Hard boundaries remain owned by the splitter.
-const foodSoftDelimiters = ",/+";
+const softListDelimiterCharacters = ",/+";
 const spokenDecimalMarker = "(?:v[ií]rgula|ponto)";
-const spokenDecimalPunctuation = foodSoftDelimiters + ".;:!?…";
+const spokenDecimalPunctuation = softListDelimiterCharacters + ".;:!?…";
 const spokenDecimalMarkerBoundary = "(?=\\s|[" + spokenDecimalPunctuation + "]|$)";
 
 export function foldFoodSurface(value: string, foodNamePunctuation = false): string {
@@ -872,7 +872,7 @@ export function splitFoodSurface(
     if (groupingDepthDelta[i] > 0) continue;
     const char = text[i];
     const hard = char === ";" || char === "\n";
-    const soft = foodSoftDelimiters.includes(char);
+    const soft = softListDelimiterCharacters.includes(char);
     if (hard && material) hardStops.push(i);
     const betweenDigits = (char === "," || char === "/") &&
       /\d/u.test(text[i - 1] ?? "") && /\d/u.test(text[i + 1] ?? "");
