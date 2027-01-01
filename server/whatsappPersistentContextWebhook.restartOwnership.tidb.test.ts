@@ -1,4 +1,10 @@
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import sharp from "sharp";
 import mysql, {
   type ResultSetHeader,
@@ -2119,8 +2125,32 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
   }, 40_000);
 });
 
+const r6ProcessTitle = "recovers the same signed R6 source after actual process loss without domain effects";
+const r6DisposableDatabase = "mysql://root@127.0.0.1:4000/controle_calorias";
+const r6ChildPhase = process.env.FOOD_V2_WA_R6_FIXTURE_CHILD;
+const r6DisposableExecution = () => process.env.NODE_ENV === "test" &&
+  process.env.WHATSAPP_RESTART_TIDB_REGRESSION === "1" && process.env.DATABASE_URL === r6DisposableDatabase;
+if (r6ChildPhase !== undefined && (!r6DisposableExecution() ||
+    !["crash", "busy", "recover"].includes(r6ChildPhase)))
+  throw Error("invalid isolated R6 process fixture");
+
 describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB ownership", () => {
-  it("binds the held proposal to one signed persisted source and fences stale owners without domain effects", async () => {
+  async function runScenario(processRecovery: boolean) {
+    if ((processRecovery || r6ChildPhase !== undefined) && !r6DisposableExecution())
+      throw Error("R6 process proof requires the exact disposable workflow database");
+    if (r6ChildPhase !== undefined && !processRecovery) throw Error("incorrect isolated R6 child test");
+    const exchangeDir = r6ChildPhase === undefined ? null : process.env.FOOD_V2_WA_R6_FIXTURE_DIRECTORY;
+    if (r6ChildPhase !== undefined && !exchangeDir) throw Error("missing isolated R6 exchange");
+    const plan = exchangeDir ? JSON.parse(readFileSync(join(exchangeDir, "plan.json"), "utf8")) as {
+      owner: { userId: number; phoneNumber: string; messageId: string; connectionId: number; conversationId: number };
+      occurredAtMs: number; messageId: string; rawBodyBase64: string; signature: string;
+      selection: import("./modules/foodIntelligenceV2/mealOperationSelection").InactiveNativeWebClarificationSelection;
+    } : null;
+    if (r6ChildPhase !== undefined && !plan) throw Error("empty isolated R6 fixture plan");
+    if (plan && (![plan.owner.userId, plan.owner.connectionId, plan.owner.conversationId, plan.occurredAtMs]
+      .every(value => Number.isSafeInteger(value) && value > 0) ||
+        plan.messageId !== plan.owner.messageId + ".r6-process"))
+      throw Error("invalid isolated R6 fixture plan");
     const sql = await mysql.createConnection(process.env.DATABASE_URL!);
     const userIds: number[] = [];
     const { createHmac } = await import("node:crypto");
@@ -2145,7 +2175,7 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
     const key = Buffer.alloc(32, 54);
     const channel = "synthetic-r6-tidb-channel";
     const raw = "80 g de Nabo com Pera";
-    const occurredAtMs = Math.floor(Date.now() / 1000) * 1000 - 4000;
+    const occurredAtMs = plan?.occurredAtMs ?? Math.floor(Date.now() / 1000) * 1000 - 4000;
     const revisions = { code: "synthetic-r6", knowledge: "kb", lexicon: "lex", policy: "policy", resolver: "c2" };
     const legacyBefore = controls.processMealInput.mock.calls.length;
     let networkCalls = 0, knowledgeReads = 0, knowledgeWrites = 0;
@@ -2172,7 +2202,7 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
       expect(conversation.whatsappConnectionId).toBe(connectionId);
       return { ...fixture, connectionId, conversationId: conversation.id };
     };
-    type Owner = Awaited<ReturnType<typeof seed>>;
+    type Owner = Pick<Awaited<ReturnType<typeof seed>>, "userId" | "phoneNumber" | "messageId" | "connectionId" | "conversationId">;
     const signed = (owner: Owner, id: string, text = raw) => {
       const rawBody = Buffer.from(JSON.stringify({
         object: "whatsapp_business_account",
@@ -2226,10 +2256,14 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
         idempotencyKey: "whatsapp:inbound:" + messageId });
       return Number(row.id);
     };
+    type Acquired = import("./modules/foodIntelligenceV2/materialAcquisition").MaterialAcquisitionResult |
+      import("./modules/foodIntelligenceV2/materialAcquisition").LexicalMaterialAcquisitionResult;
+    type AcquisitionEvidence = { loads: number; dispatches: number; admissions: number; entries: LexicalEntry[]; admittedDigest: string | null };
     type RunInput = {
       owner: Owner; input: ReturnType<typeof signed>; token: string;
       selection?: Selection; selectedOrigin?: ReturnType<typeof origin>;
       beforeExecution?: (admission: Admitted) => Promise<void>; replayFactory?: boolean;
+      afterExecution?: (acquired: Acquired, evidence: AcquisitionEvidence) => Promise<void>;
     };
     const run = async (input: RunInput) => {
       const { owner, token } = input;
@@ -2238,7 +2272,8 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
       let admittedDigest: string | null = null;
       const lexicon = { load: async () => { loads++; return structuredClone(entries); } };
       const service = createMessageLifecycleService({ conversationRepository: messages, processingClaimRepository: claims,
-        processingHeartbeatTimeoutMs: 30_000, processingHeartbeatIntervalMs: 120_000, ownerTokenFactory: () => token });
+        processingHeartbeatTimeoutMs: processRecovery ? 120_000 : 30_000,
+        processingHeartbeatIntervalMs: 120_000, ownerTokenFactory: () => token });
       const deps = {
         now: new Date(), expectedChannelId: channel, syntheticSigningKey: key, connections, messages,
         policy: { effectiveTimeZone: "America/Sao_Paulo", revisions },
@@ -2255,9 +2290,10 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
           reports: [JSON.stringify({ textualOccurrences: [{ sourceRef: ref, span: { start: 0, end: raw.length } }],
             ocrBlocks: [], visualObservations: [] })],
         });
+        let acquired: Acquired;
         try {
           await input.beforeExecution?.(admitted);
-          return await acquireMaterialTurn(admitted.original, admitted.authenticatedOwnerUserId, {
+          acquired = await acquireMaterialTurn(admitted.original, admitted.authenticatedOwnerUserId, {
             sourceReader: admitted.sourceReader, contextReader: admitted.contextReader, now: admitted.now,
             syntheticTransport: transport.handle, lexicon,
             materialContractVersion: FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION,
@@ -2269,6 +2305,8 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
             },
           });
         } finally { dispatches += transport.observedRequests().length; }
+        await input.afterExecution?.(acquired, { loads, dispatches, admissions, entries, admittedDigest });
+        return acquired;
       };
       const handlePost = createInactiveVerifiedWhatsAppClarificationPost(deps, lifecycle, lexicon,
         input.selection ?? select(owner), input.selectedOrigin ?? origin(owner, input.input.messageId), consume);
@@ -2307,10 +2345,7 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
       } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
     };
     type RunResult = Awaited<ReturnType<typeof run>>;
-    const assertHeld = (result: RunResult, owner: Owner, selection: Selection, id: string) => {
-      expect(result.outcome.status).toBe("diagnostic");
-      if (result.outcome.status !== "diagnostic") throw Error("synthetic R6 acquisition unavailable");
-      const acquired = result.outcome.result;
+    const assertPrepared = (acquired: Acquired, result: AcquisitionEvidence, owner: Owner, selection: Selection, id: string) => {
       if (!("clarificationProposal" in acquired) || !acquired.clarificationProposal)
         throw Error("actual canonical held clarification required");
       const proposal = acquired.clarificationProposal;
@@ -2354,6 +2389,28 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
       expect(result.admissions).toBe(1);
       return { operationKey: proposal.operationKey, sourceRef: source.sourceRef, traceId: proposal.traceId };
     };
+    const assertHeld = (result: RunResult, owner: Owner, selection: Selection, id: string) => {
+      expect(result.outcome.status).toBe("diagnostic");
+      if (result.outcome.status !== "diagnostic") throw Error("synthetic R6 acquisition unavailable");
+      return assertPrepared(result.outcome.result, result, owner, selection, id);
+    };
+    const assertNoEffects = async (owner: Owner, rowId: number) => {
+      const [all] = await sql.execute<RowDataPacket[]>(
+        "SELECT id, direction FROM whatsappConversationMessages WHERE userId=?", [owner.userId]);
+      expect(all.map(row => ({ id: Number(row.id), direction: row.direction })))
+        .toEqual([{ id: rowId, direction: "inbound" }]);
+      const [links] = await sql.execute<RowDataPacket[]>(
+        "SELECT id FROM whatsappMessageDomainLinks WHERE messageId=?", [rowId]);
+      const [meals] = await sql.execute<RowDataPacket[]>("SELECT id FROM meals WHERE userId=?", [owner.userId]);
+      const [pending] = await sql.execute<RowDataPacket[]>("SELECT id FROM whatsappPendingOperations WHERE userId=?", [owner.userId]);
+      expect(links).toHaveLength(0);
+      expect(meals).toHaveLength(0);
+      expect(pending).toHaveLength(0);
+      expect(networkCalls).toBe(0);
+      expect(knowledgeReads).toBe(0);
+      expect(knowledgeWrites).toBe(0);
+      expect(controls.processMealInput.mock.calls.length).toBe(legacyBefore);
+    };
     const assertBlocked = (result: RunResult, reason?: string) => {
       expect(result.outcome.status).toBe("blocked");
       if (reason) expect(result.outcome).toEqual({ status: "blocked", reason });
@@ -2362,6 +2419,116 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
     };
 
     try {
+      if (processRecovery && plan && exchangeDir && r6ChildPhase) {
+        const owner = plan.owner;
+        const request = signed(owner, plan.messageId);
+        expect(request.rawBody.toString("base64")).toBe(plan.rawBodyBase64);
+        expect(request.signature).toBe(plan.signature);
+        const token = "r6-process-" + r6ChildPhase;
+        const writeWitness = (value: object) => writeFileSync(join(exchangeDir, r6ChildPhase + ".json"),
+          JSON.stringify({ pid: process.pid, ...value }), { flag: "wx", mode: 0o600 });
+        if (r6ChildPhase === "crash") {
+          const unexpected = await run({ owner, input: request, selection: plan.selection, token,
+            async afterExecution(acquired, evidence) {
+              const identity = assertPrepared(acquired, evidence, owner, plan.selection, plan.messageId);
+              const rowId = await assertInbound(owner, plan.messageId);
+              expect(await readClaim(rowId)).toEqual([{ messageId: rowId, ownerToken: token }]);
+              await assertNoEffects(owner, rowId);
+              writeWitness({ identity, rowId, originalDigest: evidence.admittedDigest });
+              // The canonical acquisition has completed, but consume has not
+              // returned and the real lifecycle has not released the claim.
+              process.kill(process.pid, "SIGKILL");
+              throw Error("isolated process survived termination");
+            },
+          });
+          throw Error("R6 crash fixture returned: " + unexpected.outcome.status);
+        }
+        const repeated = await run({ owner, input: request, selection: plan.selection, token,
+          async beforeExecution() {
+            const rowId = await assertInbound(owner, plan.messageId);
+            expect(await readClaim(rowId)).toEqual([{ messageId: rowId, ownerToken: token }]);
+          },
+        });
+        const rowId = await assertInbound(owner, plan.messageId);
+        if (r6ChildPhase === "busy") {
+          assertBlocked(repeated, "claim_inflight");
+          expect(repeated.admissions).toBe(0);
+          expect(await readClaim(rowId)).toEqual([{ messageId: rowId, ownerToken: "r6-process-crash" }]);
+          await assertNoEffects(owner, rowId);
+          writeWitness({ rowId, status: "claim_inflight" });
+        } else {
+          const identity = assertHeld(repeated, owner, plan.selection, plan.messageId);
+          expect(await readClaim(rowId)).toHaveLength(0);
+          await assertNoEffects(owner, rowId);
+          writeWitness({ rowId, identity, originalDigest: repeated.admittedDigest });
+        }
+        return;
+      }
+      if (processRecovery) {
+        const fixture = await seed();
+        const owner: Owner = { userId: fixture.userId, phoneNumber: fixture.phoneNumber, messageId: fixture.messageId,
+          connectionId: fixture.connectionId, conversationId: fixture.conversationId };
+        const messageId = owner.messageId + ".r6-process";
+        const request = signed(owner, messageId);
+        const selection = select(owner);
+        const exchange = mkdtempSync(join(tmpdir(), "food-v2-wa-r6-process-"));
+        try {
+          writeFileSync(join(exchange, "plan.json"), JSON.stringify({
+            owner, occurredAtMs, messageId, selection, rawBodyBase64: request.rawBody.toString("base64"), signature: request.signature,
+          }), { flag: "wx", mode: 0o600 });
+          const require = createRequire(import.meta.url);
+          const runner = join(dirname(require.resolve("vitest/package.json")), "vitest.mjs");
+          const child = (phase: "crash" | "busy" | "recover") => {
+            const attempt = spawnSync(process.execPath, [runner, "run", fileURLToPath(import.meta.url),
+              "--testNamePattern", r6ProcessTitle, "--pool=threads", "--maxWorkers=1", "--minWorkers=1"], {
+              env: {
+                PATH: dirname(process.execPath) + ":/usr/bin:/bin", NODE_ENV: "test",
+                DATABASE_URL: r6DisposableDatabase, WHATSAPP_RESTART_TIDB_REGRESSION: "1",
+                WHATSAPP_CONTEXT_READ_MODE: "persistent", WHATSAPP_CONTEXT_ROLLOUT_PERCENT: "100",
+                FOOD_V2_WA_R6_FIXTURE_CHILD: phase, FOOD_V2_WA_R6_FIXTURE_DIRECTORY: exchange,
+              },
+              encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL", maxBuffer: 256 * 1024,
+            });
+            if (attempt.error) throw attempt.error;
+            if (phase === "crash") {
+              expect(attempt.signal, attempt.stderr || attempt.stdout).toBe("SIGKILL");
+              expect(attempt.status).toBeNull();
+            } else {
+              expect(attempt.signal).toBeNull();
+              expect(attempt.status, attempt.stderr || attempt.stdout).toBe(0);
+            }
+            const witness = JSON.parse(readFileSync(join(exchange, phase + ".json"), "utf8"));
+            expect(witness.pid).toBe(attempt.pid);
+            expect(witness.pid).not.toBe(process.pid);
+            return witness;
+          };
+          const first = child("crash");
+          const rowId = await assertInbound(owner, messageId);
+          expect(first.rowId).toBe(rowId);
+          expect(await readClaim(rowId)).toEqual([{ messageId: rowId, ownerToken: "r6-process-crash" }]);
+          await assertNoEffects(owner, rowId);
+          const busy = child("busy");
+          expect(busy).toMatchObject({ rowId, status: "claim_inflight" });
+          expect(await readClaim(rowId)).toEqual([{ messageId: rowId, ownerToken: "r6-process-crash" }]);
+          // Change only the exact orphan's fixture heartbeat; the next child
+          // must acquire the real persistent claim, not a test-owned grant.
+          const [aged] = await sql.execute<ResultSetHeader>(
+            "UPDATE whatsappMessageProcessingClaims SET heartbeatAt=? WHERE messageId=? AND ownerToken=?",
+            [new Date(Date.now() - 180_000), rowId, "r6-process-crash"]);
+          expect(aged.affectedRows).toBe(1);
+          const recovered = child("recover");
+          expect(new Set([process.pid, first.pid, busy.pid, recovered.pid]).size).toBe(4);
+          expect(recovered).toMatchObject({ rowId, identity: first.identity, originalDigest: first.originalDigest });
+          expect(first.originalDigest).toMatch(/^[a-f0-9]{64}$/u);
+          expect(await assertInbound(owner, messageId)).toBe(rowId);
+          expect(await readClaim(rowId)).toHaveLength(0);
+          await assertNoEffects(owner, rowId);
+          // No immutable proposal, lexical admission instant or provider
+          // receipt is persisted here. Only the signed original, stable
+          // operation identity, held semantics and orphan recovery are proven.
+        } finally { rmSync(exchange, { recursive: true, force: true }); }
+        return;
+      }
       const owner = await seed(), foreign = await seed();
       const positiveId = owner.messageId + ".r6-positive";
       const positive = signed(owner, positiveId), selection = select(owner);
@@ -2485,5 +2652,8 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
       for (const userId of userIds) await sql.execute("DELETE FROM users WHERE id=?", [userId]);
       await sql.end();
     }
-  }, 60_000);
+  }
+  it("binds the held proposal to one signed persisted source and fences stale owners without domain effects",
+    () => runScenario(false), 60_000);
+  it(r6ProcessTitle, () => runScenario(true), 120_000);
 });
