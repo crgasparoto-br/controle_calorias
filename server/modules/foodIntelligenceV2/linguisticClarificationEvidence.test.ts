@@ -2,6 +2,7 @@ import { inspectInactiveOriginalClarificationDisposition } from "./whatsappR4Ori
 import { describe, expect, it } from "vitest";
 import {
   diagnoseFoodMaterialClarificationEvidence,
+  NEUTRAL_LITERAL_METRIC_TEXT,
   diagnoseFoodMaterialUnquantifiedIncrements,
   type GovernedLexiconEntry,
   type LinguisticRequest,
@@ -10,6 +11,8 @@ import {
   parseFoodMaterialClarificationObservationBatch,
   type FoodMaterialClarificationObservation,
 } from "./schemas";
+
+import { parseNeutralWrittenAffectedMeasure, parseWrittenAffectedMeasure } from "./materialObservationSchemas";
 
 const request = (rawText: string): LinguisticRequest => ({
   rawText, sourceRef: "fixture:clarification-lcl", modality: "text",
@@ -28,6 +31,59 @@ async function pending(raw: string, entries: GovernedLexiconEntry[] = []) {
   if (result.ok || result.reason !== "unproven-material") throw new Error("expected typed pending result");
   return result.affected.flatMap(row => row.pendingObservation ? [row.pendingObservation] : []);
 }
+
+describe("literal terminal métrico sem nominal classificado, exclusivamente opt-in", () => {
+  it.each([
+    ["  Nabo 25,5 g  ", "25,5 g", 25.5, "g"],
+    ["Manga 125 ml", "125 ml", 125, "ml"],
+    ["de 125 g", "125 g", 125, "g"],
+    ["Peso 125 g", "125 g", 125, "g"],
+  ] as const)("retém apenas a medida escrita de %s", async (raw, literal, value, unit) => {
+    const input = request(raw);
+    const result = await diagnoseFoodMaterialClarificationEvidence(
+      input, lexicon(), undefined, undefined, NEUTRAL_LITERAL_METRIC_TEXT);
+    expect(result.ok).toBe(false);
+    if (result.ok || result.reason !== "unproven-material") throw Error("affected-only literal expected");
+    expect(result.observations).toEqual([]);
+    expect(result.affected).toHaveLength(1);
+    const affected = result.affected[0];
+    const descriptor = { profile: "neutral_literal_v1", writtenNominal: null,
+      measure: { literal, value, unit, anchor: { sourceRef: input.sourceRef, region: null,
+        span: { start: raw.indexOf(literal), end: raw.indexOf(literal) + literal.length } } } };
+    expect(affected.neutralWrittenMeasure).toEqual(descriptor);
+    expect(affected.pendingObservation).toBeUndefined();
+    expect(affected.writtenMeasureForClarification).toBeUndefined();
+    expect(affected.surfaceSpan).toEqual({ sourceRef: input.sourceRef, region: null,
+      span: { start: raw.length - raw.trimStart().length, end: raw.trimEnd().length } });
+    expect(parseNeutralWrittenAffectedMeasure(descriptor, raw, affected.surfaceSpan)).toEqual(descriptor);
+    expect(parseWrittenAffectedMeasure(descriptor, raw, affected.surfaceSpan)).toBeNull();
+    for (const forged of [
+      { ...descriptor, profile: "other" },
+      { ...descriptor, writtenNominal: { literal: "Nabo", anchor: descriptor.measure.anchor } },
+      { ...descriptor, owner: 1 },
+      { ...descriptor, measure: { ...descriptor.measure, value: value + 1 } },
+      { ...descriptor, measure: { ...descriptor.measure, unit: unit === "g" ? "ml" : "g" } },
+      { ...descriptor, measure: { ...descriptor.measure, literal: literal + " " } },
+      { ...descriptor, measure: { ...descriptor.measure, anchor: { ...descriptor.measure.anchor, sourceRef: "wrong" } } },
+      { ...descriptor, measure: { ...descriptor.measure, anchor: { ...descriptor.measure.anchor,
+        span: { start: descriptor.measure.anchor.span.start + 1, end: descriptor.measure.anchor.span.end } } } },
+    ]) expect(parseNeutralWrittenAffectedMeasure(forged, raw, affected.surfaceSpan)).toBeNull();
+    const previous = await diagnoseFoodMaterialClarificationEvidence(input, lexicon());
+    expect(JSON.stringify(previous)).not.toContain("neutral_literal_v1");
+    const audio = await diagnoseFoodMaterialClarificationEvidence(
+      { ...input, modality: "audio_transcript" }, lexicon(), undefined, undefined, NEUTRAL_LITERAL_METRIC_TEXT);
+    expect(JSON.stringify(audio)).not.toContain("neutral_literal_v1");
+  });
+
+  it.each(["comi Nabo 25 g", "Light 125 g", "sem 125 g", "mais 125 g", "ou 125 g",
+    "Nabo 1,234 g", "Nabo 125 g; Pera 30 g", "Nabo 2 125 g", "Nabo-2 125 g",
+    "Nabo 125 gramas", "Nabo 125 g no almoço", "125 g de Nabo", "Nabo 0 g",
+  ])("não cria diagnóstico terminal em sintaxe incompatível: %s", async raw => {
+    const result = await diagnoseFoodMaterialClarificationEvidence(
+      request(raw), lexicon(), undefined, undefined, NEUTRAL_LITERAL_METRIC_TEXT);
+    expect(JSON.stringify(result)).not.toContain("neutral_literal_v1");
+  });
+});
 
 describe("slots locais de esclarecimento sem autoridade material", () => {
   it.each([

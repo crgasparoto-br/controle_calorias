@@ -586,6 +586,14 @@ export function readTerminalMetricSlots(source: string, units: readonly Governed
   return { name: { start: 0, end: parts[1].length }, measure: written.measure };
 }
 
+/** The leading token remains unclassified. Reuse the same literal metric
+ * and guarded context grammar; this cannot establish a nominal or owner. */
+export function readNeutralTerminalMetricSlots(source: string) {
+  const slots = readTerminalMetricSlots(source, []);
+  return slots && !indefiniteScopeBlocked({ text: source, start: 0, end: source.length },
+    enclosingIndefiniteRanges(source)) ? { unclassifiedSpan: slots.name, measure: slots.measure } : null;
+}
+
 function enclosingIndefiniteRanges(text: string): Span[] {
   const enclosedRanges: Span[] = [];
   const starts = new Map<string, string>([['"', '"'], ["'", "'"], ["“", "”"], ["‘", "’"], ["«", "»"], ["(", ")"], ["[", "]"], ["{", "}"]]);

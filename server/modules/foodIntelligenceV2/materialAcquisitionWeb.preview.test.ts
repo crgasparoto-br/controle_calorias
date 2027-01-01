@@ -4,7 +4,7 @@ import type { AddressInfo } from "node:net";
 import express from "express";
 import sharp from "sharp";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from "vitest";
 import { COOKIE_NAME } from "@shared/const";
 import { createContext } from "../../_core/context";
 import { sdk } from "../../_core/sdk";
@@ -14,7 +14,8 @@ import { getCurrentAiUsageScope, runWithAiUsageScope } from "../../_core/ai/usag
 import { createProcessDraftProcedure } from "../../nutritionRouter";
 import { createMemoryLocalUser, purgeMemoryLocalUser } from "../../repositories/localAuthMemoryStore";
 import { createProcessMealDraftHandler, type NativeWebDraftGrant } from "../meals/processDraftHandler";
-import { acquireMaterialTurn } from "./materialAcquisition";
+import { acquireMaterialTurn, type MaterialAcquisitionResult, type LexicalMaterialAcquisitionResult,
+  type NativeNeutralLiteralMetricResult } from "./materialAcquisition";
 import { resolveFoodObservations } from "./resolver";
 import { createInactiveNativeWebR6TextConsumer } from "./materialAcquisitionWebR6";
 import { nativeWebBindingForReader, matchesNativeWebOriginalText, matchesNativeWebClarificationOperation, nativeWebTerminalMetricSnapshotDigest, createInactiveNativeWebR6TextPreparation, prepareInactiveNativeWebAudio, prepareInactiveNativeWebImage, prepareInactiveNativeWebMixed, prepareInactiveNativeWebText, type InactiveNativeWebClarificationSelection } from "./materialAcquisitionWeb";
@@ -24,7 +25,7 @@ import type { FoodKnowledgeStore } from "./knowledgeRead";
 import { parseFoodMultisourceMaterialObservationBatch, parseFoodLexicalMaterialObservationBatch, foodOperationEnvelopeSchema,
   type FoodMaterialSourceContext,
   type FoodLexicalMaterialResolutionDecision } from "./schemas";
-import { diagnoseFoodMaterialClarificationEvidence, GOVERNED_TERMINAL_METRIC_TEXT, BOUND_UNMEASURED_AFFIRMATION, projectFoodLexicalMaterialObservation, type GovernedLexiconEntry, type LinguisticLexiconStore } from "./linguisticComprehension";
+import { diagnoseFoodMaterialClarificationEvidence, GOVERNED_TERMINAL_METRIC_TEXT, BOUND_UNMEASURED_AFFIRMATION, NEUTRAL_LITERAL_METRIC_TEXT, projectFoodLexicalMaterialObservation, type GovernedLexiconEntry, type LinguisticLexiconStore } from "./linguisticComprehension";
 import { createMaterialContextReader, readMaterialContext, type MaterialContextReader } from "./materialAcquisitionContext";
 import { isUnqualifiedSpoonUnit, readTerminalMetricSlots } from "./linguisticSurface";
 import { pairs, roles } from "./linguisticLocalIngredientPolarity.preview.fixture";
@@ -713,6 +714,227 @@ describe("inactive R6 opt-in through the existing authenticated native Web text 
       expect((await request({ text: raw }, account.token)).body.result.data.json.status).toBe("prepared");
     });
   });
+
+  it("conserves a neutral literal metric only inside the pre-grant Web composition", async () => {
+    const raw = "Nabo 25,5 g", account = await syntheticUser("neutral-metric"), state = fixture();
+    const lexicon = { load: vi.fn(async () => []) };
+    const transports: ReturnType<typeof terminalTransport>[] = [];
+    const consume = createInactiveNativeWebR6TextConsumer({
+      revisions, contextReader: state.context, lexicon, knowledge: state.knowledge,
+      neutralLiteralMetric: NEUTRAL_LITERAL_METRIC_TEXT,
+      syntheticTransportForSource: source => {
+        const transport = terminalTransport(source); transports.push(transport); return transport.handle;
+      },
+    });
+    const ordinary = createInactiveNativeWebR6TextConsumer({
+      revisions, contextReader: state.context, lexicon, knowledge: state.knowledge,
+      syntheticTransportForSource: source => terminalTransport(source).handle,
+    });
+    expectTypeOf(ordinary).returns.resolves.toEqualTypeOf<MaterialAcquisitionResult | LexicalMaterialAcquisitionResult>();
+    expectTypeOf(consume).returns.resolves.toEqualTypeOf<MaterialAcquisitionResult | NativeNeutralLiteralMetricResult>();
+    let calls = 0;
+    await withNativeRoute(async grant => {
+      const result = await (++calls === 1 ? consume : ordinary)(grant);
+      if (calls === 1) {
+        expect(result.status).toBe("neutral_literal_v1");
+        if (result.status !== "neutral_literal_v1") throw Error("neutral diagnostic expected");
+        expect(result.observations).toEqual([]);
+        expect(result.decisions).toEqual([]);
+        expect(result.envelope.mealOperation).toBeNull();
+        expect(result.sourceContext).toMatchObject({ ownerUserId: account.user.id, associations: [], independence: [] });
+        const source = result.sourceContext.sources[0];
+        expect(result.sourceContext.sources).toHaveLength(1);
+        expect(source).toMatchObject({ origin: "text", rawText: raw, status: "available" });
+        expect(result.neutralAffectedMeasure).toEqual({
+          surfaceSpan: { sourceRef: source.sourceRef, region: null, span: { start: 0, end: raw.trimEnd().length } },
+          measure: { profile: "neutral_literal_v1", writtenNominal: null,
+            measure: { literal: "25,5 g", value: 25.5, unit: "g",
+              anchor: { sourceRef: source.sourceRef, region: null,
+                span: { start: raw.indexOf("25,5 g"), end: raw.trimEnd().length } } } },
+        });
+        expect(result.acquisition).toEqual({ capability: null, attempted: false });
+        expect(result).not.toHaveProperty("clarificationProposal");
+        expect(result).not.toHaveProperty("writtenAffectedClarifications");
+        expect(lexicon.load).toHaveBeenCalledTimes(1);
+        expect(transports[0].observedRequests()).toHaveLength(0);
+      } else {
+        expect(result.status).not.toBe("neutral_literal_v1");
+        expect(result).not.toHaveProperty("neutralAffectedMeasure");
+      }
+      // The result stays inside the test callback, never a native HTTP payload.
+      return { sentinel: "inactive-checked" };
+    }, async send => {
+      for (let i = 0; i < 2; i++) {
+        const response = await send({ text: raw }, account.token);
+        expect(response.body.result.data.json).toEqual({ sentinel: "inactive-checked" });
+      }
+    });
+    expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+    expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+    expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+  });
+
+  it.each(["foreign", "expired", "revoked", "competing", "whole", "canonical", "requires", "unit"] as const)(
+    "vetoes neutral diagnostic on any matched lexical assertion: %s", async mode => {
+      const raw = "Pera 125 g", account = await syntheticUser("neutral-veto-" + mode), state = fixture();
+      const role = terminalRole(account.user.id);
+      const entries: GovernedLexiconEntry[] = mode === "foreign" ? [{ ...role, userId: account.user.id + 1000 }] :
+        mode === "expired" ? [{ ...role, validTo: new Date(0) }] :
+        mode === "revoked" ? [{ ...role, status: "revoked" }] :
+        mode === "competing" ? [role, { ...role, id: role.id + 1, targetRef: "203" }] :
+        mode === "canonical" ? [{ ...role, targetType: "canonical_term", targetRef: "pera" }] :
+        mode === "requires" ? [{ ...role, requiresClarification: true }] :
+        mode === "unit" ? [{ ...role, term: "g", normalizedTerm: "g", kind: "unit_term", targetType: "canonical_term", targetRef: "g" }] :
+        [{ ...role, term: raw, normalizedTerm: raw.toLowerCase(), kind: "protected_token", targetType: "none", targetRef: null }];
+      const transports: ReturnType<typeof terminalTransport>[] = [];
+      const consume = createInactiveNativeWebR6TextConsumer({
+        revisions, contextReader: state.context, knowledge: state.knowledge,
+        lexicon: { load: async () => structuredClone(entries) }, neutralLiteralMetric: NEUTRAL_LITERAL_METRIC_TEXT,
+        syntheticTransportForSource: source => {
+          const transport = terminalTransport(source); transports.push(transport); return transport.handle;
+        },
+      });
+      await withNativeRoute(async grant => {
+        const result = await consume(grant);
+        expect(result.status).toBe("source_conflict");
+        expect(result).not.toHaveProperty("neutralAffectedMeasure");
+        expect(result.observations).toEqual([]);
+        expect(result.decisions).toEqual([]);
+        expect(result.acquisition).toEqual({ capability: null, attempted: false });
+        expect(transports[0].observedRequests()).toHaveLength(0);
+        return { sentinel: "inactive-checked" };
+      }, async send => {
+        expect((await send({ text: raw }, account.token)).body.result.data.json).toEqual({ sentinel: "inactive-checked" });
+      });
+      expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+      expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+    });
+
+  it.each(["raw", "owner", "clock", "reader", "adapter"] as const)(
+    "refuses forged native neutral %s before diagnostic or extraction", async mode => {
+      const raw = "Nabo 25 g", account = await syntheticUser("neutral-forged-" + mode), state = fixture();
+      const owned = { load: vi.fn(async () => [] as GovernedLexiconEntry[]) };
+      const prepare = createInactiveNativeWebR6TextPreparation({
+        revisions, contextReader: state.context, lexicon: owned, neutralLiteralMetric: NEUTRAL_LITERAL_METRIC_TEXT,
+      });
+      await withNativeRoute(async grant => {
+        expect(() => createInactiveNativeWebR6TextPreparation({
+          revisions, contextReader: state.context, lexicon: owned, neutralLiteralMetric: NEUTRAL_LITERAL_METRIC_TEXT,
+        })).toThrow();
+        const admitted = prepare(grant);
+        const prepared = lexicalDependencies(admitted, state, []);
+        const target = mode === "raw" ? { ...admitted.original, text: raw + " " } : admitted.original;
+        await expect(acquireMaterialTurn(target, account.user.id + (mode === "owner" ? 1 : 0), {
+          ...prepared.deps, neutralLiteralMetric: NEUTRAL_LITERAL_METRIC_TEXT,
+          lexicon: mode === "adapter" ? prepared.lexicon : owned,
+          sourceReader: mode === "reader" ? { readOriginalTurn: async () => ({
+            original: target, sha256: digestOriginalMaterialTurn(target),
+          }) } : admitted.sourceReader,
+          now: mode === "clock" ? new Date(admitted.now.getTime() + 1) : admitted.now,
+        })).rejects.toThrow();
+        expect(owned.load).not.toHaveBeenCalled();
+        expect(prepared.lexicon.load).not.toHaveBeenCalled();
+        expect(prepared.transport.observedRequests()).toHaveLength(0);
+        return { sentinel: "inactive-checked" };
+      }, async send => {
+        expect((await send({ text: raw }, account.token)).body.result.data.json).toEqual({ sentinel: "inactive-checked" });
+      });
+    });
+
+  it("refuses lost native neutral authority and a retained reader after its scope ends", async () => {
+    const raw = "Nabo 25 g", account = await syntheticUser("neutral-retained"), state = fixture();
+    const owned = { load: vi.fn(async () => [] as GovernedLexiconEntry[]) };
+    const prepare = createInactiveNativeWebR6TextPreparation({
+      revisions, contextReader: state.context, lexicon: owned, neutralLiteralMetric: NEUTRAL_LITERAL_METRIC_TEXT,
+    });
+    let before: (() => Promise<unknown>) | undefined;
+    let proofCheck: (() => boolean) | undefined;
+    await withNativeRoute(async grant => {
+      const admitted = prepare(grant);
+      const prepared = lexicalDependencies(admitted, state, []);
+      const result = await acquireMaterialTurn(admitted.original, account.user.id, { ...prepared.deps, lexicon: owned, neutralLiteralMetric: NEUTRAL_LITERAL_METRIC_TEXT });
+      expect(result.status).toBe("neutral_literal_v1");
+      if (result.status !== "neutral_literal_v1") throw Error("expected literal");
+      const proof = { originalDigest: digestOriginalMaterialTurn(admitted.original), operation: result.envelope,
+        rawText: raw, sourceRef: result.sourceContext.sources[0].sourceRef, lexicalAtUtc: admitted.now.toISOString() };
+      expect(matchesNativeWebOriginalText(admitted.sourceReader, proof)).toBe(true);
+      expect(matchesNativeWebOriginalText(admitted.sourceReader, { ...proof, originalDigest: "0".repeat(64) })).toBe(false);
+      expect(matchesNativeWebOriginalText(admitted.sourceReader, { ...proof, sourceRef: "wrong" })).toBe(false);
+      expect(matchesNativeWebOriginalText(admitted.sourceReader, { ...proof, lexicalAtUtc: new Date(admitted.now.getTime() + 1).toISOString() })).toBe(false);
+      expect(nativeWebTerminalMetricSnapshotDigest(admitted.sourceReader, proof, prepared.lexicon)).toBeNull();
+      expect(prepared.transport.observedRequests()).toHaveLength(0);
+      proofCheck = () => matchesNativeWebOriginalText(admitted.sourceReader, proof);
+      before = () => acquireMaterialTurn(admitted.original, account.user.id, {
+        ...lexicalDependencies(admitted, state, []).deps, lexicon: owned, neutralLiteralMetric: NEUTRAL_LITERAL_METRIC_TEXT,
+      });
+      return { sentinel: "inactive-checked" };
+    }, async send => {
+      expect((await send({ text: raw }, account.token)).body.result.data.json).toEqual({ sentinel: "inactive-checked" });
+    });
+    expect(proofCheck!()).toBe(false);
+    await expect(before!()).rejects.toThrow();
+    expect(owned.load).toHaveBeenCalledTimes(1);
+    expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+    expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+  });
+
+  it("rejects expired sessions and authority revoked during the native lexical load", async () => {
+    const raw = "Nabo 25 g", account = await syntheticUser("neutral-lost"), state = fixture();
+    const expired = await sdk.signSession({ userId: account.user.id, email: account.user.email!,
+      name: account.user.name!, role: "user" }, { expiresInMs: -1_000 });
+    const gate = vi.fn(async () => { throw Error("unexpected usage invocation"); });
+    const owned = { load: vi.fn(async () => { setAiUsageGate(gate); return [] as GovernedLexiconEntry[]; }) };
+    const consume = vi.fn(createInactiveNativeWebR6TextConsumer({
+      revisions, contextReader: state.context, lexicon: owned, knowledge: state.knowledge,
+      neutralLiteralMetric: NEUTRAL_LITERAL_METRIC_TEXT,
+      syntheticTransportForSource: source => terminalTransport(source).handle,
+    }));
+    try {
+      await withNativeRoute(async grant => {
+        await expect(consume(grant)).rejects.toThrow();
+        return { sentinel: "inactive-checked" };
+      }, async send => {
+        expect((await send({ text: raw }, expired)).status).toBeGreaterThanOrEqual(400);
+        expect(consume).not.toHaveBeenCalled();
+        expect((await send({ text: raw }, account.token)).status).toBeGreaterThanOrEqual(400);
+      });
+    } finally {
+      if (getAiUsageGate() === gate) setAiUsageGate(null);
+    }
+    expect(consume).toHaveBeenCalledTimes(1);
+    expect(owned.load).toHaveBeenCalledTimes(1);
+    expect(gate).not.toHaveBeenCalled();
+    expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+    expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+  });
+
+  it.each(["missing-marker", "ordinary-forged-marker", "r5-forged-marker", "wrong-marker"] as const)(
+    "requires the explicit neutral marker and the same native binding (%s)", async mode => {
+      const raw = "Nabo 25 g", account = await syntheticUser("neutral-mode-" + mode), state = fixture();
+      const owned = { load: vi.fn(async () => [] as GovernedLexiconEntry[]) };
+      const common = { revisions, contextReader: state.context, lexicon: owned };
+      const prepare = createInactiveNativeWebR6TextPreparation(mode === "missing-marker" || mode === "wrong-marker"
+        ? { ...common, neutralLiteralMetric: NEUTRAL_LITERAL_METRIC_TEXT } : common);
+      await withNativeRoute(async grant => {
+        const admitted = prepare(grant);
+        const prepared = lexicalDependencies(admitted, state, []);
+        const deps = { ...prepared.deps, lexicon: owned };
+        const execute = mode === "missing-marker" ? () => acquireMaterialTurn(admitted.original, account.user.id, deps) :
+          mode === "r5-forged-marker" ? () => acquireMaterialTurn(admitted.original, account.user.id,
+            { ...deps, materialContractVersion: 5, neutralLiteralMetric: NEUTRAL_LITERAL_METRIC_TEXT } as never) :
+          () => acquireMaterialTurn(admitted.original, account.user.id, {
+            ...deps, neutralLiteralMetric: mode === "wrong-marker"
+              ? Symbol("forged") as typeof NEUTRAL_LITERAL_METRIC_TEXT : NEUTRAL_LITERAL_METRIC_TEXT,
+          });
+        await expect(execute()).rejects.toThrow("Native neutral literal mode mismatch");
+        expect(owned.load).not.toHaveBeenCalled();
+        expect(prepared.transport.observedRequests()).toHaveLength(0);
+        expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+        return { sentinel: "inactive-checked" };
+      }, async send => {
+        expect((await send({ text: raw }, account.token)).body.result.data.json).toEqual({ sentinel: "inactive-checked" });
+      });
+    });
 
   // Independently explicit synthetic selection, never a field of the native
   // draft input. This proves the isolated construction contract, not live

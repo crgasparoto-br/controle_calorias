@@ -11,7 +11,7 @@ import { foodOperationEnvelopeSchema, type FoodOperationEnvelope } from "./schem
 import { inactiveClarificationSelectionSchema, type InactiveNativeWebClarificationSelection } from "./mealOperationSelection";
 import { digestOriginalMaterialTurn, materialSourceRef, sourceTurnSchema, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
 import type { MaterialContextReader, MaterialContextScope } from "./materialAcquisitionContext";
-import { createPinnedLinguisticReader, type GovernedLexiconEntry, type LinguisticLexiconStore } from "./linguisticComprehension";
+import { createPinnedLinguisticReader, NEUTRAL_LITERAL_METRIC_TEXT, type GovernedLexiconEntry, type LinguisticLexiconStore } from "./linguisticComprehension";
 export type { InactiveNativeWebClarificationSelection } from "./mealOperationSelection";
 
 type OriginalTextProof = Readonly<{
@@ -20,6 +20,7 @@ type OriginalTextProof = Readonly<{
 }>;
 type PreparedTextLexicalAuthority = Readonly<{
   adapter: LinguisticLexiconStore; load: LinguisticLexiconStore["load"];
+  neutralLiteralMetric?: typeof NEUTRAL_LITERAL_METRIC_TEXT;
 }>;
 function exactInstant(value: string): number | null {
   const ms = Date.parse(value);
@@ -51,6 +52,7 @@ type NativeWebBinding = Readonly<{
   admitsInlineImage: boolean;
   matchesOriginalText(proof: OriginalTextProof): boolean;
   matchesClarificationOperation(proof: OriginalTextProof): boolean;
+  neutralLiteralMetric?: typeof NEUTRAL_LITERAL_METRIC_TEXT;
   terminalMetricAdapter?: LinguisticLexiconStore;
   loadTerminalMetricSnapshot?: () => Promise<NativeTextLexicalSnapshot>;
   terminalMetricSnapshotDigest(proof: OriginalTextProof, lexicalReader: LinguisticLexiconStore): string | null;
@@ -87,16 +89,26 @@ type NativeWebDependencies = {
   contextReader: MaterialContextReader;
 };
 
+type OrdinaryNativeWebR6Preparation = NativeWebDependencies & {
+  lexicon: LinguisticLexiconStore;
+  clarificationSelection?: InactiveNativeWebClarificationSelection;
+  neutralLiteralMetric?: never;
+};
+type NeutralNativeWebR6Preparation = Omit<OrdinaryNativeWebR6Preparation, "clarificationSelection" | "neutralLiteralMetric"> & {
+  neutralLiteralMetric: typeof NEUTRAL_LITERAL_METRIC_TEXT;
+  clarificationSelection?: never;
+};
 /** Internal inactive server-composition preparation. Capture the actual
  * governed adapter and read function before a native grant exists; a holder
  * of an active live grant cannot register an arbitrary substitute here. */
-export function createInactiveNativeWebR6TextPreparation(deps: NativeWebDependencies & {
-  lexicon: LinguisticLexiconStore;
-  clarificationSelection?: InactiveNativeWebClarificationSelection;
-}) {
+export function createInactiveNativeWebR6TextPreparation(deps: OrdinaryNativeWebR6Preparation | NeutralNativeWebR6Preparation) {
   if (isNativeWebDraftScopeActive()) throw new TypeError("Native Web lexical composition must precede source admission");
   const adapter = deps.lexicon;
-  const authority: PreparedTextLexicalAuthority = Object.freeze({ adapter, load: adapter.load.bind(adapter) });
+  const neutralLiteralMetric = deps.neutralLiteralMetric;
+  if (neutralLiteralMetric !== undefined &&
+      (neutralLiteralMetric !== NEUTRAL_LITERAL_METRIC_TEXT || deps.clarificationSelection !== undefined))
+    throw new TypeError("Native Web neutral literal composition conflict");
+  const authority: PreparedTextLexicalAuthority = Object.freeze({ adapter, load: adapter.load.bind(adapter), neutralLiteralMetric });
   const captured = Object.freeze({ revisions: structuredClone(deps.revisions), contextReader: deps.contextReader });
   // Parse and detach at trusted construction, before the handler sees a grant.
   const checkedSelection = inactiveClarificationSelectionSchema.safeParse(deps.clarificationSelection);
@@ -226,6 +238,7 @@ function prepareInactiveNativeWebSource(grant: NativeWebDraftGrant, deps: Native
     matchesClarificationOperation(proof: OriginalTextProof) {
       return selectedOperation !== null && matchesOriginalText(proof);
     },
+    neutralLiteralMetric: preparedLexical?.neutralLiteralMetric,
     terminalMetricAdapter: preparedLexical?.adapter,
     loadTerminalMetricSnapshot,
     terminalMetricSnapshotDigest(proof: OriginalTextProof, lexicalReader: LinguisticLexiconStore) {

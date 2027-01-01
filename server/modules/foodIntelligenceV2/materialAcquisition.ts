@@ -31,10 +31,10 @@ import { foodOperationEnvelopeSchema, parseFoodMultisourceMaterialObservationBat
   type FoodLexicalMaterialObservation, type FoodLexicalMaterialResolutionDecision,
 } from "./schemas";
 import { availableSourceStatus, unavailableSourceStatus, foodMaterialSourceContextSchema } from "./materialMultisourceSchemas";
-import { ingredientClaimKind, ingredientEvidenceField, boundStatus, unresolvedStatus, wholeQuantityEvidenceField, type WrittenAffectedMeasure } from "./materialObservationSchemas";
+import { ingredientClaimKind, ingredientEvidenceField, boundStatus, unresolvedStatus, wholeQuantityEvidenceField, type WrittenAffectedMeasure, parseNeutralWrittenAffectedMeasure, type NeutralWrittenAffectedMeasure } from "./materialObservationSchemas";
 import { lexicalSourceEvidenceField } from "./materialLexicalSchemas";
 import { diagnoseFoodMaterialClarificationEvidence, createPinnedLinguisticReader,
-  projectFoodLexicalMaterialObservation, GOVERNED_TERMINAL_METRIC_TEXT, BOUND_UNMEASURED_AFFIRMATION, type LinguisticLexiconStore } from "./linguisticComprehension";
+  projectFoodLexicalMaterialObservation, GOVERNED_TERMINAL_METRIC_TEXT, BOUND_UNMEASURED_AFFIRMATION, NEUTRAL_LITERAL_METRIC_TEXT, type LinguisticLexiconStore } from "./linguisticComprehension";
 import { isUnqualifiedSpoonUnit, readWrittenMetricPhrase, readQuantity, type FoodQuantitySourceSpans } from "./linguisticSurface";
 import { resolveFoodObservations } from "./resolver";
 import type { FoodKnowledgeStore } from "./knowledgeRead";
@@ -106,6 +106,15 @@ export type LexicalMaterialAcquisitionResult = Omit<MaterialAcquisitionResult, "
   observations: FoodLexicalMaterialObservation[];
   decisions: FoodLexicalMaterialResolutionDecision[];
   clarificationProposal?: InactiveIngredientClarificationProposal;
+};
+
+/** Internal literal evidence only. No observation, decision, operation,
+ * clarification, provider, storage or public response is authorized. */
+export type NativeNeutralLiteralMetricResult = Omit<MaterialAcquisitionResult, "status" | "observations" | "decisions"> & {
+  status: "neutral_literal_v1";
+  observations: [];
+  decisions: [];
+  neutralAffectedMeasure: Readonly<{ surfaceSpan: FoodAnchor; measure: NeutralWrittenAffectedMeasure }>;
 };
 
 /** Called only after the active native operation and exact lexical replay
@@ -447,6 +456,7 @@ type MaterialAcquisitionDependencies = {
   now: Date;
   skipCommercialNutritionSearch?: boolean;
   materialContractVersion?: typeof FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION;
+  neutralLiteralMetric?: never;
 };
 type LexicalMaterialAcquisitionDependencies = Omit<MaterialAcquisitionDependencies,
   "materialContractVersion" | "skipCommercialNutritionSearch"> & {
@@ -454,6 +464,13 @@ type LexicalMaterialAcquisitionDependencies = Omit<MaterialAcquisitionDependenci
   materialContractVersion: typeof FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION;
   skipCommercialNutritionSearch: true;
 };
+type NeutralLexicalMaterialAcquisitionDependencies = Omit<LexicalMaterialAcquisitionDependencies, "neutralLiteralMetric"> & {
+  /** An explicit request for the internal diagnostic, never source authority. */
+  neutralLiteralMetric: typeof NEUTRAL_LITERAL_METRIC_TEXT;
+};
+export function acquireMaterialTurn(
+  input: unknown, authenticatedOwnerUserId: number, deps: NeutralLexicalMaterialAcquisitionDependencies,
+): Promise<MaterialAcquisitionResult | NativeNeutralLiteralMetricResult>;
 export function acquireMaterialTurn(
   input: unknown, authenticatedOwnerUserId: number, deps: LexicalMaterialAcquisitionDependencies,
 ): Promise<MaterialAcquisitionResult | LexicalMaterialAcquisitionResult>;
@@ -462,8 +479,8 @@ export function acquireMaterialTurn(
 ): Promise<MaterialAcquisitionResult>;
 export async function acquireMaterialTurn(
   input: unknown, authenticatedOwnerUserId: number,
-  deps: MaterialAcquisitionDependencies | LexicalMaterialAcquisitionDependencies,
-): Promise<MaterialAcquisitionResult | LexicalMaterialAcquisitionResult> {
+  deps: MaterialAcquisitionDependencies | LexicalMaterialAcquisitionDependencies | NeutralLexicalMaterialAcquisitionDependencies,
+): Promise<MaterialAcquisitionResult | LexicalMaterialAcquisitionResult | NativeNeutralLiteralMetricResult> {
   const turn = sourceTurnSchema.parse(input);
   const offeredContractVersion = deps.materialContractVersion;
   const contractVersion = offeredContractVersion === undefined
@@ -489,6 +506,14 @@ export async function acquireMaterialTurn(
   if (waClarification && (!verifiedGrant || webGrant || waClarification.contextReader !== deps.contextReader ||
       !turn.text || turn.audio || turn.image || getAiUsageGate() || getCurrentAiUsageScope()))
     throw new TypeError("Native WhatsApp clarification composition mismatch");
+  const offeredNeutralLiteralMetric = deps.neutralLiteralMetric;
+  const neutralLiteralMetric = webBinding?.neutralLiteralMetric === NEUTRAL_LITERAL_METRIC_TEXT;
+  if (offeredNeutralLiteralMetric !== webBinding?.neutralLiteralMetric ||
+      offeredNeutralLiteralMetric !== undefined && offeredNeutralLiteralMetric !== NEUTRAL_LITERAL_METRIC_TEXT)
+    throw new TypeError("Native neutral literal mode mismatch");
+  if (neutralLiteralMetric && (!lexicalRequested || !webGrant || waClarification || verifiedGrant ||
+      !turn.text || turn.audio || turn.image || turn.operation.mealOperation !== null))
+    throw new TypeError("Native neutral literal composition mismatch");
   const boundTerminalAdapter = waClarification?.adapter ?? webBinding?.terminalMetricAdapter;
   const loadOwnedTerminalSnapshot = waClarification?.loadSnapshot ?? webBinding?.loadTerminalMetricSnapshot;
   if (boundTerminalAdapter && (!lexicalRequested || deps.lexicon !== boundTerminalAdapter || !loadOwnedTerminalSnapshot))
@@ -707,6 +732,37 @@ export async function acquireMaterialTurn(
     ? expectedLexicalDigest !== null && await waLexicalDigest() === expectedLexicalDigest : webOperationProven();
   const boundAffirmation = operationProven ? BOUND_UNMEASURED_AFFIRMATION : undefined;
   assertWeb();
+  if (neutralLiteralMetric) {
+    // This pre-extraction diagnostic is not an R6 observation or a scalar
+    // replay. Only the existing admitted native reader owns these bytes.
+    const checkedSource = foodMaterialSourceContextSchema.safeParse(sourceContext);
+    if (!originalTextSource || !originalTextProof || !nativeOriginalText || expectedLexicalDigest === null ||
+        envelope.mealOperation !== null || operationProven ||
+        !checkedSource.success || !isDeepStrictEqual(sourceContext, checkedSource.data) ||
+        sourceContext.associations.length || sourceContext.independence.length ||
+        webLexicalDigest() !== expectedLexicalDigest) throw new TypeError("Native neutral literal authority");
+    const produced = await diagnoseFoodMaterialClarificationEvidence({
+      rawText: originalTextSource.rawText, sourceRef: originalTextSource.sourceRef,
+      modality: "text", ownerUserId: authenticatedOwnerUserId,
+      lexiconRevision: envelope.revisions.lexicon, now: new Date(now.getTime()),
+    }, pinnedLexicon, undefined, undefined, NEUTRAL_LITERAL_METRIC_TEXT);
+    assertWeb();
+    if (webLexicalDigest() !== expectedLexicalDigest) throw new TypeError("Native neutral literal authority lost");
+    const affected = !produced.ok && produced.reason === "unproven-material" &&
+      produced.observations.length === 0 && produced.affected.length === 1 ? produced.affected[0] : null;
+    const measure = affected && !affected.pendingObservation && !affected.writtenMeasureForClarification &&
+      affected.surfaceSpan.sourceRef === originalTextSource.sourceRef
+      ? parseNeutralWrittenAffectedMeasure(affected.neutralWrittenMeasure, originalTextSource.rawText, affected.surfaceSpan)
+      : null;
+    // No fallback into ordinary extraction or C2 on refusal.
+    if (!affected || !measure) return disposition("source_conflict", null, false);
+    assertWeb();
+    return {
+      ...disposition("source_conflict", null, false),
+      status: "neutral_literal_v1", observations: [], decisions: [],
+      neutralAffectedMeasure: { surfaceSpan: affected.surfaceSpan, measure },
+    };
+  }
   let textualUnproven = false, textualUnavailable = false;
   let lexicalProjection: FoodLexicalMaterialObservation[] | null = null;
   const withheldRows: Row[] = [];
