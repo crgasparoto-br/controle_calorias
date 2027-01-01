@@ -2658,6 +2658,122 @@ describe("inactive native Web image-only acquisition, actual H03 extraction boun
     });
   });
 
+  it.each([
+    { mode: "decomposed", label: "cafe\u0301", valid: true },
+    { mode: "astral", label: "caju \u{1F34A}", valid: true },
+    { mode: "literal-replacement", label: "açaí\uFFFD", valid: true },
+    { mode: "ocr-high", label: "\uD800", valid: false },
+    { mode: "ocr-low", label: "\uDFFF", valid: false },
+    { mode: "visual-high", label: "\uD800", valid: false },
+    { mode: "visual-low", label: "\uDFFF", valid: false },
+    { mode: "late-ocr", label: "\uD800", valid: false },
+    { mode: "late-visual", label: "\uDFFF", valid: false },
+  ])("admits only losslessly UTF-8 representable image report text: $mode", async ({ mode, label, valid }) => {
+    const account = await syntheticUser("image-unicode-" + mode), state = fixture();
+    const { input, bytes } = await imageFixture();
+    const mixed = mode === "late-ocr" || mode === "late-visual";
+    const caption = "120 g de pera";
+    const validLabel = valid ? label : "cevada";
+    const block = (name: string, intervening = "") => {
+      const prefix = name + intervening + " ";
+      return { rawText: prefix + "300 g", region: imageRegion,
+        identitySpan: { start: 0, end: name.length },
+        packageMeasureSpan: { start: prefix.length, end: prefix.length + 5 },
+        packageUnitSpan: { start: prefix.length + 4, end: prefix.length + 5 } };
+    };
+    const visual = (name: string) => ({ name, region: imageRegion, count: null });
+    const validBlock = block(validLabel);
+    const ocrBlocks = mode === "ocr-high" || mode === "ocr-low" ? [block(validLabel, label)] :
+      mode === "late-ocr" ? [validBlock, block("trigo", label)] : [validBlock];
+    const visualObservations = mode === "visual-high" || mode === "visual-low" ? [visual(validLabel + label)] :
+      mode === "late-visual" ? [visual(validLabel), visual("trigo" + label)] : [visual(validLabel)];
+    // The isolated code units are transported as valid JSON escapes, not
+    // replacement characters. The same code-unit sequence cannot roundtrip
+    // through UTF-8. Literal U+FFFD and genuine astral pairs remain valid.
+    expect(Buffer.from(label, "utf8").toString("utf8") === label).toBe(valid);
+    const imageReports = { ocrBlocks, visualObservations };
+    expect(JSON.parse(JSON.stringify(imageReports))).toEqual(imageReports);
+    await withNativeRoute(async grant => {
+      const admitted = mixed ? state.prepareMixed(grant) : state.prepareImage(grant);
+      const report = { ...(mixed ? mixedReport(admitted, caption) : empty), ...imageReports };
+      const deps = mixed ? state.mixedDependencies(admitted, report) : state.imageDependencies(admitted, report);
+      const result = await acquireMaterialTurn(admitted.original, account.user.id, deps);
+      expect(result.status).toBe(valid ? "prepared" : "invalid_acquisition");
+      expect(result.acquisition).toEqual({ capability: "MEAL_VISION", attempted: true });
+      expect(result.imagePreparation).toMatchObject({
+        status: "normalized", originalSha256: digestOriginalMaterialTurn(admitted.original),
+        bytesSha256: createHash("sha256").update(bytes).digest("hex"),
+      });
+      expect(parseFoodMultisourceMaterialObservationBatch(result.observations, result.sourceContext).ok).toBe(true);
+      if (valid) {
+        const [visionSource, ocrSource] = result.sourceContext.sources;
+        expect(result.sourceContext.sources).toHaveLength(2);
+        expect(visionSource).toMatchObject({ origin: "vision", rawText: null, status: "available" });
+        expect(ocrSource).toMatchObject({ origin: "ocr", status: "available", rawText: validBlock.rawText,
+          region: imageRegion, mediaSourceRef: visionSource.sourceRef });
+        expect(result.observations).toHaveLength(2);
+        const [ocrRow, visualRow] = result.observations;
+        expect(ocrRow.rawInput).toBe(validBlock.rawText);
+        expect(ocrRow.surfaceSpan).toEqual({ sourceRef: ocrSource.sourceRef, region: imageRegion,
+          span: { start: 0, end: validBlock.rawText.length } });
+        expect(ocrRow.identityHints.foodName).toBe(validLabel);
+        expect(ocrRow.evidence).toContainEqual(expect.objectContaining({
+          field: "identity.foodName", value: validLabel, origin: "ocr", verified: false,
+          anchor: { sourceRef: ocrSource.sourceRef, region: imageRegion, span: validBlock.identitySpan },
+        }));
+        expect(ocrRow.evidence).toContainEqual(expect.objectContaining({
+          field: "quantity.visiblePackageQuantity", value: 300, unit: "g", origin: "ocr", verified: false,
+          anchor: { sourceRef: ocrSource.sourceRef, region: imageRegion, span: validBlock.packageMeasureSpan },
+        }));
+        expect(ocrRow.evidence).toContainEqual(expect.objectContaining({
+          field: "quantity.visiblePackageUnit", value: "g", origin: "ocr", verified: false,
+          anchor: { sourceRef: ocrSource.sourceRef, region: imageRegion, span: validBlock.packageUnitSpan },
+        }));
+        expect(ocrRow.quantityHints).toMatchObject({ value: null, unit: null, visiblePackageQuantity: 300, visiblePackageUnit: "g" });
+        expect(visualRow.identityHints.foodName).toBe(validLabel);
+        expect(visualRow.rawInput).toBeNull();
+        expect(visualRow.evidence).toContainEqual(expect.objectContaining({
+          field: "identity.foodName", value: validLabel, origin: "vision", verified: false,
+          anchor: { sourceRef: visionSource.sourceRef, region: imageRegion, span: null },
+        }));
+        expect(result.decisions).toHaveLength(2);
+        expect(result.decisions.every(decision => decision.materialState === "held" &&
+          decision.quantity.grams === null && decision.nutrition.consumed === null)).toBe(true);
+      } else {
+        // The report's image projection is atomic; no previously valid OCR
+        // or visual sibling survives a malformed image report. An original
+        // unrelated caption remains as authenticated literal evidence.
+        expect(result.sourceContext.sources.map(source => [source.origin, source.status, source.rawText])).toEqual(mixed ?
+          [["text", "available", caption], ["vision", "unavailable", null]] : [["vision", "unavailable", null]]);
+        expect(result.observations).toHaveLength(mixed ? 2 : 1);
+        if (mixed) {
+          const captionRow = result.observations[0];
+          expect(captionRow.rawInput).toBe(caption);
+          expect(captionRow.surfaceSpan).toEqual({ sourceRef: result.sourceContext.sources[0].sourceRef, region: null,
+            span: { start: 0, end: caption.length } });
+          expect(captionRow.quantityHints).toMatchObject({ value: 120, unit: "g" });
+          expect(captionRow.evidence).toContainEqual(expect.objectContaining({ field: "identity.foodName", value: "pera", origin: "text" }));
+        }
+        const unavailable = result.observations.at(-1)!;
+        expect(unavailable.surfaceSpan).toEqual({ sourceRef: result.sourceContext.sources.at(-1)!.sourceRef, span: null, region: null });
+        expect(unavailable.rawInput).toBeNull();
+        expect(unavailable.identityHints.foodName).toBeNull();
+        expect(unavailable.quantityHints).toMatchObject({ value: null, unit: null, visiblePackageQuantity: null, visiblePackageUnit: null });
+        expect(unavailable.evidence).toEqual([]);
+        expect(result.decisions).toEqual([]);
+      }
+      expect(state.transports[0].observedRequests()).toHaveLength(1);
+      expect(state.transports[0].observedProvisionalCalls()).toBe(0);
+      expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+      expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+      expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+      return { status: result.status };
+    }, async request => {
+      const response = await request(mixed ? { text: caption, image: input } : { image: input }, account.token);
+      expect(response.body.result.data.json.status).toBe(valid ? "prepared" : "invalid_acquisition");
+    });
+  });
+
   it.each(["invalid-base64", "mime-mismatch", "unsupported-mime", "malformed-image", "pixel-limit",
     "animated-png", "animated-webp", "png-trailing", "normalization-fallback"] as const)(
     "rejects %s before MEAL_VISION without fallback", async mode => {
