@@ -15,7 +15,7 @@ import {
   nonEmptyText,
   opaqueId,
 } from "./schemaShared";
-import { hasWrittenClarificationContext, readWrittenClarificationPrefix, readWrittenMetricPhrase, WRITTEN_MEASURE_UNITS } from "./linguisticSurface";
+import { hasWrittenClarificationContext, readWrittenClarificationPrefix, readWrittenMetricPhrase, readNeutralTerminalMetricSlots, WRITTEN_MEASURE_UNITS } from "./linguisticSurface";
 import type { Segment } from "./linguisticSurface";
 
 // Schema-owned wire discriminants. Decoding/validation and cross-reference
@@ -649,6 +649,31 @@ const affectedWrittenMeasureSchema = z.strictObject({
   writtenNominal: z.strictObject(writtenLiteralShape),
 });
 export type WrittenAffectedMeasure = z.infer<typeof affectedWrittenMeasureSchema>;
+
+// Internal affected-only variant, never accepted by the legacy parser or
+// any observation schema. A written metric does not classify its neighbor.
+const neutralWrittenMeasureSchema = z.strictObject({
+  profile: z.literal("neutral_literal_v1"),
+  measure: writtenMeasureSchema,
+  writtenNominal: z.null(),
+});
+export type NeutralWrittenAffectedMeasure = z.infer<typeof neutralWrittenMeasureSchema>;
+
+export function parseNeutralWrittenAffectedMeasure(
+  input: unknown, rawInput: string, affected: FoodMaterialClarificationObservation["surfaceSpan"],
+): NeutralWrittenAffectedMeasure | null {
+  const parsed = neutralWrittenMeasureSchema.safeParse(input);
+  const { span, sourceRef, region } = affected;
+  if (!parsed.success || region !== null || !span ||
+      span.start !== rawInput.length - rawInput.trimStart().length ||
+      span.end !== rawInput.trimEnd().length) return null;
+  const slots = readNeutralTerminalMetricSlots(rawInput.slice(span.start, span.end));
+  if (!slots) return null;
+  const projected = { ...slots.measure, start: span.start + slots.measure.start, end: span.start + slots.measure.end };
+  if (!sameWrittenSlot(sourceRef, projected, parsed.data.measure) ||
+      projected.value !== parsed.data.measure.value || projected.unit !== parsed.data.measure.unit) return null;
+  return parsed.data;
+}
 
 const clarificationEvidenceSchema = z.strictObject({
   operatorEvidenceId: opaqueId(),

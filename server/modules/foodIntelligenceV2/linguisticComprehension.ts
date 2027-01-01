@@ -6,14 +6,14 @@
 import { z } from "zod";
 import { DEFAULT_FOOD_LOCALE, FOOD_CONTRACT_LIMITS, FOOD_INPUT_TYPES, FOOD_MATERIAL_CLARIFICATION_OBSERVATION_SCHEMA_VERSION, FOOD_MATERIAL_OBSERVATION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION } from "./contracts";
 import { foodQualifierSchema } from "./schemaShared";
-import { foldFoodSurface, readQuantity, recognizedUnit, splitFoodSurface, trimSpan, readTerminalMetricSlots } from "./linguisticSurface";
+import { foldFoodSurface, readQuantity, recognizedUnit, splitFoodSurface, trimSpan, readTerminalMetricSlots, readNeutralTerminalMetricSlots } from "./linguisticSurface";
 import type { ExplicitIngredientAffirmation, ExplicitIngredientMeasure, ExplicitIngredientNegation, PendingIncrementCue, PendingIncrementMode, FoodQuantitySourceSpans, GovernedUnitAlias, MaterialSegmentSyntax, Segment, Span } from "./linguisticSurface";
 export { foldFoodSurface, splitFoodSurface } from "./linguisticSurface";
 import {
   parseFoodMaterialClarificationObservationBatch, parseFoodMaterialObservationBatch, parseFoodObservation,
   type FoodClarificationEvidence, type FoodMaterialClarificationObservation, type FoodMaterialObservation, type FoodObservation,
 } from "./schemas";
-import { materialClarificationObservationSchema, parseWrittenAffectedMeasure, type WrittenAffectedMeasure } from "./materialObservationSchemas";
+import { materialClarificationObservationSchema, parseWrittenAffectedMeasure, type WrittenAffectedMeasure, parseNeutralWrittenAffectedMeasure, type NeutralWrittenAffectedMeasure } from "./materialObservationSchemas";
 import { isLinguisticLexiconEntryValidAt } from "./linguisticLexiconValidity";
 import { lexicalSourceEvidenceField, lexicalCatalogEvidenceField, type FoodLexicalMaterialObservation } from "./materialLexicalSchemas";
 
@@ -256,6 +256,8 @@ const observationIdForPart = (sourceRef: string, index: number) => sourceRef.sli
 type AffectedMaterial = Pick<FoodObservation, "observationId" | "surfaceSpan">;
 type MaterialProjection = {
   governedTerminalMetricText?: typeof GOVERNED_TERMINAL_METRIC_TEXT;
+  neutralLiteralMetricText?: typeof NEUTRAL_LITERAL_METRIC_TEXT;
+  neutralWritten?: Map<string, NeutralWrittenAffectedMeasure>;
   facts: Map<string, ExplicitIngredientMeasure | ExplicitIngredientNegation | ExplicitIngredientAffirmation | null>;
   proveUnmeasuredAffirmation?: true;
   withheld: Map<number, AffectedMaterial>;
@@ -752,6 +754,42 @@ export async function comprehendFoodLanguage(
         }
       }
     }
+    // An explicitly selected literal-only diagnostic may conserve the metric
+    // without classifying its neighboring token. Existing canonical roles,
+    // known conflicting syntax or lexical entries veto this diagnostic.
+    if (material?.neutralLiteralMetricText === NEUTRAL_LITERAL_METRIC_TEXT &&
+        material.neutralWritten && request.modality === textModality && parsedParts.length === 1 && segmentSyntax &&
+        !segmentSyntax.materialOperator && !segmentSyntax.continuation &&
+        !segmentSyntax.withheldScope && !segmentSyntax.possibleLateVetoScope &&
+        !segmentSyntax.measure && !segmentSyntax.negation && !segmentSyntax.affirmation &&
+        !segmentSyntax.pendingIncrement && !segmentSyntax.ambiguousCommaWritten &&
+        !exactChoice.selected && !exactChoice.competing.length && !observation.alternatives.length &&
+        observation.quantityHints.value === null && observation.quantityHints.unit === null &&
+        observation.identityHints.qualifiers.length === 0) {
+      const food = foodOnlySpan(request.rawText, part);
+      if (food.start === part.start && food.end === part.end &&
+          part.start === request.rawText.length - request.rawText.trimStart().length &&
+          part.end === request.rawText.trimEnd().length) {
+        const terminal = readNeutralTerminalMetricSlots(food.text);
+        if (terminal) {
+          const unclassified = food.text.slice(terminal.unclassifiedSpan.start, terminal.unclassifiedSpan.end);
+          const slots = new Set([unclassified, food.text, terminal.measure.text, terminal.measure.unit].map(value => foldFoodSurface(value)));
+          // Even an ineligible exact entry is a reason to withhold this
+          // neutral diagnostic, not permission to infer absence of a role.
+          const conflict = entries.some(entry =>
+            slots.has(foldFoodSurface(entry.normalizedTerm)) || slots.has(foldFoodSurface(entry.term)));
+          if (!conflict && detectQualifiers(unclassified).length === 0) {
+            const measure = terminal.measure;
+            material.facts.set(observation.observationId, null);
+            material.neutralWritten.set(observation.observationId, {
+              profile: "neutral_literal_v1", writtenNominal: null,
+              measure: { literal: measure.text, value: measure.value, unit: measure.unit,
+                anchor: anchor(request.sourceRef, { start: part.start + measure.start, end: part.start + measure.end }) },
+            });
+          }
+        }
+      }
+    }
     let conflictingUnitPending = false;
     if (material && segmentSyntax) {
       const previous = results.at(-1);
@@ -967,28 +1005,55 @@ export type FoodMaterialClarificationLanguageResult =
       })[];
       observations: FoodMaterialClarificationObservation[] };
 
+type NeutralFoodMaterialClarificationLanguageResult =
+  | Exclude<FoodMaterialClarificationLanguageResult, { reason: "unproven-material" }>
+  | (Omit<Extract<FoodMaterialClarificationLanguageResult, { reason: "unproven-material" }>, "affected"> & {
+      affected: (AffectedMaterial & {
+        pendingObservation?: FoodMaterialClarificationObservation;
+        writtenMeasureForClarification?: WrittenAffectedMeasure;
+        neutralWrittenMeasure?: NeutralWrittenAffectedMeasure;
+      })[];
+    });
+
 /** Pure opt-in lexical production selector, not a source grant. Only the
  * native R6 admission and canonical replay may spend its exact evidence. */
 export const GOVERNED_TERMINAL_METRIC_TEXT = Symbol("governed-terminal-metric-text");
+/** Pure diagnostic selector, never a grant or a learned role. */
+export const NEUTRAL_LITERAL_METRIC_TEXT = Symbol("neutral-literal-metric-text");
 /** Pure selector for the existing canonical affirmation production. A native
  * operation-selection proof, not this symbol, authorizes its consumption. */
 export const BOUND_UNMEASURED_AFFIRMATION = Symbol("bound-unmeasured-affirmation");
 /** Explicit R4 diagnostic: reuses the existing splitter and pending projection.
  * No provider, operation, persistence, or legacy consumer accepts these rows. */
+export function diagnoseFoodMaterialClarificationEvidence(
+  request: LinguisticRequest, lexicon: LinguisticLexiconStore,
+  governedTerminalMetricText: undefined, boundUnmeasuredAffirmation: undefined,
+  neutralLiteralMetricText: typeof NEUTRAL_LITERAL_METRIC_TEXT,
+): Promise<NeutralFoodMaterialClarificationLanguageResult>;
+export function diagnoseFoodMaterialClarificationEvidence(
+  request: LinguisticRequest, lexicon: LinguisticLexiconStore,
+  governedTerminalMetricText?: typeof GOVERNED_TERMINAL_METRIC_TEXT,
+  boundUnmeasuredAffirmation?: typeof BOUND_UNMEASURED_AFFIRMATION,
+): Promise<FoodMaterialClarificationLanguageResult>;
 export async function diagnoseFoodMaterialClarificationEvidence(
   request: LinguisticRequest, lexicon: LinguisticLexiconStore,
   governedTerminalMetricText?: typeof GOVERNED_TERMINAL_METRIC_TEXT,
   boundUnmeasuredAffirmation?: typeof BOUND_UNMEASURED_AFFIRMATION,
-): Promise<FoodMaterialClarificationLanguageResult> {
-  if (!(request.now instanceof Date) || !Number.isFinite(request.now.getTime())) {
+  neutralLiteralMetricText?: typeof NEUTRAL_LITERAL_METRIC_TEXT,
+): Promise<FoodMaterialClarificationLanguageResult | NeutralFoodMaterialClarificationLanguageResult> {
+  if (!(request.now instanceof Date) || !Number.isFinite(request.now.getTime()) ||
+      neutralLiteralMetricText !== undefined && (neutralLiteralMetricText !== NEUTRAL_LITERAL_METRIC_TEXT ||
+        governedTerminalMetricText !== undefined || boundUnmeasuredAffirmation !== undefined)) {
     return { ok: false, reason: "unsupported-input" };
   }
   const snapshot = { ...request, now: new Date(request.now.getTime()) };
   const pending = new Map<string, FoodMaterialObservation>();
   const written = new Map<string, FoodClarificationEvidence>();
   const affectedWritten = new Map<string, WrittenAffectedMeasure>();
+  const neutralWritten = neutralLiteralMetricText === NEUTRAL_LITERAL_METRIC_TEXT
+    ? new Map<string, NeutralWrittenAffectedMeasure>() : undefined;
   const result = await collectFoodMaterialLanguage(snapshot, lexicon, {
-    pending, written, affectedWritten, governedTerminalMetricText,
+    pending, written, affectedWritten, governedTerminalMetricText, neutralLiteralMetricText, neutralWritten,
     proveUnmeasuredAffirmation: boundUnmeasuredAffirmation === BOUND_UNMEASURED_AFFIRMATION ? true : undefined,
     pendingIncrementMode: { allowUnquantified: true, retainWrittenMeasure: true, allowExplicitOwnerAlternatives: true },
   });
@@ -1008,12 +1073,34 @@ export async function diagnoseFoodMaterialClarificationEvidence(
     affected: result.affected.map(row => {
       const pendingObservation = checkedPending.get(row.observationId);
       if (pendingObservation) return { ...row, pendingObservation };
+      const neutral = neutralWritten?.get(row.observationId);
+      if (neutral) {
+        const neutralWrittenMeasure = parseNeutralWrittenAffectedMeasure(neutral, snapshot.rawText, row.surfaceSpan);
+        return neutralWrittenMeasure ? { ...row, neutralWrittenMeasure } : row;
+      }
       const evidence = affectedWritten.get(row.observationId);
       const writtenMeasureForClarification = evidence
         ? parseWrittenAffectedMeasure(evidence, snapshot.rawText, row.surfaceSpan) : null;
       return writtenMeasureForClarification ? { ...row, writtenMeasureForClarification } : row;
     }),
   };
+}
+
+/** The existing linguistic owner selects the sole affected-only literal.
+ * No source grant or downstream observation is implied. The typed affected
+ * variant is exclusive to unproven material; any retained observation or
+ * pending/legacy evidence prevents this neutral projection. */
+export async function diagnoseNeutralLiteralMeasure(
+  request: LinguisticRequest, lexicon: LinguisticLexiconStore,
+  selector: typeof NEUTRAL_LITERAL_METRIC_TEXT,
+): Promise<Readonly<{ surfaceSpan: AffectedMaterial["surfaceSpan"]; measure: NeutralWrittenAffectedMeasure }> | null> {
+  const produced = await diagnoseFoodMaterialClarificationEvidence(request, lexicon, undefined, undefined, selector);
+  if (produced.ok || !("affected" in produced) || produced.observations.length !== 0 ||
+      produced.affected.length !== 1) return null;
+  const affected = produced.affected[0];
+  if (affected.pendingObservation || affected.writtenMeasureForClarification ||
+      !affected.neutralWrittenMeasure) return null;
+  return { surfaceSpan: affected.surfaceSpan, measure: affected.neutralWrittenMeasure };
 }
 
 /** R6 preserves the actual R4 facts, with explicit S2-to-source links.
@@ -1133,6 +1220,7 @@ async function collectFoodMaterialLanguage(
   request: LinguisticRequest, lexicon: LinguisticLexiconStore,
   {
     pending, pendingIncrementMode, written, affectedWritten, proveUnmeasuredAffirmation, governedTerminalMetricText,
+    neutralLiteralMetricText, neutralWritten,
   }: {
     pending?: Map<string, FoodMaterialObservation>;
     pendingIncrementMode?: PendingIncrementMode;
@@ -1140,6 +1228,8 @@ async function collectFoodMaterialLanguage(
     affectedWritten?: Map<string, WrittenAffectedMeasure>;
     proveUnmeasuredAffirmation?: true;
     governedTerminalMetricText?: typeof GOVERNED_TERMINAL_METRIC_TEXT;
+    neutralLiteralMetricText?: typeof NEUTRAL_LITERAL_METRIC_TEXT;
+    neutralWritten?: Map<string, NeutralWrittenAffectedMeasure>;
   } = {},
 ): Promise<FoodMaterialLanguageResult> {
   const [textModality, transcriptModality] = FOOD_INPUT_TYPES;
@@ -1152,7 +1242,7 @@ async function collectFoodMaterialLanguage(
     facts: new Map(), withheld: new Map(),
     lateVetoes: proveUnmeasuredAffirmation ? new Map() : undefined,
     pendingIncrements: pending ? new Map() : undefined, pendingIncrementMode, affectedWritten,
-    proveUnmeasuredAffirmation, governedTerminalMetricText,
+    proveUnmeasuredAffirmation, governedTerminalMetricText, neutralLiteralMetricText, neutralWritten,
   };
   const base = await comprehendFoodLanguage({
     ...request, shouldInterpretResidual: undefined, interpreterVersion: undefined,

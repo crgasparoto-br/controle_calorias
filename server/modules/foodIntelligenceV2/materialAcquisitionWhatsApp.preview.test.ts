@@ -10,7 +10,7 @@ import { acquireMaterialTurn, digestOriginalMaterialTurn } from "./materialAcqui
 import { resolveFoodObservations } from "./resolver";
 import { readMaterialContext } from "./materialAcquisitionContext";
 import { FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION } from "./contracts";
-import type { GovernedLexiconEntry } from "./linguisticComprehension";
+import { NEUTRAL_LITERAL_METRIC_TEXT, type GovernedLexiconEntry } from "./linguisticComprehension";
 import type { InactiveNativeWebClarificationSelection } from "./mealOperationSelection";
 import { getWhatsAppPhoneNumberVariants } from "../../dbImplementation";
 import { createMaterialSyntheticTransport } from "./materialAcquisitionSyntheticTransport";
@@ -612,7 +612,18 @@ describe("H06: isolated real POST to native verified source", () => {
       async handle(req, res) {
         const run = () => withMessageLifecycleService(fixture.service, () =>
           withInactiveVerifiedWhatsAppPost({ ingress, request: req }, fixture.verifiedDeps, nativeLifecycle,
-            admission => consumePrepared(admission, fixture.state)));
+            async admission => {
+              await expect(acquireMaterialTurn(admission.original, admission.authenticatedOwnerUserId, {
+                sourceReader: admission.sourceReader, contextReader: admission.contextReader, now: admission.now,
+                lexicon: fixture.state.deps.lexicon, knowledge: fixture.state.deps.knowledge,
+                materialContractVersion: FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION,
+                skipCommercialNutritionSearch: true, syntheticTransport: fixture.state.deps.syntheticTransport,
+                neutralLiteralMetric: NEUTRAL_LITERAL_METRIC_TEXT,
+              })).rejects.toThrow("Native neutral literal mode mismatch");
+              expect(fixture.state.deps.lexicon.load).not.toHaveBeenCalled();
+              expect(fixture.state.transport.observedRequests()).toHaveLength(0);
+              return consumePrepared(admission, fixture.state);
+            }));
         const result = await run();
         observed.push(result.status === "blocked" ? result : { status: result.status });
         if (result.status === "diagnostic") {
@@ -760,6 +771,17 @@ describe("H06: inactive selected WhatsApp clarification over actual signed POST"
           expect(await bound.snapshotDigest(proof, owned.reader)).toBe(createHash("sha256").update(JSON.stringify(entries)).digest("hex"));
           retainedVerifier.push(() => bound.snapshotDigest(proof, owned.reader));
           return { proposal: undefined };
+        }
+        if (mode === "positive") {
+          await expect(acquireMaterialTurn(admission.original, admission.authenticatedOwnerUserId, {
+            sourceReader: admission.sourceReader, contextReader: admission.contextReader, now: admission.now,
+            lexicon, knowledge: fixture.state.deps.knowledge,
+            materialContractVersion: FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION,
+            skipCommercialNutritionSearch: true, syntheticTransport: fixture.state.deps.syntheticTransport,
+            neutralLiteralMetric: NEUTRAL_LITERAL_METRIC_TEXT,
+          })).rejects.toThrow("Native neutral literal mode mismatch");
+          expect(lexicon.load).not.toHaveBeenCalled();
+          expect(fixture.state.transport.observedRequests()).toHaveLength(0);
         }
         const result = await acquireMaterialTurn(admission.original, admission.authenticatedOwnerUserId, {
           sourceReader: admission.sourceReader, contextReader: admission.contextReader, now: admission.now,
