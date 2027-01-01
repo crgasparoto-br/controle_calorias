@@ -266,7 +266,8 @@ function appendImageReports(turn: SourceTurn, imageRef: string, report: Report,
   const imageSource: Source = { sourceRef: imageRef, origin: "vision", status: availableSourceStatus.value, rawText: null };
   sources.push(imageSource);
   for (const [index, block] of report.ocrBlocks.entries()) {
-    if (!block.rawText.trim() || block.rawText.length > FOOD_CONTRACT_LIMITS.rawText) return false;
+    if (!block.rawText.trim() || block.rawText.length > FOOD_CONTRACT_LIMITS.rawText ||
+        Buffer.from(block.rawText, "utf8").toString("utf8") !== block.rawText) return false;
     const source: Source = {
       sourceRef: ref(turn, `ocr:${index}:${imageRef}`), origin: "ocr", status: availableSourceStatus.value,
       rawText: block.rawText, region: block.region, mediaSourceRef: imageRef,
@@ -307,6 +308,7 @@ function appendImageReports(turn: SourceTurn, imageRef: string, report: Report,
   }
   for (const [index, item] of report.visualObservations.entries()) {
     if (!item.name.trim() || item.name.length > FOOD_CONTRACT_LIMITS.nameText ||
+        Buffer.from(item.name, "utf8").toString("utf8") !== item.name ||
         item.count !== null && item.count > 5000) return false;
     const anchor = { sourceRef: imageRef, span: null, region: item.region };
     const row = baseRow(imageSource, anchor, "image", turn.operation.revisions.lexicon);
