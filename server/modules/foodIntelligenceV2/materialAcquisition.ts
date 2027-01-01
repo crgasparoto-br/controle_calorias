@@ -42,6 +42,7 @@ import { ensureCurrentVerifiedSourceAllowed, isCurrentVerifiedSourceScopeActive 
 import { verifiedGrantForSourceReader, verifiedReaderAdmitsInlineAudio, verifiedReaderAdmitsInlineImage } from "../whatsapp/verifiedTextIngress";
 import { isNativeWebDraftGrantActive, isNativeWebDraftScopeActive, type NativeWebDraftGrant } from "../meals/processDraftHandler";
 import { nativeWebBindingForReader, nativeWebTerminalMetricSnapshotDigest, matchesNativeWebClarificationOperation } from "./materialAcquisitionWeb";
+import { nativeWhatsAppClarificationBindingForReader } from "./materialAcquisitionWhatsApp";
 import { readMaterialContext, type MaterialContextReader } from "./materialAcquisitionContext";
 import { digestOriginalMaterialTurn, materialSourceRef as ref, sourceTurnSchema, originalSourceDigestSchema,
   type SourceTurn, type MaterialOriginalTurnReader } from "./materialAcquisitionSource";
@@ -484,10 +485,14 @@ export async function acquireMaterialTurn(
     throw new TypeError("Native verified source reader required");
   const webBinding = nativeWebBindingForReader(admittedReader);
   const webGrant = webBinding?.grant ?? null;
-  const boundTerminalAdapter = webBinding?.terminalMetricAdapter;
-  const loadOwnedTerminalSnapshot = webBinding?.loadTerminalMetricSnapshot;
+  const waClarification = nativeWhatsAppClarificationBindingForReader(admittedReader);
+  if (waClarification && (!verifiedGrant || webGrant || waClarification.contextReader !== deps.contextReader ||
+      !turn.text || turn.audio || turn.image || getAiUsageGate() || getCurrentAiUsageScope()))
+    throw new TypeError("Native WhatsApp clarification composition mismatch");
+  const boundTerminalAdapter = waClarification?.adapter ?? webBinding?.terminalMetricAdapter;
+  const loadOwnedTerminalSnapshot = waClarification?.loadSnapshot ?? webBinding?.loadTerminalMetricSnapshot;
   if (boundTerminalAdapter && (!lexicalRequested || deps.lexicon !== boundTerminalAdapter || !loadOwnedTerminalSnapshot))
-    throw new TypeError("Native Web lexical composition mismatch");
+    throw new TypeError("Native lexical composition mismatch");
   if (!webGrant && isNativeWebDraftScopeActive()) throw new TypeError("Native Web draft source reader required");
   const nativeInline = turn.audio?.inline;
   const nativeAudioAdmitted = webBinding?.admitsInlineAudio === true;
@@ -508,14 +513,15 @@ export async function acquireMaterialTurn(
       (turn.audio !== undefined) !== nativeAudioAdmitted || (nativeInline !== undefined) !== nativeAudioAdmitted ||
       (turn.image !== undefined) !== nativeImageAdmitted || (nativeImage !== undefined) !== nativeImageAdmitted))
     throw new TypeError("Native Web draft source conflict");
-  // R6 admits exactly one authenticated Web scalar source: original text or
-  // the transcript derived inside this lane from its original inline audio.
-  // Mixed, visual, WhatsApp and caller-supplied transcripts remain excluded.
-  if (lexicalRequested && (!webGrant || turn.image || verifiedGrant || requestedLexicalSuppression !== true ||
-      !(webBinding?.admitsText && turn.text && !turn.audio ||
-        nativeAudioAdmitted && nativeInline && turn.audio?.transcript === null &&
-        turn.audio.confidence === undefined && !turn.text)))
-    throw new TypeError("Native Web lexical acquisition requires a standalone text or inline audio grant and local-only policy");
+  // Existing Web R6 remains unchanged. Only the selected verified text
+  // WhatsApp clarification lane can now consume the same canonical replay.
+  // Default WhatsApp, mixed/visual sources and caller transcripts stay excluded.
+  if (lexicalRequested && (requestedLexicalSuppression !== true ||
+      (!waClarification && (!webGrant || turn.image || verifiedGrant ||
+        !(webBinding?.admitsText && turn.text && !turn.audio ||
+          nativeAudioAdmitted && nativeInline && turn.audio?.transcript === null &&
+          turn.audio.confidence === undefined && !turn.text)))))
+    throw new TypeError("Native lexical acquisition requires an admitted scalar source and local-only policy");
   const assertWeb = () => {
     if (webGrant && !isNativeWebDraftGrantActive(webGrant, authenticatedOwnerUserId))
       throw new TypeError("Native Web draft authority lost");
@@ -687,13 +693,20 @@ export async function acquireMaterialTurn(
     rawText: originalTextSource.rawText, lexicalAtUtc,
   } : null;
   const expectedLexicalDigest = nativeOriginalText ? createHash("sha256").update(JSON.stringify(entries)).digest("hex") : null;
-  const nativeLexicalDigest = () => nativeOriginalText && originalTextProof
+  const webLexicalDigest = () => nativeOriginalText && originalTextProof
     ? nativeWebTerminalMetricSnapshotDigest(nativeOriginalText.reader, originalTextProof, pinnedLexicon) : null;
-  if (nativeOriginalText && nativeLexicalDigest() !== expectedLexicalDigest)
-    throw new TypeError("Native Web original text lexical authority lost");
-  const operationProven = () => !!nativeOriginalText && !!originalTextProof &&
+  const waLexicalDigest = () => waClarification && originalTextProof
+    ? waClarification.snapshotDigest(originalTextProof, pinnedLexicon) : Promise.resolve(null);
+  const webOperationProven = () => !!nativeOriginalText && !!originalTextProof &&
     matchesNativeWebClarificationOperation(nativeOriginalText.reader, originalTextProof);
-  const boundAffirmation = operationProven() ? BOUND_UNMEASURED_AFFIRMATION : undefined;
+  // Preserve the synchronous Web grant checks; only the selected WhatsApp
+  // lane suspends for persistent-claim/source revalidation.
+  if (nativeOriginalText && (waClarification ? await waLexicalDigest() : webLexicalDigest()) !== expectedLexicalDigest)
+    throw new TypeError("Native original text lexical authority lost");
+  const operationProven = waClarification
+    ? expectedLexicalDigest !== null && await waLexicalDigest() === expectedLexicalDigest : webOperationProven();
+  const boundAffirmation = operationProven ? BOUND_UNMEASURED_AFFIRMATION : undefined;
+  assertWeb();
   let textualUnproven = false, textualUnavailable = false;
   let lexicalProjection: FoodLexicalMaterialObservation[] | null = null;
   const withheldRows: Row[] = [];
@@ -829,11 +842,17 @@ export async function acquireMaterialTurn(
         skipCommercialNutritionSearch: true,
       });
     assertWeb();
-    if (nativeOriginalText && (nativeLexicalDigest() !== expectedLexicalDigest ||
-        !!boundAffirmation !== operationProven()))
-      throw new TypeError("Native Web original text clarification authority lost");
+    if (nativeOriginalText && ((waClarification ? await waLexicalDigest() : webLexicalDigest()) !== expectedLexicalDigest ||
+        !!boundAffirmation !== (waClarification ? expectedLexicalDigest !== null && await waLexicalDigest() === expectedLexicalDigest :
+          webOperationProven())))
+      throw new TypeError("Native original text clarification authority lost");
+    assertWeb();
     const clarificationProposal = boundAffirmation && expectedLexicalDigest !== null ? deriveInactiveIngredientClarification(
       lexicalRows, decisions, sourceContext, envelope, originalDigest, expectedLexicalDigest, lexicalAtUtc) : null;
+    if (waClarification && !clarificationProposal)
+      throw new TypeError("Native WhatsApp clarification proposal unavailable");
+    if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
+    assertWeb();
     return { ...disposition("prepared", capability, acquired.attempted), observations: lexicalRows, decisions,
       ...(clarificationProposal ? { clarificationProposal } : {}) };
   }

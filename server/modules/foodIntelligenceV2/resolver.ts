@@ -10,6 +10,7 @@ import { isDeepStrictEqual } from "node:util";
 import { diagnoseFoodMaterialClarificationEvidence, foldFoodSurface, projectFoodLexicalMaterialObservation,
   isLexicalMaterialScalarCandidate, GOVERNED_TERMINAL_METRIC_TEXT, BOUND_UNMEASURED_AFFIRMATION, type LinguisticLexiconStore } from "./linguisticComprehension";
 import { nativeWebTerminalMetricSnapshotDigest, matchesNativeWebClarificationOperation } from "./materialAcquisitionWeb";
+import { nativeWhatsAppClarificationBindingForReader } from "./materialAcquisitionWhatsApp";
 import { normalizeFoodName } from "../../../scripts/import-foods/normalize_food_name";
 import { FOOD_CONTRACT_LIMITS, FOOD_QUANTITY_EPSILON, FOOD_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION, normalizeUnitToken } from "./contracts";
 import { wholeQuantityEvidenceField, unresolvedStatus } from "./materialObservationSchemas";
@@ -1063,22 +1064,25 @@ export async function resolveFoodObservations(
     const originalText = sourceContext.data.sources.length === 1 && sourceContext.data.sources[0].origin === "text" &&
       sourceContext.data.sources[0].status === availableSourceStatus.value
       ? sourceContext.data.sources[0] : null;
-    const boundNativeDigest = () => nativeOriginalText && originalText && lexicalAuthority && lexicon &&
-      lexicalProfile && sourceContext.data.associations.length === 0 && sourceContext.data.independence.length === 0 &&
-      Number.isFinite(lexicalAuthority.now.getTime()) ? nativeWebTerminalMetricSnapshotDigest(nativeOriginalText.reader, {
+    const waClarification = nativeOriginalText ? nativeWhatsAppClarificationBindingForReader(nativeOriginalText.reader) : null;
+    const originalTextProof = nativeOriginalText && originalText && lexicalAuthority &&
+      Number.isFinite(lexicalAuthority.now.getTime()) ? {
         originalDigest: nativeOriginalText.originalDigest, operation: execution,
         sourceRef: originalText.sourceRef, rawText: originalText.rawText,
         lexicalAtUtc: lexicalAuthority.now.toISOString(),
-      }, lexicon) : null;
-    const expectedNativeDigest = boundNativeDigest();
-    if (nativeOriginalText && expectedNativeDigest === null) throw new TypeError("Native Web lexical snapshot authority");
-    const operationProven = () => !!nativeOriginalText && !!originalText && !!lexicalAuthority &&
-      expectedNativeDigest !== null && matchesNativeWebClarificationOperation(nativeOriginalText.reader, {
-        originalDigest: nativeOriginalText.originalDigest, operation: execution,
-        sourceRef: originalText.sourceRef, rawText: originalText.rawText,
-        lexicalAtUtc: lexicalAuthority.now.toISOString(),
-      });
-    const boundAffirmation = operationProven() ? BOUND_UNMEASURED_AFFIRMATION : undefined;
+      } : null;
+    const scopeEligible = lexicalProfile && sourceContext.data.associations.length === 0 && sourceContext.data.independence.length === 0;
+    const webNativeDigest = () => nativeOriginalText && originalTextProof && lexicon && scopeEligible
+      ? nativeWebTerminalMetricSnapshotDigest(nativeOriginalText.reader, originalTextProof, lexicon) : null;
+    const waNativeDigest = () => waClarification && originalTextProof && lexicon && scopeEligible
+      ? waClarification.snapshotDigest(originalTextProof, lexicon) : Promise.resolve(null);
+    const expectedNativeDigest = waClarification ? await waNativeDigest() : webNativeDigest();
+    if (nativeOriginalText && expectedNativeDigest === null) throw new TypeError("Native lexical snapshot authority");
+    const webOperationProven = () => !!nativeOriginalText && !!originalTextProof &&
+      expectedNativeDigest !== null && matchesNativeWebClarificationOperation(nativeOriginalText.reader, originalTextProof);
+    const operationProven = waClarification ? expectedNativeDigest !== null && await waNativeDigest() === expectedNativeDigest :
+      webOperationProven();
+    const boundAffirmation = operationProven ? BOUND_UNMEASURED_AFFIRMATION : undefined;
     // The selected clarification mode requires raw canonical agreement.
     // A padded or otherwise normalized operation/source/row is not exact.
     if (boundAffirmation && (!isDeepStrictEqual(envelopeInput, execution) ||
@@ -1096,10 +1100,17 @@ export async function resolveFoodObservations(
     const canonical = await canonicalScalarProof(
       observations, sourceContext.data, execution.revisions.lexicon, lexicalAuthority, lexicalProfile,
       nativeOriginalText ? GOVERNED_TERMINAL_METRIC_TEXT : undefined, boundAffirmation);
-    if (nativeOriginalText && (boundNativeDigest() !== expectedNativeDigest ||
+    if (nativeOriginalText && ((waClarification ? await waNativeDigest() : webNativeDigest()) !== expectedNativeDigest ||
         canonical && canonical.proof.lexiconSnapshotDigest !== expectedNativeDigest ||
-        !!boundAffirmation !== operationProven()))
-      throw new TypeError("Native Web lexical snapshot authority lost");
+        !!boundAffirmation !== (waClarification ? expectedNativeDigest !== null && await waNativeDigest() === expectedNativeDigest :
+          webOperationProven())))
+      throw new TypeError("Native lexical snapshot authority lost");
+    // This inactive WhatsApp scope is proposal-only. Do not let an unsupported
+    // or independent row reach nutrition/C2; canonical replay must prove the
+    // actual material-bearing owner, which is always held below.
+    if (waClarification && (!canonical || !boundAffirmation || observations.length !== 1 ||
+        observations[0].materialClaims.length === 0))
+      throw new TypeError("Native WhatsApp clarification material authority");
     const scalarProof = canonical?.proof ?? null;
     if (scalarProof) context.now = new Date(scalarProof.lexicalAtUtc);
     // An unresolved owner may affect any non-independent observation. Explicit
@@ -1164,6 +1175,10 @@ export async function resolveFoodObservations(
       return lexicalProfile ? foodLexicalMaterialResolutionDecisionSchema.parse(decision)
         : foodMaterialResolutionDecisionSchema.parse(decision);
     }));
+    // The final await above can outlive a grant even with a valid replay.
+    // Do not return a retained proof from either native lane after its authority ends.
+    if (nativeOriginalText && (waClarification ? await waNativeDigest() : webNativeDigest()) !== expectedNativeDigest)
+      throw new TypeError("Native lexical snapshot authority lost");
     // Each row is parsed before its promise settles, as in R5. A foreign
     // decision revision is never dropped or converted to satisfy an overload.
     if (lexicalProfile) {
