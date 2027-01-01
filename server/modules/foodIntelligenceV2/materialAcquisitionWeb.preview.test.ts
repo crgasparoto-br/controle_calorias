@@ -2560,6 +2560,104 @@ describe("inactive native Web image-only acquisition, actual H03 extraction boun
     expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { mode: "lower", metric: "0,25 kg", unit: "kg", value: 0.25, accepted: true },
+    { mode: "upper", metric: "0,25 KG", unit: "kg", value: 0.25, accepted: true },
+    { mode: "mixed", metric: "125 mL", unit: "ml", value: 125, accepted: true },
+    { mode: "truncated-unit", metric: "0,25 KG", unit: "kg", value: 0.25, accepted: false },
+    { mode: "extended-unit", metric: "0,25 KG", unit: "kg", value: 0.25, accepted: false },
+    { mode: "other-suffix", metric: "0,25 KG", unit: "kg", value: 0.25, accepted: false },
+    { mode: "truncated-measure", metric: "0,25 KG", unit: "kg", value: 0.25, accepted: false },
+    { mode: "missing-measure", metric: "0,25 KG", unit: "kg", value: 0.25, accepted: false },
+    { mode: "missing-unit", metric: "0,25 KG", unit: "kg", value: 0.25, accepted: false },
+    { mode: "ambiguous-decimal", metric: "1,234 KG", unit: "kg", value: 0, accepted: false },
+    { mode: "outside-block", metric: "0,25 KG", unit: "kg", value: 0.25, accepted: false },
+    { mode: "foreign-text", metric: "0,25 KG", unit: "kg", value: 0.25, accepted: false },
+  ])("preserves the exact OCR package metric without consumption: $mode", async ({ mode, metric, unit, value, accepted }) => {
+    const account = await syntheticUser("ocr-package-" + mode), state = fixture();
+    const { input, bytes } = await imageFixture();
+    // Actual authenticated image normalization and MEAL_VISION executor,
+    // with synthetic reported OCR at the existing external boundary. This
+    // is not an assertion that the fixture pixels contain this text.
+    const prefix = mode === "other-suffix" ? "cevada KG " : "cevada ";
+    const rawText = prefix + metric;
+    const measureSpan = { start: prefix.length, end: rawText.length };
+    const unitSpan = { start: rawText.length - unit.length, end: rawText.length };
+    const reportedMeasureSpan = mode === "missing-measure" ? null :
+      mode === "truncated-measure" ? { ...measureSpan, end: measureSpan.end - 1 } : measureSpan;
+    const reportedUnitSpan = mode === "missing-unit" ? null :
+      mode === "truncated-unit" ? { ...unitSpan, start: unitSpan.start + 1 } :
+      mode === "extended-unit" ? { ...unitSpan, start: unitSpan.start - 1 } :
+      mode === "other-suffix" ? { start: prefix.indexOf("KG"), end: prefix.indexOf("KG") + 2 } :
+      mode === "outside-block" ? { start: rawText.length, end: rawText.length + unit.length } : unitSpan;
+    const report = { ...empty,
+      textualOccurrences: mode === "foreign-text" ? [{ sourceRef: "foreign-source", span: { start: 0, end: 1 } }] : [],
+      ocrBlocks: [{ rawText, region: imageRegion, identitySpan: { start: 0, end: 6 },
+        packageMeasureSpan: reportedMeasureSpan, packageUnitSpan: reportedUnitSpan }],
+    };
+    const expectedStatus = accepted ? "prepared" : mode === "foreign-text" ? "source_conflict" : "invalid_acquisition";
+    await withNativeRoute(async grant => {
+      const admitted = state.prepareImage(grant);
+      const result = await acquireMaterialTurn(admitted.original, account.user.id, state.imageDependencies(admitted, report));
+      expect(result.status).toBe(expectedStatus);
+      expect(result.acquisition).toEqual({ capability: "MEAL_VISION", attempted: true });
+      expect(result.imagePreparation).toMatchObject({
+        status: "normalized", originalSha256: digestOriginalMaterialTurn(admitted.original),
+        bytesSha256: createHash("sha256").update(bytes).digest("hex"),
+      });
+      expect(result.observations).toHaveLength(1);
+      expect(parseFoodMultisourceMaterialObservationBatch(result.observations, result.sourceContext).ok).toBe(true);
+      const row = result.observations[0];
+      expect(row.materialClaims).toEqual([]);
+      expect(row.quantityHints.value).toBeNull();
+      expect(row.quantityHints.unit).toBeNull();
+      if (accepted) {
+        const ocr = result.sourceContext.sources.find(source => source.origin === "ocr");
+        const vision = result.sourceContext.sources.find(source => source.origin === "vision");
+        expect(result.sourceContext.sources).toHaveLength(2);
+        expect(ocr).toMatchObject({ origin: "ocr", status: "available", rawText, region: imageRegion,
+          mediaSourceRef: vision?.sourceRef });
+        expect(row.rawInput).toBe(rawText);
+        expect(row.surfaceSpan).toEqual({ sourceRef: ocr?.sourceRef, region: imageRegion,
+          span: { start: 0, end: rawText.length } });
+        expect(row.identityHints.foodName).toBe("cevada");
+        expect(row.quantityHints).toMatchObject({ visiblePackageQuantity: value, visiblePackageUnit: unit });
+        const quantityEvidence = row.evidence.filter(item => item.field === "quantity.visiblePackageQuantity");
+        const unitEvidence = row.evidence.filter(item => item.field === "quantity.visiblePackageUnit");
+        expect(quantityEvidence).toHaveLength(1);
+        expect(unitEvidence).toHaveLength(1);
+        expect(quantityEvidence[0]).toMatchObject({ value, unit, origin: "ocr", verified: false, sourceId: null,
+          anchor: { sourceRef: ocr?.sourceRef, span: measureSpan, region: imageRegion } });
+        expect(unitEvidence[0]).toMatchObject({ value: unit, unit: null, origin: "ocr", verified: false, sourceId: null,
+          anchor: { sourceRef: ocr?.sourceRef, span: unitSpan, region: imageRegion } });
+        expect(row.rawInput?.slice(unitSpan.start, unitSpan.end)).toBe(metric.slice(-unit.length));
+        expect(row.rawInput?.slice(measureSpan.start, measureSpan.end)).toBe(metric);
+        expect(result.decisions).toHaveLength(1);
+        expect(result.decisions[0]).toMatchObject({ materialState: "held",
+          quantity: { grams: null }, nutrition: { consumed: null } });
+      } else {
+        expect(result.sourceContext.sources).toHaveLength(1);
+        expect(result.sourceContext.sources[0]).toMatchObject({ origin: "vision", status: "unavailable", rawText: null });
+        expect(row.rawInput).toBeNull();
+        expect(row.identityHints.foodName).toBeNull();
+        expect(row.quantityHints).toMatchObject({ visiblePackageQuantity: null, visiblePackageUnit: null });
+        expect(row.evidence).toEqual([]);
+        expect(result.decisions).toEqual([]);
+      }
+      const calls = state.transports[0].observedRequests();
+      expect(calls).toHaveLength(1);
+      const content = (calls[0].request.input as { content: { type: string }[] }[])[0].content;
+      expect(content.filter(part => part.type === "input_image")).toHaveLength(1);
+      expect(state.transports[0].observedProvisionalCalls()).toBe(0);
+      expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+      expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+      expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+      return { status: result.status };
+    }, async request => {
+      expect((await request({ image: input }, account.token)).body.result.data.json.status).toBe(expectedStatus);
+    });
+  });
+
   it.each(["invalid-base64", "mime-mismatch", "unsupported-mime", "malformed-image", "pixel-limit",
     "animated-png", "animated-webp", "png-trailing", "normalization-fallback"] as const)(
     "rejects %s before MEAL_VISION without fallback", async mode => {

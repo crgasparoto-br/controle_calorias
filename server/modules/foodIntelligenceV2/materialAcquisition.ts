@@ -287,9 +287,15 @@ function appendImageReports(turn: SourceTurn, imageRef: string, report: Report,
       const metric = written && readWrittenMetricPhrase({
         text: written, start: block.packageMeasureSpan.start, end: block.packageMeasureSpan.end,
       }, []);
-      if (!metric || metric.writtenNominal !== null || unitLiteral !== metric.measure.unit ||
-          block.packageUnitSpan.start < block.packageMeasureSpan.start ||
-          block.packageUnitSpan.end !== block.packageMeasureSpan.end) return false;
+      // The canonical parser proves the complete written metric and its
+      // canonical unit. The DTO must identify the exact literal suffix, not
+      // use the canonical spelling as a substitute for the original bytes.
+      if (!metric || metric.writtenNominal !== null ||
+          metric.measure.start !== block.packageMeasureSpan.start ||
+          metric.measure.end !== block.packageMeasureSpan.end ||
+          block.packageUnitSpan.start !== metric.measure.end - metric.measure.unit.length ||
+          block.packageUnitSpan.end !== metric.measure.end ||
+          unitLiteral !== metric.measure.text.slice(-metric.measure.unit.length)) return false;
       row.quantityHints.visiblePackageQuantity = metric.measure.value;
       row.quantityHints.visiblePackageUnit = metric.measure.unit;
       reportEvidence(row, "quantity.visiblePackageQuantity", metric.measure.value, metric.measure.unit, "ocr",
