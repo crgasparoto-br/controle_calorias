@@ -142,6 +142,8 @@ export type FoodQuantitySourceSpans = {
   /** Internal syntactic witness: incomplete verbal decimal must not become a counted food. */
   spokenDecimalCandidate?: true;
   spokenDecimalMetric?: true;
+  /** Internal terminal witness only: require the physical phrase to end at its unit. */
+  isolatedPhysicalMetric?: true;
 };
 
 /** The same pinned lexical scope used by the caller, not a new food authority. */
@@ -287,11 +289,13 @@ export function readQuantity(
       const secondMetric = new RegExp("(?:^|[ \\t])(?:" + quantityPattern + "|zero)(?:[ \\t]+(?:" +
         spokenDecimalMarker + ")[ \\t]+(?:" + fractional + "))?[ \\t]+(?:" + unitPattern + ")\\b", "iu");
       const uncertainRange = /^(?:a|at[eé]|ou)[ \t]+/iu;
-      if (value <= 0 || !isLosslessWrittenDecimal(decimal, value) || !name ||
+      const isolated = sourceSpans?.isolatedPhysicalMetric === true && !name &&
+        consumed === source.length && !endConnector.test(source);
+      if (value <= 0 || !isLosslessWrittenDecimal(decimal, value) || !isolated && (!name ||
           !nominalShape.test(name) || nonNominalWord.test(foldFoodSurface(name)) ||
           uncertainRange.test(name) ||
           new RegExp("^(?:" + quantityPattern + "|zero)(?=\\s|$)", "iu").test(name) ||
-          secondMetric.test(name)) return unresolved();
+          secondMetric.test(name))) return unresolved();
       if (hasProtectedPhrase(source.slice(0, consumed), spokenContext?.protectedTerms ?? [])) {
         if (sourceSpans) delete sourceSpans.spokenDecimalCandidate;
         return { value: null, unit: null, name: source, servingText: null, uncertain: false };
@@ -705,6 +709,57 @@ export function readNeutralTerminalMetricSlots(source: string) {
   const slots = readTerminalMetricSlots(source, []);
   return slots && !indefiniteScopeBlocked({ text: source, start: 0, end: source.length },
     enclosingIndefiniteRanges(source)) ? { unclassifiedSpan: slots.name, measure: slots.measure } : null;
+}
+
+
+/** Terminal physical occurrence, not a nominal or a food/ingredient binding.
+ * Require the entire semicolon-bounded source clause, never a soft-split
+ * fragment or a period-separated sentence. The last punctuation mark is
+ * outside the metric anchor. No vocabulary of foods or roles is consulted. */
+export function readTerminalUnboundMetricSlots(
+  raw: string, scope: Span, units: readonly GovernedUnitAlias[] = [],
+  protectedTerms: readonly string[] = [],
+) {
+  if (scope.start < 0 || scope.end > raw.length || scope.end <= scope.start) return null;
+  const hardStart = raw.lastIndexOf(";", scope.start - 1) + 1;
+  const hardEndAt = raw.indexOf(";", scope.end);
+  const clause = trimSpan(raw, hardStart, hardEndAt < 0 ? raw.length : hardEndAt);
+  if (!clause || clause.start !== scope.start || clause.end !== scope.end ||
+      /[;\r\n]/u.test(clause.text) || hasProtectedPhrase(clause.text, protectedTerms) ||
+      indefiniteScopeBlocked(clause, enclosingIndefiniteRanges(raw))) return null;
+  const surface = clause.text.endsWith(".") ? clause.text.slice(0, -1) : clause.text;
+  const precedingShape = new RegExp("^" + nominalWordPattern + "(?:[ \\t]+" + nominalWordPattern + ")*$", "u");
+  for (const boundary of surface.matchAll(/[ \t]+(?=\S)/gu)) {
+    const at = boundary.index + boundary[0].length;
+    const prefix = surface.slice(0, boundary.index);
+    const literal = surface.slice(at);
+    if (literal.length > FOOD_CONTRACT_LIMITS.shortText) continue;
+    const slots: FoodQuantitySourceSpans = { isolatedPhysicalMetric: true };
+    const amount = readQuantity(literal, units, true, slots);
+    const unit = WRITTEN_MEASURE_UNITS.find(item => item === amount.unit);
+    if (unit === undefined || amount.value === null || !Number.isFinite(amount.value) ||
+        amount.value <= 0 || amount.name || amount.uncertain || amount.governedAlias ||
+        slots.quantity?.start !== 0 || slots.quantity.end !== literal.length) continue;
+    const unitTail = new RegExp("(" + unitPattern + ")$", "iu").exec(literal);
+    if (!unitTail || recognizedUnit(unitTail[1]) !== unit) continue;
+    // Existing literal decimal rule refuses non-round-trippable numbers.
+    const numeric = quantified.exec(literal)?.[1];
+    if (numeric && /^[0-9]+(?:[,.][0-9]+)?$/u.test(numeric) &&
+        !slots.spokenDecimalMetric && !isLosslessWrittenDecimal(numeric, amount.value)) continue;
+    const words = prefix.split(/[ \t]+/u);
+    // A complete suffix is not permission to select it from a scope that
+    // also contains another quantity, malformed attachment or operator.
+    // Preserve the entire raw clause as affected; emit no measured descriptor.
+    if (!precedingShape.test(prefix) ||
+        words.some(word => parseNumber(word) !== null || recognizedUnit(word) !== null) ||
+        nonNominalWord.test(foldFoodSurface(words[0])) ||
+        nonNominalWord.test(foldFoodSurface(words.at(-1)!))) return { kind: "held" as const };
+    return { kind: "literal" as const,
+      prefix: { start: clause.start, end: clause.start + boundary.index, text: prefix },
+      unitLiteral: unitTail[1], measure: { start: clause.start + at, end: clause.start + surface.length,
+        text: literal, value: amount.value, unit } };
+  }
+  return null;
 }
 
 function enclosingIndefiniteRanges(text: string): Span[] {

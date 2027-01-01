@@ -249,6 +249,41 @@ Cada execução recebe um envelope interno versionado com `traceId`, chave idemp
 
 A decisão material opt-in revisão 4 mantém as invariantes da revisão 3 e registra o R6 intacto, os mesmos digests/disposições e o perfil `r6-lexical-source-exact` ou prova nula. Antes de qualquer lookup, o mesmo produtor R4 opera sobre a fonte autorizada, com um snapshot lexical único, proprietário, revisão e relógio do adaptador fixados. O lote deve coincidir integralmente com a projeção R6 canônica, inclusive todos os vínculos S2, medidas, hipóteses e identificadores. Não interpretar novamente o wire nem convertê-lo a R2. Ausência, revogação, expiração, outro proprietário, discrepância ou referência opaca sem vínculo recusam a prova ou conservam retenção/clarificação, conforme a etapa; ambiguidade, porção vaga, qualificadores materiais, pendência ou falta de prova da medida física não autorizam resolução. O perfil admite ao C2 somente S2 inequivocamente selecionado de termo canônico nominal/unidade física, com ocorrência original comprovada, sem hipóteses concorrentes ou pendência. `targetRef` de variante alimentar não é `variantId` e permanece hipótese retida até existir vínculo governado independente. Na consulta local já existente, o C2 deve resolver a forma canônica exata por conhecimento governado, sem aceitar família genérica, alias concorrente ou variante com rótulo diferente; resultado parcial ou incompatível não gera proposta. Este recorte é somente leitura, sem callback provisório externo, promoção, gravação ou consumidor ativo. Digest de snapshot, por si só, não é autenticidade. Nenhuma mudança de calibração, critérios, A3, autorização de operação, dívida ou V2 OFF.
 
+#### Conservação de medida terminal sem dono comprovado (#1341/#1298)
+
+**Decisão de produto, 01/01/2027, preparação inativa autorizada.** A família
+material de diagnóstico R4 admite um perfil interno, exclusivamente opt-in,
+`terminal_unbound_metric_v1`, em `affected`, separado dos leitores/retornos
+anteriores e de `neutral_literal_v1`. Não é uma revisão de
+`FoodObservation`, não materializa observação nem autoriza decisão.
+Quando uma cláusula textual/transcrita inteira, isolada por ponto e vírgula ou
+limites do turno, contém uma medida física terminal inequívoca, conservar o
+literal, valor, unidade e âncora UTF-16 exata na fonte original. O recorte
+admite a gramática numérica escrita/por extenso e unidades físicas g, kg, ml
+já existentes; o ponto final isolado não integra o literal da medida. A
+superfície precedente permanece não classificada e não constitui nome ou
+ocorrência proprietária comprovada. A forma exige `writtenNominal: null` e
+`binding: {status: unresolved, reason: owner_unknown}`. Valores iguais em
+cláusulas independentes conservam âncoras distintas. A medida não vira
+`quantityHints`, ingrediente, incremento, porção, identidade ou proposta;
+nenhuma hipótese de dono ganha autoridade por adjacência. Preservar irmãos
+somente sob o particionamento material existente, sem expandir fronteiras
+por vírgula, conjunção, período interno ou quebra de linha neste recorte.
+Conflitos lexicais, termos protegidos, operadores, negações, qualificadores,
+escopo retido, múltiplas medidas na mesma cláusula e sintaxe truncada ou
+ambígua não admitem nova projeção. Se a mesma produção identifica uma
+medida terminal física mas a cláusula não prova uma ocorrência isolada,
+reter o escopo bruto integral em `affected`, sem descriptor de cauda nem
+crédito quantitativo. O produtor reaproveita uma única leitura
+lexical do contexto; a validação runtime confere a forma fechada e rederiva
+a medida/âncora na fonte, sem autenticar fonte ou papel. Um perfil desconhecido,
+contraditório ou modificado é recusado. R2/R3/R4/R5/R6 e perfis/consumidores
+anteriores continuam estritos. Não há acesso a S3/C2, persistência, operação,
+ativação, mudanças de flags ou produção. A prova de conservação da medida
+sem dono é distinta da prova de quantidade inteira e do vínculo exigidos em
+#1341; não recalcular ou aprovar universos históricos nem dispensar prova
+prospectiva independente.
+
 ### 4.1. Camada de Compreensão Linguística
 
 A entrada do sistema é linguagem humana: texto digitado, transcrição de áudio, OCR de rótulo, legenda de imagem. A mesma intenção alimentar chega em formas muito diferentes — acento ausente, abreviação, gíria, regionalismo, erro de digitação, erro de transcrição, ordem variável, plural/singular, vírgula ou ponto decimal, numerais escritos, apelido pessoal.

@@ -4,6 +4,7 @@ import {
   diagnoseFoodMaterialClarificationEvidence,
   diagnoseNeutralLiteralMeasure,
   NEUTRAL_LITERAL_METRIC_TEXT,
+  TERMINAL_UNBOUND_METRIC,
   diagnoseFoodMaterialUnquantifiedIncrements,
   type GovernedLexiconEntry,
   type LinguisticRequest,
@@ -13,7 +14,7 @@ import {
   type FoodMaterialClarificationObservation,
 } from "./schemas";
 
-import { parseNeutralWrittenAffectedMeasure, parseWrittenAffectedMeasure } from "./materialObservationSchemas";
+import { parseNeutralWrittenAffectedMeasure, parseWrittenAffectedMeasure, parseTerminalUnboundMeasure } from "./materialObservationSchemas";
 
 const request = (rawText: string): LinguisticRequest => ({
   rawText, sourceRef: "fixture:clarification-lcl", modality: "text",
@@ -286,5 +287,132 @@ describe("N8-20: disposition of the original text, not a reply proposal", () => 
     })).toEqual({ status: "unavailable", reason: "diagnostic-failed" });
     expect(await inspectInactiveOriginalClarificationDisposition({ ...input, rawText: "café" }, lexicon()))
       .toEqual({ status: "no-material-question" });
+  });
+});
+
+describe("terminal metric occurrence without established owner, only the new explicit LCL profile", () => {
+  const select = (raw: string, modality: LinguisticRequest["modality"],
+    entries: GovernedLexiconEntry[] = []) => diagnoseFoodMaterialClarificationEvidence(
+      { ...request(raw), modality }, lexicon(entries), undefined, undefined, TERMINAL_UNBOUND_METRIC);
+
+  it.each([
+    ["Bolo de caneca 35,5 g; crepe com leite; banana cinco g.", [
+      ["35,5 g", 35.5, "g"], ["cinco g", 5, "g"],
+    ]],
+    ["Pe\u0302ra 12,5 g; Pêra 12.5g", [["12,5 g", 12.5, "g"], ["12.5g", 12.5, "g"]]],
+    ["Nabo 25.5 g; Manga 120 ml; Pera trinta e cinco g", [
+      ["25.5 g", 25.5, "g"], ["120 ml", 120, "ml"], ["trinta e cinco g", 35, "g"],
+    ]],
+    ["Pera dois vírgula cinco g; Nabo meia kg; Manga 1/2 kg", [
+      ["dois vírgula cinco g", 2.5, "g"], ["meia kg", 0.5, "kg"], ["1/2 kg", 0.5, "kg"],
+    ]],
+    ["🍊; Pera 5 gramas; Nabo 5 g; Manga 1 e meio g.", [
+      ["5 gramas", 5, "g"], ["5 g", 5, "g"], ["1 e meio g", 1.5, "g"],
+    ]],
+  ] as const)("conserves exact metric occurrences without choosing their owner: %s", async (raw, expected) => {
+    for (const modality of ["text", "audio_transcript"] as const) {
+      const result = await select(raw, modality);
+      if (result.ok || result.reason !== "unproven-material") throw Error("expected affected result");
+      const metrics = result.affected.flatMap(row => row.terminalUnboundMeasure ? [{
+        scope: row.surfaceSpan, value: row.terminalUnboundMeasure,
+      }] : []);
+      expect(metrics).toHaveLength(expected.length);
+      expect(metrics.map(({ value }) => [value.measure.literal, value.measure.value, value.measure.unit]))
+        .toEqual(expected);
+      for (const { value, scope } of metrics) {
+        const start = raw.indexOf(value.measure.literal, scope.span!.start);
+        expect(value).toEqual({
+          profile: "terminal_unbound_metric_v1", writtenNominal: null,
+          binding: { status: "unresolved", reason: "owner_unknown" },
+          measure: { literal: value.measure.literal, value: value.measure.value, unit: value.measure.unit,
+            anchor: { sourceRef: request(raw).sourceRef, region: null,
+              span: { start, end: start + value.measure.literal.length } } },
+        });
+        expect(parseTerminalUnboundMeasure(value, raw, scope)).toEqual(value);
+        expect(parseNeutralWrittenAffectedMeasure(value, raw, scope)).toBeNull();
+        expect(parseWrittenAffectedMeasure(value, raw, scope)).toBeNull();
+        expect(result.affected.find(row => row.terminalUnboundMeasure === value)?.pendingObservation).toBeUndefined();
+        expect(result.observations.some(row => row.surfaceSpan.span!.start < scope.span!.end &&
+          scope.span!.start < row.surfaceSpan.span!.end)).toBe(false);
+      }
+      const ordinary = await diagnoseFoodMaterialClarificationEvidence({ ...request(raw), modality }, lexicon());
+      expect(JSON.stringify(ordinary)).not.toContain("terminal_unbound_metric_v1");
+      if ("observations" in ordinary) expect(result.observations).toEqual(
+        ordinary.observations.filter(row => !metrics.some(({ scope }) =>
+          row.surfaceSpan.span!.start < scope.span!.end && scope.span!.start < row.surfaceSpan.span!.end)));
+    }
+  });
+
+  it.each([
+    "Pera 1,500 g", "Pera 35 g. Manga 5 ml", "Pera 35 g e Manga 5 ml",
+    "Pera 35 g 5 ml", "Pera 2 5 g", "Pera dois vírgula, cinco g", "Pera vinte e vinte g",
+    "Pera com leite 5 g", "Pera sem leite 5 g", "Pera de 5 g",
+    "Pera não quero 5 g", "Pera ou manga 5 g", "Pera na\u0303o quero 5 g",
+    "Pera OU manga 5 g", "Pera nem manga 5 g", "Pera nunca quero 5 g",
+    "mais 125 g", "Light 125 g", "comi Pera 125 g", "Pera 125 g no almoço",
+    "Pera 35 g de", "Pera 0 g", "Pera 9007199254740992 g",
+    "Pera 1 / 2 kg", "Pera 1/0 kg", "Modelo 2 125 g",
+    "Pera 15,500000000000000001 g", "(Pera 5 g; Manga 3 ml)",
+    "Pera 35 g\nManga 5 ml",
+  ])("refuses a fabricated owner or incomplete physical occurrence: %s", async raw => {
+    for (const modality of ["text", "audio_transcript"] as const) {
+      expect(JSON.stringify(await select(raw, modality))).not.toContain("terminal_unbound_metric_v1");
+    }
+  });
+
+  it("holds an entire competing metric scope without a partial amount or guessed owner", async () => {
+    for (const raw of ["Pera 35 g 5 ml", "Pera 35 g. Manga 5 ml"]) {
+      for (const modality of ["text", "audio_transcript"] as const) {
+        const result = await select(raw, modality);
+        if (result.ok || result.reason !== "unproven-material") throw Error("expected affected result");
+        expect(result.observations).toEqual([]);
+        expect(result.affected).toHaveLength(1);
+        expect(result.affected[0].surfaceSpan.span).toEqual({ start: 0, end: raw.length });
+        expect(result.affected[0].terminalUnboundMeasure).toBeUndefined();
+        expect(result.affected[0].pendingObservation).toBeUndefined();
+      }
+    }
+  });
+
+  it("does not substitute or reinterpret equal occurrences, or accept an old profile", async () => {
+    const raw = "Nabo 5 g; Pera 5 g";
+    const result = await select(raw, "text");
+    if (result.ok || result.reason !== "unproven-material") throw Error("expected affected result");
+    expect(result.affected).toHaveLength(2);
+    const [first, second] = result.affected;
+    const a = first.terminalUnboundMeasure!;
+    const b = second.terminalUnboundMeasure!;
+    expect(a.measure.anchor.span).not.toEqual(b.measure.anchor.span);
+    expect(parseTerminalUnboundMeasure(a, raw, second.surfaceSpan)).toBeNull();
+    for (const forged of [
+      { ...a, profile: "neutral_literal_v1" },
+      { ...a, writtenNominal: { literal: "Nabo", anchor: a.measure.anchor } },
+      { ...a, binding: { status: "bound", ownerObservationId: first.observationId } },
+      { ...a, ownerObservationId: first.observationId },
+      { ...a, measure: { ...a.measure, value: 6 } },
+      { ...a, measure: { ...a.measure, literal: "5 ml" } },
+      { ...a, measure: { ...a.measure, unit: "ml" } },
+      { ...a, measure: { ...a.measure, anchor: { ...a.measure.anchor, sourceRef: "foreign" } } },
+    ]) expect(parseTerminalUnboundMeasure(forged, raw, first.surfaceSpan)).toBeNull();
+    const old = await diagnoseFoodMaterialClarificationEvidence(
+      request("Nabo 5 g"), lexicon(), undefined, undefined, NEUTRAL_LITERAL_METRIC_TEXT);
+    expect(JSON.stringify(old)).toContain("neutral_literal_v1");
+    expect(JSON.stringify(old)).not.toContain("terminal_unbound_metric_v1");
+  });
+
+  it("vetoes exact lexical claims, including unavailable matches and protected phrases", async () => {
+    const entry: GovernedLexiconEntry = {
+      id: 99, term: "Nabo", normalizedTerm: "nabo", kind: "alias_surface",
+      targetType: "food_variant", targetRef: "fixture:variant", locale: "pt-BR",
+      scope: "global", userId: null, source: "imported", status: "verified",
+      confidence: 1, requiresClarification: false, current: true, validFrom: null, validTo: null,
+    };
+    for (const candidate of [entry, { ...entry, current: false },
+      { ...entry, term: "Nabo 5 g", normalizedTerm: "nabo 5 g" },
+      { ...entry, kind: "protected_token" as const, term: "Nabo", normalizedTerm: "nabo" },
+      { ...entry, term: "g", normalizedTerm: "g", kind: "unit_term" as const,
+        targetType: "canonical_term" as const, targetRef: "ml" },
+    ]) expect(JSON.stringify(await select("Nabo 5 g.", "text", [candidate])))
+      .not.toContain("terminal_unbound_metric_v1");
   });
 });
