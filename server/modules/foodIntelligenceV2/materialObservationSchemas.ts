@@ -15,8 +15,8 @@ import {
   nonEmptyText,
   opaqueId,
 } from "./schemaShared";
-import { hasWrittenClarificationContext, readWrittenClarificationPrefix, readWrittenMetricPhrase, readNeutralTerminalMetricSlots, WRITTEN_MEASURE_UNITS } from "./linguisticSurface";
-import type { Segment } from "./linguisticSurface";
+import { hasWrittenClarificationContext, readWrittenClarificationPrefix, readWrittenMetricPhrase, readNeutralTerminalMetricSlots, readTerminalUnboundMetricSlots, splitFoodSurface, WRITTEN_MEASURE_UNITS } from "./linguisticSurface";
+import type { MaterialSegmentSyntax, Segment } from "./linguisticSurface";
 
 // Schema-owned wire discriminants. Decoding/validation and cross-reference
 // checks use the same declared values, without a vocabulary of food names.
@@ -672,6 +672,38 @@ export function parseNeutralWrittenAffectedMeasure(
   const projected = { ...slots.measure, start: span.start + slots.measure.start, end: span.start + slots.measure.end };
   if (!sameWrittenSlot(sourceRef, projected, parsed.data.measure) ||
       projected.value !== parsed.data.measure.value || projected.unit !== parsed.data.measure.unit) return null;
+  return parsed.data;
+}
+
+/** Explicit new affected-only material profile. Its structure is not a
+ * source grant, lexical role or permission to consume a measured amount. */
+const terminalUnboundMeasureSchema = z.strictObject({
+  profile: z.literal("terminal_unbound_metric_v1"),
+  measure: writtenMeasureSchema,
+  writtenNominal: z.null(),
+  binding: z.strictObject({ status: unresolvedStatus, reason: z.literal("owner_unknown") }),
+});
+export type TerminalUnboundMeasure = z.infer<typeof terminalUnboundMeasureSchema>;
+
+export function parseTerminalUnboundMeasure(
+  input: unknown, rawInput: string, affected: FoodMaterialClarificationObservation["surfaceSpan"],
+): TerminalUnboundMeasure | null {
+  const parsed = terminalUnboundMeasureSchema.safeParse(input);
+  const { span, sourceRef, region } = affected;
+  if (!parsed.success || region !== null || !span) return null;
+  const slots = readTerminalUnboundMetricSlots(rawInput, span)?.literal;
+  if (!slots) return null;
+  const syntax: MaterialSegmentSyntax[] = [];
+  const parts = splitFoodSurface(rawInput, [], [], syntax, {
+    allowUnquantified: true, retainWrittenMeasure: true, allowExplicitOwnerAlternatives: true,
+  });
+  const index = parts.findIndex(part => part.start === span.start && part.end === span.end);
+  const shape = syntax[index];
+  if (!shape || shape.materialOperator || shape.continuation || shape.withheldScope ||
+      shape.possibleLateVetoScope || shape.measure || shape.negation || shape.affirmation ||
+      shape.pendingIncrement || shape.ambiguousCommaWritten) return null;
+  if (!sameWrittenSlot(sourceRef, slots.measure, parsed.data.measure) ||
+      slots.measure.value !== parsed.data.measure.value || slots.measure.unit !== parsed.data.measure.unit) return null;
   return parsed.data;
 }
 
