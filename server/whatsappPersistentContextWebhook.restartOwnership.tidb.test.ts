@@ -2557,7 +2557,7 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
         return value.getTime();
       };
       let stored: Stored;
-      await sql.query("START TRANSACTION PESSIMISTIC");
+      await sql.query("BEGIN PESSIMISTIC");
       try {
         // Match the native lock order and canonical phone-variant scope,
         // not merely the fixture connection ID.
