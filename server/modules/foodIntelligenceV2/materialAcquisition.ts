@@ -33,7 +33,7 @@ import { foodOperationEnvelopeSchema, parseFoodMultisourceMaterialObservationBat
 import { availableSourceStatus, unavailableSourceStatus, foodMaterialSourceContextSchema } from "./materialMultisourceSchemas";
 import { ingredientClaimKind, ingredientEvidenceField, boundStatus, unresolvedStatus, wholeQuantityEvidenceField, type WrittenAffectedMeasure, parseNeutralWrittenAffectedMeasure, type NeutralWrittenAffectedMeasure } from "./materialObservationSchemas";
 import { lexicalSourceEvidenceField } from "./materialLexicalSchemas";
-import { diagnoseFoodMaterialClarificationEvidence, createPinnedLinguisticReader,
+import { diagnoseFoodMaterialClarificationEvidence, diagnoseNeutralLiteralMeasure, createPinnedLinguisticReader,
   projectFoodLexicalMaterialObservation, GOVERNED_TERMINAL_METRIC_TEXT, BOUND_UNMEASURED_AFFIRMATION, NEUTRAL_LITERAL_METRIC_TEXT, type LinguisticLexiconStore } from "./linguisticComprehension";
 import { isUnqualifiedSpoonUnit, readWrittenMetricPhrase, readQuantity, type FoodQuantitySourceSpans } from "./linguisticSurface";
 import { resolveFoodObservations } from "./resolver";
@@ -741,18 +741,15 @@ export async function acquireMaterialTurn(
         !checkedSource.success || !isDeepStrictEqual(sourceContext, checkedSource.data) ||
         sourceContext.associations.length || sourceContext.independence.length ||
         webLexicalDigest() !== expectedLexicalDigest) throw new TypeError("Native neutral literal authority");
-    const produced = await diagnoseFoodMaterialClarificationEvidence({
+    const affected = await diagnoseNeutralLiteralMeasure({
       rawText: originalTextSource.rawText, sourceRef: originalTextSource.sourceRef,
       modality: "text", ownerUserId: authenticatedOwnerUserId,
       lexiconRevision: envelope.revisions.lexicon, now: new Date(now.getTime()),
-    }, pinnedLexicon, undefined, undefined, NEUTRAL_LITERAL_METRIC_TEXT);
+    }, pinnedLexicon, NEUTRAL_LITERAL_METRIC_TEXT);
     assertWeb();
     if (webLexicalDigest() !== expectedLexicalDigest) throw new TypeError("Native neutral literal authority lost");
-    const affected = !produced.ok && produced.reason === "unproven-material" &&
-      produced.observations.length === 0 && produced.affected.length === 1 ? produced.affected[0] : null;
-    const measure = affected && !affected.pendingObservation && !affected.writtenMeasureForClarification &&
-      affected.surfaceSpan.sourceRef === originalTextSource.sourceRef
-      ? parseNeutralWrittenAffectedMeasure(affected.neutralWrittenMeasure, originalTextSource.rawText, affected.surfaceSpan)
+    const measure = affected && affected.surfaceSpan.sourceRef === originalTextSource.sourceRef
+      ? parseNeutralWrittenAffectedMeasure(affected.measure, originalTextSource.rawText, affected.surfaceSpan)
       : null;
     // No fallback into ordinary extraction or C2 on refusal.
     if (!affected || !measure) return disposition("source_conflict", null, false);

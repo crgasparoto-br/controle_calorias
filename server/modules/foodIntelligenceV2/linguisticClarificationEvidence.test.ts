@@ -2,6 +2,7 @@ import { inspectInactiveOriginalClarificationDisposition } from "./whatsappR4Ori
 import { describe, expect, it } from "vitest";
 import {
   diagnoseFoodMaterialClarificationEvidence,
+  diagnoseNeutralLiteralMeasure,
   NEUTRAL_LITERAL_METRIC_TEXT,
   diagnoseFoodMaterialUnquantifiedIncrements,
   type GovernedLexiconEntry,
@@ -56,6 +57,9 @@ describe("literal terminal métrico sem nominal classificado, exclusivamente opt
     expect(affected.surfaceSpan).toEqual({ sourceRef: input.sourceRef, region: null,
       span: { start: raw.length - raw.trimStart().length, end: raw.trimEnd().length } });
     expect(parseNeutralWrittenAffectedMeasure(descriptor, raw, affected.surfaceSpan)).toEqual(descriptor);
+    expect(await diagnoseNeutralLiteralMeasure(input, lexicon(), NEUTRAL_LITERAL_METRIC_TEXT)).toEqual({
+      surfaceSpan: affected.surfaceSpan, measure: descriptor,
+    });
     expect(parseWrittenAffectedMeasure(descriptor, raw, affected.surfaceSpan)).toBeNull();
     for (const forged of [
       { ...descriptor, profile: "other" },
@@ -73,6 +77,10 @@ describe("literal terminal métrico sem nominal classificado, exclusivamente opt
     const audio = await diagnoseFoodMaterialClarificationEvidence(
       { ...input, modality: "audio_transcript" }, lexicon(), undefined, undefined, NEUTRAL_LITERAL_METRIC_TEXT);
     expect(JSON.stringify(audio)).not.toContain("neutral_literal_v1");
+    expect(await diagnoseNeutralLiteralMeasure(
+      { ...input, modality: "audio_transcript" }, lexicon(), NEUTRAL_LITERAL_METRIC_TEXT)).toBeNull();
+    expect(await diagnoseNeutralLiteralMeasure(input, lexicon(),
+      Symbol("wrong") as typeof NEUTRAL_LITERAL_METRIC_TEXT)).toBeNull();
   });
 
   it.each(["comi Nabo 25 g", "Light 125 g", "sem 125 g", "mais 125 g", "ou 125 g",
@@ -82,6 +90,13 @@ describe("literal terminal métrico sem nominal classificado, exclusivamente opt
     const result = await diagnoseFoodMaterialClarificationEvidence(
       request(raw), lexicon(), undefined, undefined, NEUTRAL_LITERAL_METRIC_TEXT);
     expect(JSON.stringify(result)).not.toContain("neutral_literal_v1");
+    expect(await diagnoseNeutralLiteralMeasure(request(raw), lexicon(), NEUTRAL_LITERAL_METRIC_TEXT)).toBeNull();
+  });
+
+  it("does not project legacy affected/pending evidence or a mixed scope", async () => {
+    for (const raw of [writtenTurn("35 ml de cacau"), "Nabo 25,5 g; Pera 125 ml", "120 g de pera"]) {
+      expect(await diagnoseNeutralLiteralMeasure(request(raw), lexicon(), NEUTRAL_LITERAL_METRIC_TEXT)).toBeNull();
+    }
   });
 });
 

@@ -1086,6 +1086,23 @@ export async function diagnoseFoodMaterialClarificationEvidence(
   };
 }
 
+/** The existing linguistic owner selects the sole affected-only literal.
+ * No source grant or downstream observation is implied. The typed affected
+ * variant is exclusive to unproven material; any retained observation or
+ * pending/legacy evidence prevents this neutral projection. */
+export async function diagnoseNeutralLiteralMeasure(
+  request: LinguisticRequest, lexicon: LinguisticLexiconStore,
+  selector: typeof NEUTRAL_LITERAL_METRIC_TEXT,
+): Promise<Readonly<{ surfaceSpan: AffectedMaterial["surfaceSpan"]; measure: NeutralWrittenAffectedMeasure }> | null> {
+  const produced = await diagnoseFoodMaterialClarificationEvidence(request, lexicon, undefined, undefined, selector);
+  if (produced.ok || !("affected" in produced) || produced.observations.length !== 0 ||
+      produced.affected.length !== 1) return null;
+  const affected = produced.affected[0];
+  if (affected.pendingObservation || affected.writtenMeasureForClarification ||
+      !affected.neutralWrittenMeasure) return null;
+  return { surfaceSpan: affected.surfaceSpan, measure: affected.neutralWrittenMeasure };
+}
+
 /** R6 preserves the actual R4 facts, with explicit S2-to-source links.
  * The supplied entries must be the same pinned snapshot used by R4. A link
  * is not a second lexical choice, nor an authorization to resolve targetRef.
