@@ -1200,7 +1200,7 @@ export function splitFoodSurface(
   for (let i = 0; i + 1 < joined.length; i++) {
     const previous = joined[i], next = joined[i + 1];
     const gap = text.slice(previous.end, next.start);
-    if (!/^[ \t]*,[ \t]*$/u.test(gap) && !/^[ \t]+e[ \t]+$/iu.test(gap)) continue;
+    if (!/^[ \t]*,[ \t]*(?:e[ \t]+)?$/iu.test(gap) && !/^[ \t]+e[ \t]+$/iu.test(gap)) continue;
     const slots: FoodQuantitySourceSpans = {};
     const bare = readMaterialQuantity(next.text, true, slots);
     if (bare.value === null || bare.unit === null || bare.name || bare.uncertain || bare.governedAlias ||

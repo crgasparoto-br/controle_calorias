@@ -597,7 +597,7 @@ describe("períodos múltiplos com medidas escritas concorrentes no material ina
     },
   );
 
-  it.each([", ", " e "])("não converte uma medida órfã depois de %s em novo dono", gap => {
+  it.each([", ", " e ", ", e ", ",E ", ", e\t"])("não converte uma medida órfã depois de %s em novo dono", gap => {
     const prefix = literalClauses[0];
     const bare = "5 g";
     const sibling = "15 g de Uva";
@@ -612,9 +612,16 @@ describe("períodos múltiplos com medidas escritas concorrentes no material ina
         .toEqual([prefix, bare, sibling]);
       const scope = range(0, prefix + gap + bare);
       expect(syntax.map(item => item.withheldScope)).toEqual([scope, scope, undefined]);
-      const hard: MaterialSegmentSyntax[] = [];
-      splitFoodSurface(prefix + "; " + bare, [], [], hard, undefined, false, context);
-      expect(hard.every(item => item.withheldScope === undefined)).toBe(true);
+      for (const hardGap of ["; ", "; e ", "\n e ", ",\n e "]) {
+        const hard: MaterialSegmentSyntax[] = [];
+        splitFoodSurface(prefix + hardGap + bare, [], [], hard, undefined, false, context);
+        expect(hard).toHaveLength(2);
+        expect(hard.every(item => item.withheldScope === undefined)).toBe(true);
+      }
+      const named: MaterialSegmentSyntax[] = [];
+      expect(splitFoodSurface(prefix + gap + "5 g de Uva", [], [], named, undefined, false, context)
+        .map(part => part.text)).toEqual([prefix, "5 g de Uva"]);
+      expect(named.every(item => item.withheldScope === undefined)).toBe(true);
     }
   });
 
@@ -638,9 +645,10 @@ describe("períodos múltiplos com medidas escritas concorrentes no material ina
 
   it.each(["text", "audio_transcript"] as const)(
     "preserva o escopo afetado e irmão explícito sem dono sintético em R3/R4 %s", async modality => {
-      for (const [framing, gap] of [["", ", "], ["", " e "], ["Comi ", " e "]]) {
+      for (const [framing, gap, bare] of [["", ", ", "10 g"], ["", " e ", "10 g"],
+        ["Comi ", " e ", "10 g"], ["", ", e ", "5 g"]]) {
         const prefix = framing + literalClauses[0];
-        const held = prefix + gap + "10 g";
+        const held = prefix + gap + bare;
         const sibling = "15 g de Uva";
         const raw = held + "; " + sibling;
         const request = input(raw, modality);
