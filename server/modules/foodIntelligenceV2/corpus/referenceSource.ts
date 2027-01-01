@@ -48,8 +48,16 @@ export const CANONICAL_ADR_PATH =
 // R5 ownership note and §20. No corpus labels, reference sections or
 // learning/calibration holdout rules changed. Independent source review and
 // CI are required before integration; this pin is not an acceptance result.
+// #1341/#1298: opt-in terminal unbound metric conservation, 2027-01-01.
+// Previous edition: 2cbc1bfece5da3be0c9430324bb4cc0c1f859a62f42d6ea7b2b288bd99bc8a5f.
+// Rechecked 121 numbered headings and 172 declarations (20 distinct):
+// all headings and the full text of every declared section are unchanged.
+// The sole new subsection under unreferenced §4 uses exact literal evidence
+// without owner attribution. No historical labels, sections, fixtures,
+// outputs, or criteria are changed. Independent reference-source review and
+// CI are required before integration; this pin is not an acceptance result.
 export const CANONICAL_ADR_SHA256 =
-  "2cbc1bfece5da3be0c9430324bb4cc0c1f859a62f42d6ea7b2b288bd99bc8a5f";
+  "e8750f1dde65219e2bf53558414ef6804a401aeecf0df26b4cc0faf5c47730d6";
 
 export interface CanonicalReference {
   readonly path: string;

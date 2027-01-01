@@ -274,7 +274,15 @@ escopo retido, múltiplas medidas na mesma cláusula e sintaxe truncada ou
 ambígua não admitem nova projeção. Se a mesma produção identifica uma
 medida terminal física mas a cláusula não prova uma ocorrência isolada,
 reter o escopo bruto integral em `affected`, sem descriptor de cauda nem
-crédito quantitativo. O produtor reaproveita uma única leitura
+crédito quantitativo. Cada valor do perfil é uma representação decimal
+canônica sem perda: a metade aditiva exige base inteira segura e exata e
+diferença efetiva de 0,5; a fração escrita exige que a representação decimal
+do valor corresponda exatamente à razão reduzida, sem arredondamento.
+Frações com representação decimal finita, como 1/5 e 3/6, permanecem válidas;
+frações não representáveis e bases imprecisas ficam retidas sem medida
+declarada. O leitor quantitativo histórico mantém a semântica anterior;
+esse controle vale somente para a prova terminal isolada. O produtor
+reaproveita uma única leitura
 lexical do contexto; a validação runtime confere a forma fechada e rederiva
 a medida/âncora na fonte, sem autenticar fonte ou papel. Um perfil desconhecido,
 contraditório ou modificado é recusado. R2/R3/R4/R5/R6 e perfis/consumidores

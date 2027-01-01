@@ -691,8 +691,8 @@ export function parseTerminalUnboundMeasure(
   const parsed = terminalUnboundMeasureSchema.safeParse(input);
   const { span, sourceRef, region } = affected;
   if (!parsed.success || region !== null || !span) return null;
-  const slots = readTerminalUnboundMetricSlots(rawInput, span);
-  if (!slots || slots.kind !== "literal") return null;
+  const slots = readTerminalUnboundMetricSlots(rawInput, span)?.literal;
+  if (!slots) return null;
   const syntax: MaterialSegmentSyntax[] = [];
   const parts = splitFoodSurface(rawInput, [], [], syntax, {
     allowUnquantified: true, retainWrittenMeasure: true, allowExplicitOwnerAlternatives: true,

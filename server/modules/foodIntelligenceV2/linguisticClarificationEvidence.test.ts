@@ -306,6 +306,10 @@ describe("terminal metric occurrence without established owner, only the new exp
     ["Pera dois vírgula cinco g; Nabo meia kg; Manga 1/2 kg", [
       ["dois vírgula cinco g", 2.5, "g"], ["meia kg", 0.5, "kg"], ["1/2 kg", 0.5, "kg"],
     ]],
+    ["Nabo 4503599627370495 e meio g; Pera 1/5 kg; Manga 3/6 kg; Goiaba 1/8 kg", [
+      ["4503599627370495 e meio g", 4503599627370495.5, "g"],
+      ["1/5 kg", 0.2, "kg"], ["3/6 kg", 0.5, "kg"], ["1/8 kg", 0.125, "kg"],
+    ]],
     ["🍊; Pera 5 gramas; Nabo 5 g; Manga 1 e meio g.", [
       ["5 gramas", 5, "g"], ["5 g", 5, "g"], ["1 e meio g", 1.5, "g"],
     ]],
@@ -360,8 +364,14 @@ describe("terminal metric occurrence without established owner, only the new exp
     }
   });
 
-  it("holds an entire competing metric scope without a partial amount or guessed owner", async () => {
-    for (const raw of ["Pera 35 g 5 ml", "Pera 35 g. Manga 5 ml"]) {
+  it("holds an entire competing or inexact metric scope without a partial amount or guessed owner", async () => {
+    for (const raw of [
+      "Pera 35 g 5 ml", "Pera 35 g. Manga 5 ml",
+      "Pera 4503599627370496 e meio g", "Pera 9007199254740993 e meio g",
+      "Pera 1,000000000000000001 e meio g", "Pera 1/3 kg", "Pera 1/6 kg",
+      "Pera 2/6 kg", "Pera 1/7 kg", "Pera 15,500000000000000001 g",
+      "Pera 9007199254740992 g",
+    ]) {
       for (const modality of ["text", "audio_transcript"] as const) {
         const result = await select(raw, modality);
         if (result.ok || result.reason !== "unproven-material") throw Error("expected affected result");

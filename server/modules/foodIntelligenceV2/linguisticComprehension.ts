@@ -818,16 +818,16 @@ export async function comprehendFoodLanguage(
       const food = foodOnlySpan(request.rawText, part);
       if (food.start === part.start && food.end === part.end) {
         const terminal = readTerminalUnboundMetricSlots(request.rawText, part, units, protectedTerms);
-        if (terminal?.kind === "held") {
+        if (terminal?.held) {
           material.facts.set(observation.observationId, null);
-        } else if (terminal?.kind === "literal" && detectQualifiers(terminal.prefix.text).length === 0) {
-          const slots = new Set([terminal.prefix.text, food.text, terminal.measure.text,
-            request.rawText.slice(part.start, terminal.measure.end),
-            terminal.measure.unit, terminal.unitLiteral].map(value => foldFoodSurface(value)));
+        } else if (terminal?.literal && detectQualifiers(terminal.literal.prefix.text).length === 0) {
+          const { prefix, measure, unitLiteral } = terminal.literal;
+          const slots = new Set([prefix.text, food.text, measure.text,
+            request.rawText.slice(part.start, measure.end),
+            measure.unit, unitLiteral].map(value => foldFoodSurface(value)));
           const conflict = entries.some(entry =>
             slots.has(foldFoodSurface(entry.normalizedTerm)) || slots.has(foldFoodSurface(entry.term)));
           if (!conflict) {
-            const { measure } = terminal;
             const descriptor = parseTerminalUnboundMeasure({
               profile: "terminal_unbound_metric_v1", writtenNominal: null,
               binding: { status: "unresolved", reason: "owner_unknown" },
