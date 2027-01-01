@@ -62,6 +62,12 @@ const quantityPattern = "\\d+/\\d+|\\d+(?:[,.]\\d+)?|[¼½¾]|" + writtenPattern
 const quantified = new RegExp("^(" + quantityPattern + ")(?:\\s+(?:de\\s+)?|(?<=\\d))(" + unitPattern + ")\\b\\s*(?:de\\s+)?", "iu");
 const halfAfterUnit = new RegExp("^(" + quantityPattern + ")(?:\\s+(?:de\\s+)?|(?<=\\d))(" + unitPattern + ")\\s+e\\s+mei[ao]\\b\\s*(?:de\\s+)?", "iu");
 const counted = new RegExp("^(" + quantityPattern + ")\\s+(?:de\\s+)?", "iu");
+// One vocabulary for the existing soft list delimiters and decimal's
+// malformed boundary. Hard boundaries remain owned by the splitter.
+const foodSoftDelimiters = ",/+";
+const spokenDecimalMarker = "(?:v[ií]rgula|ponto)";
+const spokenDecimalPunctuation = foodSoftDelimiters + ".;:!?…";
+const spokenDecimalMarkerBoundary = "(?=\\s|[" + spokenDecimalPunctuation + "]|$)";
 
 export function foldFoodSurface(value: string, foodNamePunctuation = false): string {
   // Only for S1 food identity hints: a comma plus a material qualifier
@@ -133,11 +139,22 @@ export type FoodQuantitySourceSpans = {
   nameAfterUncertainServing?: Span;
   // The governed production reached the end before any nominal slot.
   orphanedGovernedUnit?: true;
+  /** Internal syntactic witness: incomplete verbal decimal must not become a counted food. */
+  spokenDecimalCandidate?: true;
+  spokenDecimalMetric?: true;
 };
+
+/** The same pinned lexical scope used by the caller, not a new food authority. */
+export type SpokenMetricContext = Readonly<{
+  protectedTerms: readonly string[];
+  hasExactWholeRole?: (literal: string) => boolean;
+  /** Existing canonical framing projection, used solely to guard soft boundaries. */
+  boundarySurface?: (surface: string) => string;
+}>;
 
 export function readQuantity(
   text: string, governedUnits: readonly GovernedUnitAlias[] = [], requireExplicitUnit = false,
-  sourceSpans?: FoodQuantitySourceSpans,
+  sourceSpans?: FoodQuantitySourceSpans, spokenContext?: SpokenMetricContext,
 ): {
   value: number | null; unit: string | null; name: string;
   servingText: string | null; uncertain: boolean; governedAlias?: GovernedUnitAlias;
@@ -175,10 +192,15 @@ export function readQuantity(
   const pictographicPrefix = /^(?:\p{Extended_Pictographic}\uFE0F?(?:\u200D\p{Extended_Pictographic}\uFE0F?)*\s+)+/u.exec(source);
   if (pictographicPrefix) {
     const nested = sourceSpans ? {} : undefined;
-    const following = readQuantity(source.slice(pictographicPrefix[0].length), governedUnits, requireExplicitUnit, nested);
+    const following = readQuantity(source.slice(pictographicPrefix[0].length), governedUnits, requireExplicitUnit, nested, spokenContext);
     if (following.value !== null && following.unit !== null && following.name) {
       relay(nested, pictographicPrefix[0].length);
+      if (nested?.spokenDecimalMetric && sourceSpans) sourceSpans.spokenDecimalMetric = true;
       return following;
+    }
+    if (nested?.spokenDecimalCandidate) {
+      if (sourceSpans) sourceSpans.spokenDecimalCandidate = true;
+      return { value: null, unit: null, name: source, servingText: source, uncertain: true };
     }
   }
   const unresolved = () => ({
@@ -187,7 +209,7 @@ export function readQuantity(
   // A second complete metric-led clause after a sentence period cannot be
   // silently absorbed into the first food name. Without a proved boundary,
   // keep the original scope unresolved rather than attach the first amount.
-  if (hasCompetingMetricSentences(source, governedUnits)) return unresolved();
+  if (hasCompetingMetricSentences(source, governedUnits, spokenContext)) return unresolved();
   // A-022: an interval/choice is evidence of an uncertain quantity, never
   // permission to select its first bound. Keep the entire original phrase.
   const bounds = "(?:" + quantityPattern + ")";
@@ -203,6 +225,82 @@ export function readQuantity(
   // Preserve both alternatives in the original serving text for downstream
   // clarification instead of interpreting "2 bananas ou 3 maçãs" as 2 bananas.
   if (/\s+ou\s+/iu.test(source)) return unresolved();
+  // A verbal decimal is a single leading numerical production, never an
+  // integer count followed by a nominal containing the decimal's remainder.
+  // It is deliberately separate from quantityPattern: no implicit count,
+  // range, spoon or serving conversion may consume the new syntax.
+  const spoken = new RegExp("^(" + quantityPattern + "|zero)(\\s+)(" + spokenDecimalMarker +
+    ")" + spokenDecimalMarkerBoundary + "[ \\t]*", "iu").exec(source);
+  if (spoken) {
+    const remaining = source.slice(spoken[0].length);
+    // Trim only for the candidate/refusal decision. The actual positive
+    // production continues to require its original horizontal spacing.
+    const candidateTail = remaining.trimStart();
+    const numericOrMarker = new RegExp("^(?:" + quantityPattern + "|zero|" + spokenDecimalMarker +
+      ")(?=\\s|$|[,.\\/])", "iu");
+    const unitStart = new RegExp("^(?:" + unitPattern + ")\\b", "iu");
+    // A word such as "ponto" can belong to an ordinary food name. Require
+    // a following numerical/unit slot or unfinished/malformed continuation
+    // before entering the production. Punctuation or an immediate coordinator
+    // cannot cause a fallback to an integer count; the metric grammar still
+    // must consume the original uninterrupted fraction and unit to succeed.
+    if (!candidateTail || numericOrMarker.test(candidateTail) || unitStart.test(candidateTail) ||
+        /^\d/u.test(candidateTail) || new RegExp("^[" + spokenDecimalPunctuation + "]", "u").test(candidateTail) ||
+        /^e(?=\s|$)/iu.test(candidateTail)) {
+      if (spokenContext?.hasExactWholeRole?.(source))
+        return { value: null, unit: null, name: source, servingText: null, uncertain: false };
+      if (sourceSpans) sourceSpans.spokenDecimalCandidate = true;
+      const wholeLiteral = spoken[1];
+      const wholeFolded = foldFoodSurface(wholeLiteral);
+      const whole = /^(?:0|zero)$/u.test(wholeFolded) ? 0 : parseNumber(wholeLiteral);
+      const wholeForm = /^(?:0|[1-9]\d*)$/u.test(wholeLiteral) ||
+        new RegExp("^(?:" + writtenPattern + "|zero)$", "iu").test(wholeLiteral);
+      const digitWord = "(?:zero|" + onesPattern + ")";
+      const fractional = "(?:\\d{1,8}|" + digitWord + "(?:[ \\t]+" + digitWord + "){0,7})";
+      const metric = new RegExp("^(" + fractional + ")(?:[ \\t]+|(?<=\\d))(" +
+        unitPattern + ")\\b[ \\t]*(?:de[ \\t]+)?", "iu").exec(remaining);
+      if (!wholeForm || whole === null || !Number.isSafeInteger(whole) || whole < 0 || !metric ||
+          !/^[ \t]+$/u.test(spoken[2]) || /[^\S \t]/u.test(wholeLiteral))
+        return unresolved();
+      const unit = recognizedUnit(metric[2]);
+      // Physical metric syntax only. Use the existing canonical unit map;
+      // a serving/portion alias cannot become a metric by spelling alone.
+      if (![unitMap.g, unitMap.kg, unitMap.ml, unitMap.l].includes(unit ?? "") ||
+          governedUnits.some(alias => alias.term === foldFoodSurface(metric[2]) && alias.unit !== unit))
+        return unresolved();
+      const fractionalDigits = /^\d+$/u.test(metric[1]) ? metric[1].split("") : metric[1].split(/[ \t]+/u).map(token => {
+        const digit = /^zero$/iu.test(token) ? 0 : parseNumber(token);
+        return digit !== null && Number.isInteger(digit) && digit >= 0 && digit <= 9 ? String(digit) : null;
+      });
+      if (fractionalDigits.some(digit => digit === null)) return unresolved();
+      const digits = fractionalDigits.join("");
+      if (!digits || digits.length > 8) return unresolved();
+      const decimal = String(whole) + "." + digits;
+      const value = Number(decimal);
+      const consumed = spoken[0].length + metric[0].length;
+      const name = source.slice(consumed).trim();
+      // Require a complete nominal-shaped remainder, without silently
+      // absorbing a second numeric metric or a range into its food name.
+      // This only bounds syntax: no food identity or proof of nutrition.
+      const nominalShape = new RegExp("^" + nominalWordPattern + "(?:[ \\t]+" + nominalWordPattern +
+        ")*\\.?$", "u");
+      const secondMetric = new RegExp("(?:^|[ \\t])(?:" + quantityPattern + "|zero)(?:[ \\t]+(?:" +
+        spokenDecimalMarker + ")[ \\t]+(?:" + fractional + "))?[ \\t]+(?:" + unitPattern + ")\\b", "iu");
+      const uncertainRange = /^(?:a|at[eé]|ou)[ \t]+/iu;
+      if (value <= 0 || !isLosslessWrittenDecimal(decimal, value) || !name ||
+          !nominalShape.test(name) || nonNominalWord.test(foldFoodSurface(name)) ||
+          uncertainRange.test(name) ||
+          new RegExp("^(?:" + quantityPattern + "|zero)(?=\\s|$)", "iu").test(name) ||
+          secondMetric.test(name)) return unresolved();
+      if (hasProtectedPhrase(source.slice(0, consumed), spokenContext?.protectedTerms ?? [])) {
+        if (sourceSpans) delete sourceSpans.spokenDecimalCandidate;
+        return { value: null, unit: null, name: source, servingText: null, uncertain: false };
+      }
+      leading(consumed, name);
+      if (sourceSpans) sourceSpans.spokenDecimalMetric = true;
+      return { value, unit, name, servingText: source.slice(0, consumed).trim(), uncertain: false };
+    }
+  }
   // Qualified spoon measures are distinct units, not "sopa/cha" food names.
   // A second "de <food>" is required: "colher de sopa" by itself describes
   // a spoonful of soup, not an absent food. Never invent mass or volume.
@@ -285,7 +383,7 @@ export function readQuantity(
   const trailing = /^(.+?)(?:(?<!\d),|,(?!\d))\s*(.+)$/u.exec(source);
   if (trailing) {
     const nested = sourceSpans ? {} : undefined;
-    const suffix = readQuantity(trailing[2], governedUnits, requireExplicitUnit, nested);
+    const suffix = readQuantity(trailing[2], governedUnits, requireExplicitUnit, nested, spokenContext);
     if (suffix.value !== null && suffix.unit !== null && !suffix.name) {
       relay(nested, source.length - trailing[2].length);
       const name = trailing[1].trim();
@@ -495,26 +593,41 @@ function isLosslessWrittenDecimal(literal: string, amount: number): boolean {
  * A nominal-shaped token need not be a food or an eligible lexical role: this
  * guard only withholds a conflicting assignment and never creates a food.
  */
-function hasCompetingMetricSentences(source: string, governedUnits: readonly GovernedUnitAlias[]): boolean {
-  const separators = /\.[ \t]+(?=\S)/gu;
-  const boundary = separators.exec(source);
-  if (!boundary || separators.exec(source)) return false;
-  const left = source.slice(0, boundary.index);
-  const right = source.slice(boundary.index + boundary[0].length).replace(/\.$/u, "");
-  return [left, right].every(clause => {
+function hasCompetingMetricSentences(source: string, governedUnits: readonly GovernedUnitAlias[],
+  spokenContext?: SpokenMetricContext): boolean {
+  const boundaries = [...source.matchAll(/\.[ \t]+(?=\S)/gu)];
+  if (!boundaries.length) return false;
+  const clauses = boundaries.map((boundary, index) => source.slice(
+    index ? boundaries[index - 1].index + boundaries[index - 1][0].length : 0, boundary.index));
+  const last = boundaries[boundaries.length - 1];
+  clauses.push(source.slice(last.index + last[0].length).replace(/\.$/u, ""));
+  let hasSpoken = false, historicalComplete = true;
+  const competing = clauses.every(clause => {
     const slots: FoodQuantitySourceSpans = {};
-    const parsed = readQuantity(clause, governedUnits, true, slots);
+    const parsed = readQuantity(clause, governedUnits, true, slots, spokenContext);
+    if (slots.spokenDecimalCandidate) hasSpoken = true;
+    // An incomplete verbal decimal is an uncertain competing measure, not
+    // evidence for transferring another clause's amount to the full name.
+    if (slots.spokenDecimalCandidate && parsed.uncertain) return true;
     const quantity = slots.quantity;
     const name = slots.name;
     if (parsed.value === null || parsed.uncertain || parsed.governedAlias || !quantity || !name ||
         quantity.start !== 0 || name.end !== clause.length ||
         !/^[ \t]+[Dd][Ee][ \t]+$/u.test(clause.slice(quantity.end, name.start)) ||
-        !simpleName.test(parsed.name) ||
         clause.slice(name.start, name.end) !== parsed.name) return false;
+    // The verbal production itself has already bounded its complete nominal
+    // remainder, which may have multiple words. With a verbal witness, an
+    // exact competing literal metric prefix is sufficient for abstention,
+    // not for establishing an additional food or punctuation authority.
+    if (slots.spokenDecimalMetric) return true;
+    if (!simpleName.test(parsed.name)) historicalComplete = false;
     const metric = metricDecimal.exec(clause.slice(quantity.start, quantity.end));
     return metric !== null && metric[2].toLowerCase() === parsed.unit &&
       isLosslessWrittenDecimal(metric[1], parsed.value);
   });
+  // Preserve the historical exact two-clause guard. Extend only when the
+  // new verbal-decimal production participates; still never split here.
+  return competing && (hasSpoken || boundaries.length === 1 && historicalComplete);
 }
 
 export type PendingIncrementMode = {
@@ -697,18 +810,39 @@ export function splitFoodSurface(
   material?: MaterialSegmentSyntax[],
   pendingIncrementMode?: PendingIncrementMode,
   proveUnmeasuredAffirmation = false,
+  context?: Pick<SpokenMetricContext, "hasExactWholeRole" | "boundarySurface">,
 ): Segment[] {
+  const spokenContext: SpokenMetricContext = { protectedTerms, ...context };
+  const mayHaveSpoken = new RegExp("(?:^|\\s)" + spokenDecimalMarker + spokenDecimalMarkerBoundary, "iu").test(text);
+  const readScopedQuantity = (source: string, requireExplicitUnit = false, slots?: FoodQuantitySourceSpans) =>
+    readQuantity(source, governedUnits, requireExplicitUnit, slots, spokenContext);
   // A comma before a recognized material attribute belongs to the prior food.
   // Restrict the grammar to qualifiers understood by this LCL; new unknown
   // tokens are not silently consumed as food identity or a modifier.
   // In the opt-in material grammar punctuation does not hide an operator.
   // Consult the same applicable S2 protected phrases with raw UTF-16 offsets.
   const rawOperators = material ? [...text.matchAll(
-    /(?<![\p{L}\p{M}\p{N}])(?:com|sem|(?<increment>mais))(?![\p{L}\p{M}\p{N}])/giu,
+    /(?<![\p{L}\p{M}\p{N}])(?:(?<ingredient>com)|sem|(?<increment>mais))(?![\p{L}\p{M}\p{N}])/giu,
   )] : [];
   const operatorsIn = (part: Segment) => rawOperators.filter(match =>
     match.index >= part.start && match.index + match[0].length <= part.end &&
     !protectedConjunctions(part, protectedTerms, foldFoodSurface(match[0])).has(match.index - part.start));
+  const incompleteSpokenScope = (part: Segment) => {
+    if (!mayHaveSpoken) return false;
+    const checked = (surface: string) => {
+      const slots: FoodQuantitySourceSpans = {};
+      const parsed = readScopedQuantity(spokenContext.boundarySurface?.(surface) ?? surface, false, slots);
+      return slots.spokenDecimalCandidate === true && parsed.uncertain;
+    };
+    if (checked(part.text)) return true;
+    // The existing material operator's suffix may itself contain the
+    // incomplete amount. Do not manufacture an independent sibling of it.
+    const operators = operatorsIn(part);
+    const op = operators.length === 1 ? operators[0] : undefined;
+    if (!op?.groups?.ingredient) return false;
+    const suffix = trimSpan(text, op.index + op[0].length, part.end);
+    return suffix !== null && checked(suffix.text);
+  };
   // Balanced source groups do not introduce an independent food boundary
   // in material mode. An inner separator cannot leak the tail as a sibling.
   const groupingDepthDelta = new Int32Array(rawOperators.length ? text.length + 1 : 0);
@@ -738,16 +872,23 @@ export function splitFoodSurface(
     if (groupingDepthDelta[i] > 0) continue;
     const char = text[i];
     const hard = char === ";" || char === "\n";
+    const soft = foodSoftDelimiters.includes(char);
     if (hard && material) hardStops.push(i);
     const betweenDigits = (char === "," || char === "/") &&
       /\d/u.test(text[i - 1] ?? "") && /\d/u.test(text[i + 1] ?? "");
-    if (material && (char === "," || char === "/" || char === "+") && !betweenDigits) {
+    // A soft punctuation boundary cannot rehabilitate the tail of an
+    // incomplete spoken decimal as an independent amount.
+    if (!hard && !betweenDigits && soft) {
+      const left = trimSpan(text, start, i);
+      if (left && incompleteSpokenScope(left)) continue;
+    }
+    if (material && soft && !betweenDigits) {
       const left = trimSpan(text, start, i);
       materialScope ||= left !== null && operatorsIn(left).length > 0;
     }
     // A slash or plus can continue a material clause, but never cuts a slash
     // fraction or restructures V2. Semicolon/newline end that scope.
-    if (hard || !betweenDigits && (char === "," || (char === "/" || char === "+") && materialScope)) {
+    if (hard || !betweenDigits && soft && (char === "," || materialScope)) {
       cut(i, i + 1);
       if (hard) materialScope = false;
     }
@@ -756,7 +897,7 @@ export function splitFoodSurface(
   const coalesced: Segment[] = [];
   for (const segment of segments) {
     const previous = coalesced.at(-1);
-    const amount = readQuantity(segment.text, governedUnits);
+    const amount = readScopedQuantity(segment.text);
     const delimiter = text.slice(previous?.end ?? 0, segment.start);
     const comma = /^\s*,\s*$/u.test(delimiter);
     // Coordinators may follow comma, semicolon, CRLF or newline. Never infer
@@ -779,7 +920,7 @@ export function splitFoodSurface(
     // With an explicit meal action, a counted quantity is not required to
     // know that the comma belongs to framing rather than to another food.
     const followingMealAction = /^(?:comi|consumi)\s+\S/iu.test(segment.text);
-    const precedingFood = previous ? readQuantity(previous.text, governedUnits) : null;
+    const precedingFood = previous ? readScopedQuantity(previous.text) : null;
     const continuesMaterial = material && previous && operatorsIn(previous).length > 0;
     if (previous && comma && !continuesMaterial && (
       // A-019: ", sem açúcar" / ", cozidos" extend the preceding food.
@@ -846,6 +987,8 @@ export function splitFoodSurface(
       if (groupingDepthDelta[segment.start + conjunctionStart] > 0 || protectedOffsets.has(conjunctionStart)) continue;
       const left = segment.text.slice(offset, match.index);
       const right = segment.text.slice(separator.lastIndex);
+      const spokenScope = trimSpan(text, segment.start + offset, segment.start + match.index);
+      if (spokenScope && incompleteSpokenScope(spokenScope)) continue;
       // Do not turn a second material qualifier into a new food.
       // The conjoined expression still belongs to the same observation.
       if (!localMaterialScope && materialQualifier.test(right)) continue;
@@ -856,7 +999,7 @@ export function splitFoodSurface(
       // But "dois ovos e meio copo de leite" still contains two foods.
       const chainedHalf = /^(mei[ao])(?=\s+e\s+)/iu.exec(right);
       const isAttachedHalf = chainedHalf !== null &&
-        readQuantity(left + " e " + chainedHalf[1], governedUnits).value !== null;
+        readScopedQuantity(left + " e " + chainedHalf[1]).value !== null;
       // A composed written amount has an internal 'e' ("vinte e duas").
       const writtenTens = new RegExp("^(?:" + tensPattern + ")$", "iu");
       const writtenOnes = new RegExp("^(?:" + onesPattern + ")\\b", "iu");
@@ -906,7 +1049,7 @@ export function splitFoodSurface(
     const block = hardBlocks[blockIndex];
     if (!block || part.start < block.start || part.end > block.end) continue;
     const slots: FoodQuantitySourceSpans = {};
-    const parsed = readQuantity(part.text, governedUnits, false, slots);
+    const parsed = readScopedQuantity(part.text, false, slots);
     if (parsed.governedAlias?.unit === null &&
         parsed.governedAlias.candidates.length > FOOD_CONTRACT_LIMITS.alternatives) {
       overBudgetParts.add(part); // Let the existing builder report its limit.
@@ -992,7 +1135,7 @@ export function splitFoodSurface(
       const owner = trimSpan(text, part.start, operator.start);
       const ingredient = trimSpan(text, operator.end, part.end);
       const ownerSlots: FoodQuantitySourceSpans = {};
-      const parsedOwner = owner && readQuantity(owner.text, governedUnits, false, ownerSlots);
+      const parsedOwner = owner && readScopedQuantity(owner.text, false, ownerSlots);
       const pendingName = ownerSlots.nameAfterConflictingUnit;
       if (owner && parsedOwner && ingredient && ingredient.text.length <= FOOD_CONTRACT_LIMITS.nameText &&
           // The quantity reader already owns the exact measured prefix. What
@@ -1003,7 +1146,7 @@ export function splitFoodSurface(
           simpleName.test(ingredient.text) && !startsWithNumber.test(ingredient.text.split(/\p{Pd}/u)[0]) &&
           !/^(?:e|ou|zero|nada|nenhum[ao]?|qualquer)$/iu.test(ingredient.text) &&
           recognizedUnit(ingredient.text) === null &&
-          !readQuantity(ingredient.text, governedUnits).uncertain &&
+          !readScopedQuantity(ingredient.text).uncertain &&
           !governedUnits.some(entry => foldFoodSurface(entry.term) === foldFoodSurface(ingredient.text))) {
         if (affirmative) {
           if (!pendingName && deContinuationAfter(stopIndex) === null &&
@@ -1029,7 +1172,7 @@ export function splitFoodSurface(
       const suffix = trimSpan(text, connector + 3, part.end);
       if (!owner || !suffix || /(?<![\p{L}\p{M}\p{N}])ou(?![\p{L}\p{M}\p{N}])/iu.test(owner.text)) break bindMeasure;
 
-      const parsed = readQuantity(suffix.text, governedUnits, true);
+      const parsed = readScopedQuantity(suffix.text, true);
       if (parsed.value === null || parsed.unit === null || parsed.uncertain ||
           !parsed.servingText || !parsed.name || !suffix.text.endsWith(parsed.name) ||
           !suffix.text.startsWith(parsed.servingText)) break bindMeasure;
@@ -1043,7 +1186,7 @@ export function splitFoodSurface(
       const remainder = second
         ? trimSpan(text, ingredientStart + second.index + second[0].length, suffix.end) : null;
       if (remainder) {
-        const nested = readQuantity(remainder.text, governedUnits, true);
+        const nested = readScopedQuantity(remainder.text, true);
         if (nested.value === null || nested.unit === null || nested.uncertain) break bindMeasure;
       }
       // R4-only: a letter before '.' alone cannot prove a nominal role.
@@ -1101,7 +1244,7 @@ export function splitFoodSurface(
       const suffix = trimSpan(text, operatorEnd, part.end);
       if (suffix && /^[ \t]+$/u.test(text.slice(operatorEnd, suffix.start))) {
         const slots: FoodQuantitySourceSpans = {};
-        const amount = readQuantity(suffix.text, governedUnits, true, slots);
+        const amount = readScopedQuantity(suffix.text, true, slots);
         // The same reader must consume the whole explicit quantity: no
         // trailing 'de', name, interpreted owner, or fallback implicit unit.
         // This proof is text/transcription only: no promoted governed

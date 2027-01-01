@@ -176,3 +176,333 @@ it("consolidates public A3 method proof, retaining all unsupported facts and unm
     if (!parent) fs.rmSync(path.dirname(out), { recursive: true, force: true });
   }
 });
+
+
+/** The 31/12 panel is now exposed: historical reference bytes only, never
+ * another prospective attempt or an integral acceptance verdict. */
+type RegressionCapture<T> = { id: string; result: T } | { id: string; error: string };
+type RegressionObservation = schemas.FoodMaterialObservation | schemas.FoodMaterialClarificationObservation;
+type RegressionSpan = { start: number; end: number };
+type DecimalTarget = { id: string; sourceRef: string; rawText: string; modality: "text" | "audio_transcript";
+  measure: RegressionSpan; ownerName: RegressionSpan; ownerKey: string; value: number; unit: string };
+const sameRegressionSpan = (left: RegressionSpan | null | undefined, right: RegressionSpan) =>
+  left?.start === right.start && left.end === right.end;
+const intersectsRegressionSpan = (left: RegressionSpan | null | undefined, right: RegressionSpan) =>
+  !!left && left.start < right.end && right.start < left.end;
+
+async function regressionCapture<T>(id: string, operation: () => Promise<T>): Promise<RegressionCapture<T>> {
+  try { return { id, result: await operation() }; }
+  catch (error) { return { id, error: error instanceof Error ? error.message : String(error) }; }
+}
+
+function exposedDecimalTargets(reference: any): DecimalTarget[] {
+  const targets: DecimalTarget[] = [];
+  for (const row of reference.labels.rows) {
+    const input = reference.inputs.find(entry => entry.id === row.id);
+    for (const fact of row.facts.filter(f => f.kind === "quantity" && f.value === 35.5)) {
+      const owner = row.facts.find(f => f.kind === "owner" && f.id === fact.target.id);
+      assert.equal(fact.id, "measure1");
+      assert.deepEqual(fact.target, { kind: "owner", id: "owner1" });
+      assert.equal(fact.unitCode, "g");
+      assert.deepEqual(fact.measure, { start: 15, end: 21 });
+      assert.equal(input.text.slice(fact.measure.start, fact.measure.end), "35,5 g");
+      assert.equal(owner.nameKey, "bolo de caneca");
+      const atom = row.atoms.find(a => a.id === owner.name);
+      assert.equal(atom.sourceRef, "c1b:" + row.id);
+      assert.equal(input.text.slice(atom.span.start, atom.span.end), atom.literal);
+      targets.push({ id: row.id, sourceRef: atom.sourceRef, rawText: input.text, modality: input.modality,
+        measure: fact.measure, ownerName: atom.span, ownerKey: owner.nameKey, value: fact.value, unit: fact.unitCode });
+    }
+  }
+  assert.equal(targets.length, 6);
+  assert.equal(new Set(targets.map(target => target.id)).size, 6);
+  for (const modality of ["text", "audio_transcript"]) assert.equal(targets.filter(target => target.modality === modality).length, 3);
+  return targets;
+}
+
+function checkExposedDecimalRows(rows: readonly RegressionObservation[], target: DecimalTarget, pendingIds: ReadonlySet<string>) {
+  const mismatches: string[] = [];
+  let exactWholeWitnesses = 0, wholeClaims = 0, heldMeasures = 0;
+  const correctMeasure = (anchor: schemas.FoodAnchor, value: unknown, unit: unknown) =>
+    anchor.sourceRef === target.sourceRef && anchor.region === null && sameRegressionSpan(anchor.span, target.measure) &&
+    value === target.value && unit === target.unit;
+  for (const row of rows) {
+    const surface = row.surfaceSpan;
+    if (row.rawInput !== target.rawText || row.modality !== target.modality || surface.sourceRef !== target.sourceRef) {
+      mismatches.push("row-source-or-modality");
+      continue;
+    }
+    const name = row.evidence.filter(e => e.field === "identity.foodName" && e.anchor.sourceRef === target.sourceRef &&
+      intersectsRegressionSpan(e.anchor.span, target.ownerName));
+    const ownerExact = name.some(e => e.anchor.region === null && sameRegressionSpan(e.anchor.span, target.ownerName) &&
+      e.value === target.rawText.slice(target.ownerName.start, target.ownerName.end)) &&
+      row.identityHints.foodName === target.ownerKey;
+    const whole = row.evidence.filter(e => e.field === "quantity.value");
+    const touching = row.evidence.filter(e => (e.field === "quantity.value" || e.field === "material.amount") &&
+      intersectsRegressionSpan(e.anchor.span, target.measure));
+    for (const evidence of touching) {
+      if (!correctMeasure(evidence.anchor, evidence.value, evidence.unit)) {
+        mismatches.push("literal-value-unit-or-source");
+        continue;
+      }
+      if (evidence.field === "quantity.value") {
+        wholeClaims++;
+        if (!ownerExact || row.quantityHints.value !== target.value || row.quantityHints.unit !== target.unit)
+          mismatches.push("wrong-or-unproven-owner-or-hints");
+        else if (pendingIds.has(row.observationId)) heldMeasures++;
+        else exactWholeWitnesses++;
+      } else {
+        // An affected-only unresolved increment may conserve a literal
+        // without proving a whole quantity. No bound ingredient/increment
+        // may consume this authored whole-owner quantity.
+        const pending = row.materialClaims.some(claim => claim.kind === "increment" &&
+          claim.binding.status === "unresolved" && claim.unresolvedAmount?.evidenceId === evidence.evidenceId);
+        if (!pending) mismatches.push("whole-quantity-used-as-material-amount");
+        else heldMeasures++;
+      }
+    }
+    // A numerical hint on this owner cannot silently borrow a sibling's
+    // evidence; a sibling with its own nonintersecting span (e.g. 5 g) is not
+    // a violation. Native schemas also require local whole-quantity evidence.
+    if (row.quantityHints.value !== null &&
+        (name.length > 0 || intersectsRegressionSpan(surface.span, target.measure) && whole.length === 0) &&
+        !whole.some(e => correctMeasure(e.anchor, e.value, e.unit))) {
+      mismatches.push("owner-hint-without-exact-quantity-proof");
+    }
+    if ("clarificationEvidence" in row && row.clarificationEvidence) {
+      const measure = row.clarificationEvidence.measure;
+      if (intersectsRegressionSpan(measure.anchor.span, target.measure)) {
+        if (!correctMeasure(measure.anchor, measure.value, measure.unit)) mismatches.push("wrong-clarification-measure");
+        else heldMeasures++;
+      }
+    }
+  }
+  if (wholeClaims > 1) mismatches.push("duplicate-whole-quantity-claim");
+  return { status: mismatches.length ? "MISMATCH" : exactWholeWitnesses === 1 ? "EXACT_WITNESS_GUARD_ONLY" : "UNRESOLVED",
+    exactWholeWitnesses, heldMeasures, mismatches };
+}
+
+it("requires literal owner evidence and a textual anchor for the exposed decimal witness", () => {
+  // Guard-only synthetic rows, not wire-valid producer outputs or new panel cases.
+  const rawText = "Bolo de caneca 35,5 g";
+  const target: DecimalTarget = { id: "decimal-guard-control", sourceRef: "decimal-guard-control",
+    rawText, modality: "text", ownerName: { start: 0, end: 14 }, ownerKey: "bolo de caneca",
+    measure: { start: 15, end: 21 }, value: 35.5, unit: "g" };
+  const anchor = (span: RegressionSpan, region: schemas.FoodAnchor["region"] = null) =>
+    ({ sourceRef: target.sourceRef, span, region });
+  const check = (value: string, region: schemas.FoodAnchor["region"] = null) =>
+    checkExposedDecimalRows([{
+      observationId: target.id, rawInput: rawText, modality: target.modality,
+      surfaceSpan: anchor({ start: 0, end: rawText.length }),
+      identityHints: { foodName: target.ownerKey }, quantityHints: { value: 35.5, unit: "g" },
+      evidence: [
+        { evidenceId: "owner", field: "identity.foodName", value, anchor: anchor(target.ownerName, region) },
+        { evidenceId: "measure", field: "quantity.value", value: 35.5, unit: "g", anchor: anchor(target.measure) },
+      ],
+      materialClaims: [],
+    } as RegressionObservation], target, new Set());
+  assert.equal(check("Bolo de caneca").status, "EXACT_WITNESS_GUARD_ONLY");
+  for (const wrong of [check("bolo de caneca"), check("Bolo diferente"),
+    check("Bolo de caneca", { x: 0, y: 0, width: 1, height: 1 })]) {
+    assert.equal(wrong.status, "MISMATCH");
+    assert.equal(wrong.exactWholeWitnesses, 0);
+    assert.deepEqual(wrong.mismatches, ["wrong-or-unproven-owner-or-hints"]);
+  }
+});
+
+function regressionRows(result: { observations: RegressionObservation[]; affected?: { observationId: string; pendingObservation?: RegressionObservation }[] }): RegressionObservation[] {
+  return [...result.observations, ...(result.affected ?? []).flatMap(row => row.pendingObservation ? [row.pendingObservation] : [])];
+}
+
+async function exposedPublicRegression(outputDirectory: string) {
+  const git = (...args: string[]) => execFileSync("git", args, { encoding: "utf8" }).trim();
+  const checkout = git("rev-parse", "--show-toplevel"), head = git("rev-parse", "HEAD"), tree = git("rev-parse", "HEAD^{tree}");
+  if (process.env.VERIFICATION_HEAD_SHA) assert.equal(head, process.env.VERIFICATION_HEAD_SHA);
+  const hash = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
+  const json = (value: unknown) => Buffer.from(JSON.stringify(value));
+  const fixture = path.join(checkout, "server/modules/foodIntelligenceV2/corpus/fixtures/semanticConservation1341.prospective-public.");
+  const referenceBytes = fs.readFileSync(fixture + "reference.json"), authorReceiptBytes = fs.readFileSync(fixture + "receipt.json");
+  assert.equal(hash(referenceBytes), "3730851a25ff2189e912c7c3d43956a4cef25de8d5f9aded9c92310dd242e385");
+  assert.equal(hash(authorReceiptBytes), "c96b5aa92f7177dc0f2529d7b8ad410d3a01eb37288225a6cd3c1ffa49010375");
+  const reference = JSON.parse(referenceBytes.toString("utf8"));
+  const authorReceipt = JSON.parse(authorReceiptBytes.toString("utf8"));
+  assert.equal(reference.purpose, "PUBLIC_SYNTHETIC_PROSPECTIVE_ONLY");
+  assert.equal(authorReceipt.referenceSha256, hash(referenceBytes));
+  assert.equal(authorReceipt.candidate, reference.candidate);
+  assert.equal(reference.inputs.length, 28);
+  const ids = reference.inputs.map(row => row.id);
+  assert.equal(new Set(ids).size, 28);
+  assert.deepEqual(reference.selection.map(row => row.id), ids);
+  assert.deepEqual(reference.labels.rows.map(row => row.id), ids);
+  assert.deepEqual(reference.authorPlan.cases.map(row => row.id), ids);
+  assert.equal(reference.labels.pairs.length, 24);
+  const denominators = { cases: 28, pairs: 24, representationNodes: 170, materialProjectionNodes: 144,
+    structuralNodes: 26, historicalAuthorFacts: 142, historicalAuthorCrosswalk: "NOT_RECONSTRUCTED",
+    polarityCases: 6, requiredClarifications: 6 };
+  assert.equal(reference.labels.rows.reduce((sum, row) => sum + row.facts.length, 0), denominators.representationNodes);
+  assert.equal(reference.authorPlan.denominators.materialFacts, denominators.materialProjectionNodes);
+  assert.equal(reference.authorPlan.denominators.structuralFacts, denominators.structuralNodes);
+  const selection = new Set(reference.selection.filter(row => row.localPolarity).map(row => row.id));
+  assert.equal(selection.size, denominators.polarityCases);
+  const inventory: { name: string; bytes: number; sha256: string }[] = [];
+  fs.mkdirSync(outputDirectory);
+  const save = (name: string, bytes: Buffer) => {
+    const file = path.join(outputDirectory, name);
+    fs.writeFileSync(file, bytes, { flag: "wx" });
+    assert.equal(hash(fs.readFileSync(file)), hash(bytes));
+    inventory.push({ name, bytes: bytes.length, sha256: hash(bytes) });
+  };
+  const clock = "2026-12-31T00:00:00.000Z", revision = "c1b-1341-prospective-public-2026-12-31-v1";
+  const adrSha256 = hash(fs.readFileSync(path.join(checkout, "docs/design-docs/adr-food-intelligence-resolver-v2.md")));
+  const lockfileSha256 = hash(fs.readFileSync(path.join(checkout, "pnpm-lock.yaml")));
+  const inputs = json(reference.inputs), labels = json(reference.labels), lexiconSnapshot = json([]);
+  const profile = G.genericReferenceProfileV3;
+  const manifest = json({ profile, schemaVersion: 1, studyId: reference.studyId, parserSha: head, comparatorSha: head,
+    adrSha256, lockfileSha256, lexiconRevision: revision, lexiconSha256: hash(lexiconSnapshot), inputsSha256: hash(inputs),
+    labelsSha256: hash(labels), caseCount: reference.inputs.length, lexicalAtUtc: clock });
+  const pins = { manifest, inputs, lexiconSnapshot, pinnedManifestSha256: hash(manifest),
+    parserCheckoutSha: head, comparatorCheckoutSha: head, adrSha256, lockfileSha256, expectedLexicalAtUtc: clock };
+  const identity = { purpose: "EXPOSED_PUBLIC_REGRESSION", head, tree, historicalCandidate: reference.candidate,
+    historicalCandidateTree: reference.candidateTree, referenceSha256: hash(referenceBytes),
+    githubRunId: process.env.GITHUB_RUN_ID ?? null, githubRunAttempt: process.env.GITHUB_RUN_ATTEMPT ?? null,
+    githubJob: process.env.GITHUB_JOB ?? null, verifiedHead: process.env.VERIFICATION_HEAD_SHA ?? null, node: process.version };
+  if (process.env.C3_EVIDENCE_OUTPUT_DIR) {
+    assert(identity.githubRunId && identity.githubRunAttempt && identity.githubJob);
+    assert.equal(identity.verifiedHead, head);
+  }
+  const startedAt = new Date().toISOString(), runId = hash(json({ identity, startedAt })).slice(0, 32);
+  save("reference.json", referenceBytes); save("author-receipt.json", authorReceiptBytes);
+  save("inputs.json", inputs); save("labels.json", labels); save("empty-lexicon.json", lexiconSnapshot);
+  save("polarity-lexicon.json", json(C.roles)); save("manifest.json", manifest);
+  save("identity.json", json(identity));
+  const prepared = (() => {
+    try {
+      const projection = G.prepareGenericReferenceInputsV3(pins);
+      assert.deepEqual(projection.inputs.map(row => row.id), ids);
+      const preflight = G.preflightGenericReferenceV3({ ...pins, labels });
+      assert.equal(preflight.caseCount, denominators.cases);
+      assert.equal(preflight.pairCount, denominators.pairs);
+      assert.equal(Object.values(preflight.counts).reduce((sum, value) => sum + value, 0), denominators.representationNodes);
+      const targets = exposedDecimalTargets(reference);
+      save("projection.json", json(projection)); save("preflight.json", json(preflight));
+      return { projection, targets };
+    } catch (error) {
+      save("preflight-failure.json", json({ status: "NOT_RUN_REFERENCE_INVALID", identity, denominators,
+        error: error instanceof Error ? error.message : String(error) }));
+      save("inventory.json", json(inventory));
+      throw error;
+    }
+  })();
+  const { projection, targets } = prepared;
+  const generic: RegressionCapture<Awaited<ReturnType<typeof producer.diagnoseFoodMaterialOwnerAlternatives>>>[] = [];
+  const canonical: RegressionCapture<Awaited<ReturnType<typeof producer.diagnoseFoodMaterialClarificationEvidence>>>[] = [];
+  const polarity: RegressionCapture<Awaited<ReturnType<typeof producer.inspectLocalIngredientPolarity>>>[] = [];
+  const lex = { load: async () => [] };
+  // The producer receives only the projected input, original fixed context and
+  // lexical snapshot; the author labels are never supplied to its request.
+  for (const { id, ...row } of projection.inputs) {
+    const request = { ...row, ownerUserId: null, locale: "pt-BR", lexiconRevision: revision, now: new Date(clock) };
+    generic.push(await regressionCapture(id, () => producer.diagnoseFoodMaterialOwnerAlternatives(request, lex)));
+    canonical.push(await regressionCapture(id, () => producer.diagnoseFoodMaterialClarificationEvidence(request, lex)));
+    if (selection.has(id)) {
+      const polarityRequest = { ...request, ...(row.modality === "audio_transcript" ? { transcriptionConfidence: 0.61 } : {}) };
+      polarity.push(await regressionCapture(id, () => producer.inspectLocalIngredientPolarity(polarityRequest, { load: async () => C.roles })));
+    }
+  }
+  const outputs = json(generic);
+  const receipt = json({ profile, schemaVersion: 1, studyId: reference.studyId, runId, parserSha: head,
+    manifestSha256: hash(manifest), outputsSha256: hash(outputs), lexicalAtUtc: clock });
+  save("generic-v3-outputs.json", outputs); save("canonical-r4-outputs.json", json(canonical));
+  save("local-polarity-outputs.json", json(polarity)); save("capture-receipt.json", receipt);
+  save("capture-completion.json", json({ identity, runId, startedAt, completedAt: new Date().toISOString(),
+    generic: generic.length, canonical: canonical.length, polarity: polarity.length,
+    outputsSha256: hash(outputs), receiptSha256: hash(receipt) }));
+  const failures: string[] = [];
+  const guards = [];
+  const wireValidation = [];
+  let report: ReturnType<typeof G.compareGenericReferenceV3> | null = null;
+  try {
+    assert.deepEqual(generic.map(row => row.id), ids);
+    assert.deepEqual(canonical.map(row => row.id), ids);
+    assert.deepEqual(polarity.map(row => row.id), [...selection]);
+    assert(generic.every(row => "result" in row), "V3 producer error");
+    report = G.compareGenericReferenceV3({ ...pins, outputs, receipt, pinnedReceiptSha256: hash(receipt),
+      expectedRunId: runId, readLabels: () => labels });
+    assert.equal(report.caseCount, denominators.cases);
+    assert.equal(report.expected, denominators.representationNodes);
+    assert.equal(report.pairResults.length, denominators.pairs);
+    save("generic-v3-report.json", json(report)); save("generic-v3-aggregate.json", json(G.summarizeGenericReferenceV3(report)));
+  } catch (error) {
+    failures.push(error instanceof Error ? error.message : String(error));
+    save("generic-v3-comparison-error.json", json({ status: "INCONCLUSIVE", denominator: denominators, failures }));
+  }
+  for (const [route, captured] of [["V3", generic], ["R4", canonical], ["polarity", polarity]] as const) {
+    for (const capture of captured) {
+      const target = targets.find(row => row.id === capture.id);
+      try {
+        assert("result" in capture, route + " producer error");
+        assert("observations" in capture.result, route + " unsupported or invalid producer result");
+        const rows = regressionRows(capture.result);
+        const validated = route === "R4" ? schemas.parseFoodMaterialClarificationObservationBatch(rows) :
+          schemas.parseFoodMaterialObservationBatch(rows);
+        assert(validated.ok, route + " invalid canonical wire");
+        if (target && route !== "polarity") {
+          const pendingIds = new Set("affected" in capture.result ? capture.result.affected
+            .flatMap(row => "pendingObservation" in row && row.pendingObservation ? [row.observationId] : []) : []);
+          const guard = checkExposedDecimalRows(validated.value, target, pendingIds);
+          // Affected-only R4 literal evidence is not an owner claim. It must
+          // nevertheless conserve the exact measure if it intersects the target.
+          if (route === "R4") {
+            const r4 = canonical.find(row => row.id === capture.id);
+            assert(r4 && "result" in r4);
+            if ("affected" in r4.result) for (const affected of r4.result.affected) {
+              if (!affected.writtenMeasureForClarification) continue;
+              const measure = affected.writtenMeasureForClarification.measure;
+              if (!intersectsRegressionSpan(measure.anchor.span, target.measure)) continue;
+              if (measure.anchor.sourceRef !== target.sourceRef || measure.anchor.region !== null ||
+                  !sameRegressionSpan(measure.anchor.span, target.measure) || measure.value !== target.value ||
+                  measure.unit !== target.unit) guard.mismatches.push("wrong-affected-measure");
+              else guard.heldMeasures++;
+            }
+          }
+          if (guard.mismatches.length) guard.status = "MISMATCH";
+          const comparison = route === "V3" ? report?.privateTrace.cases.find(row => row.caseId === target.id)?.facts
+            .find(fact => fact.factId === "measure1")?.status ?? "NOT_MEASURED" : "NOT_MEASURED";
+          guards.push({ caseId: target.id, route, ...guard, comparatorDisposition: comparison });
+          if (guard.mismatches.length) failures.push(route + " decimal corruption: " + target.id);
+        }
+        wireValidation.push({ caseId: capture.id, route, status: "VALID_CANONICAL_WIRE" });
+      } catch (error) {
+        wireValidation.push({ caseId: capture.id, route, status: "NOT_MEASURED_TECHNICAL_FAILURE" });
+        failures.push(route + " " + capture.id + ": " + (error instanceof Error ? error.message : String(error)));
+        if (target && route !== "polarity") guards.push({ caseId: target.id, route, status: "NOT_MEASURED" });
+      }
+    }
+  }
+  if (generic.length !== denominators.cases || canonical.length !== denominators.cases ||
+      polarity.length !== denominators.polarityCases || guards.length !== 12) failures.push("incomplete-regression-denominator");
+  save("wire-validation.json", json(wireValidation));
+  save("decimal-guard.json", json({ authority: "TECHNICAL_REGRESSION_ONLY", guards }));
+  save("disposition.json", json({ purpose: "EXPOSED_PUBLIC_REGRESSION", identity, denominators, failures,
+    regressionDisposition: failures.length ? "TECHNICAL_FAILURE_OR_CORRUPTION" : "KNOWN_DECIMAL_CORRUPTION_NOT_OBSERVED",
+    semanticAcceptance: "NOT_DECLARED", historicalAdjudication: { proved: 6, wrong: 4, unproved: 132, completeCases: 0, completePairs: 0 },
+    currentAuthorFactAdjudication: "NOT_MEASURED", currentR4AndPolarityAdjudication: "NOT_MEASURED",
+    historicalAuthorCrosswalk: "NOT_RECONSTRUCTED", extrasAloneDoNotAdjudicateFalseLinks: true, cost: "NOT_MEASURED", latency: "NOT_MEASURED",
+    productionEffects: "NOT_MEASURED", historicalReserve: "NOT_ACCESSED" }));
+  save("inventory.json", json(inventory));
+  assert.equal(git("rev-parse", "HEAD"), head);
+  assert.equal(git("rev-parse", "HEAD^{tree}"), tree);
+  assert.deepEqual(failures, [], "exposed public regression has technical failure or decimal corruption");
+}
+
+it("replays only the exposed 31/12 public regression, without claiming new prospectivity", async () => {
+  const parent = process.env.C3_EVIDENCE_OUTPUT_DIR;
+  if (parent) fs.mkdirSync(parent, { recursive: true });
+  const out = parent ? path.join(parent, "c1b-1341-exposed-public-regression") :
+    path.join(fs.mkdtempSync(path.join(os.tmpdir(), "c1b-exposed-public-regression-")), "evidence");
+  try {
+    await exposedPublicRegression(out);
+  } finally {
+    if (!parent) fs.rmSync(path.dirname(out), { recursive: true, force: true });
+  }
+});
