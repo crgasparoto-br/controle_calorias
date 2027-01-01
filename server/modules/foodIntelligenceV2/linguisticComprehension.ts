@@ -7,7 +7,7 @@ import { z } from "zod";
 import { DEFAULT_FOOD_LOCALE, FOOD_CONTRACT_LIMITS, FOOD_INPUT_TYPES, FOOD_MATERIAL_CLARIFICATION_OBSERVATION_SCHEMA_VERSION, FOOD_MATERIAL_OBSERVATION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION } from "./contracts";
 import { foodQualifierSchema } from "./schemaShared";
 import { foldFoodSurface, readQuantity, recognizedUnit, splitFoodSurface, trimSpan, readTerminalMetricSlots, readNeutralTerminalMetricSlots } from "./linguisticSurface";
-import type { ExplicitIngredientAffirmation, ExplicitIngredientMeasure, ExplicitIngredientNegation, PendingIncrementCue, PendingIncrementMode, FoodQuantitySourceSpans, GovernedUnitAlias, MaterialSegmentSyntax, Segment, Span } from "./linguisticSurface";
+import type { ExplicitIngredientAffirmation, ExplicitIngredientMeasure, ExplicitIngredientNegation, PendingIncrementCue, PendingIncrementMode, FoodQuantitySourceSpans, GovernedUnitAlias, MaterialSegmentSyntax, Segment, Span, SpokenMetricContext } from "./linguisticSurface";
 export { foldFoodSurface, splitFoodSurface } from "./linguisticSurface";
 import {
   parseFoodMaterialClarificationObservationBatch, parseFoodMaterialObservationBatch, parseFoodObservation,
@@ -290,7 +290,7 @@ function stagePendingIncrement(
 function buildObservation(
   request: LinguisticRequest, segment: Segment, index: number, governedUnits: readonly GovernedUnitAlias[] = [],
   preciseSourceEvidence = false, expectedConflictingUnitName?: Span, expectedUncertainServingName?: Span,
-  terminalMetric?: NonNullable<ReturnType<typeof readTerminalMetricSlots>>,
+  terminalMetric?: NonNullable<ReturnType<typeof readTerminalMetricSlots>>, spokenContext?: SpokenMetricContext,
 ): FoodObservation {
   const locale = request.locale === undefined || request.locale === null
     ? { requested: null, effective: DEFAULT_FOOD_LOCALE, status: "defaulted" as const }
@@ -300,7 +300,7 @@ function buildObservation(
   const supported = locale.status !== "unsupported";
   const foodSegment = foodOnlySpan(request.rawText, segment);
   const sourceSpans: FoodQuantitySourceSpans | undefined = preciseSourceEvidence || expectedUncertainServingName ? {} : undefined;
-  const quantity = supported ? readQuantity(foodSegment.text, governedUnits, false, sourceSpans) : null;
+  const quantity = supported ? readQuantity(foodSegment.text, governedUnits, false, sourceSpans, spokenContext) : null;
   if (quantity && terminalMetric && sourceSpans) {
     quantity.name = foodSegment.text.slice(terminalMetric.name.start, terminalMetric.name.end);
     quantity.value = terminalMetric.measure.value;
@@ -405,7 +405,7 @@ function buildObservation(
     for (const candidate of unitAlias.candidates) {
       const interpreted = readQuantity(foodSegment.text, [{ ...unitAlias,
         unit: candidate.unit, entryId: candidate.entryId, confidence: candidate.confidence,
-        candidates: [candidate] }]);
+        candidates: [candidate] }], false, undefined, spokenContext);
       alternatives.push({
         hypothesisId: "unit-" + candidate.entryId,
         identityHints: { ...observed, foodName: foldFoodSurface(interpreted.name) },
@@ -676,8 +676,20 @@ export async function comprehendFoodLanguage(
     proveTerminalNominal: (observedLiteral: string) =>
       hasGovernedNominalRole(entries, observedLiteral, request.ownerUserId, now),
   } : mode;
+  // Reuse precisely the same governed whole-term precedence and protected
+  // snapshot for the new verbal numeral syntax in both splitter and reader.
+  const spokenContext: SpokenMetricContext = {
+    protectedTerms,
+    hasExactWholeRole(literal) {
+      const exact = selectLexicon(entries, literal, request.ownerUserId, now);
+      return exact.selected !== null || exact.competing.length > 0;
+    },
+    boundarySurface(surface) {
+      return foodOnlySpan(surface, { text: surface, start: 0, end: surface.length }).text;
+    },
+  };
   const parsedParts = splitFoodSurface(request.rawText, units, protectedTerms, syntax, terminalMode,
-    material?.proveUnmeasuredAffirmation === true);
+    material?.proveUnmeasuredAffirmation === true, spokenContext);
   if (parsedParts.length > FOOD_CONTRACT_LIMITS.observations) throw new Error("linguistic-observation-limit");
   const results: FoodObservation[] = [];
   for (let i = 0; i < parsedParts.length; i++) {
@@ -695,7 +707,8 @@ export async function comprehendFoodLanguage(
       }
       continue;
     }
-    let observation = buildObservation(request, part, i, units, material !== undefined);
+    let observation = buildObservation(request, part, i, units, material !== undefined,
+      undefined, undefined, undefined, spokenContext);
     // Governed exact aliases (including personal confirmed aliases) take
     // precedence over a lossy morphological interpretation of their surface.
     let exactChoice = selectLexicon(
@@ -717,12 +730,12 @@ export async function comprehendFoodLanguage(
         food.end === request.rawText.trimEnd().length &&
         food.text === request.rawText.slice(food.start, food.end);
       const spans: FoodQuantitySourceSpans = {};
-      if (completeTurn) readQuantity(food.text, units, false, spans);
+      if (completeTurn) readQuantity(food.text, units, false, spans, spokenContext);
       const candidate = spans.nameAfterUncertainServing;
       if (candidate && hasGovernedNominalRole(entries,
         food.text.slice(candidate.start, candidate.end), request.ownerUserId, now)) {
         const expected = { start: food.start + candidate.start, end: food.start + candidate.end };
-        observation = buildObservation(request, part, i, units, false, undefined, expected);
+        observation = buildObservation(request, part, i, units, false, undefined, expected, undefined, spokenContext);
         exactChoice = selectLexicon(entries, observation.identityHints.foodName ?? "", request.ownerUserId, now);
       }
     }
@@ -748,7 +761,7 @@ export async function comprehendFoodLanguage(
               unit.term === foldFoodSurface(food.text)) &&
               hasGovernedNominalRole(entries, literal, request.ownerUserId, now) &&
               detectQualifiers(literal).length === 0) {
-            observation = buildObservation(request, part, i, units, true, undefined, undefined, terminal);
+            observation = buildObservation(request, part, i, units, true, undefined, undefined, terminal, spokenContext);
             exactChoice = selectLexicon(entries, observation.identityHints.foodName ?? "", request.ownerUserId, now);
           }
         }
@@ -803,7 +816,8 @@ export async function comprehendFoodLanguage(
         const from = "operator" in constituent ? constituent.operator.start : constituent.measureSpan.start;
         if (from >= span.start && constituent.ingredient.end <= span.end) {
           const conflictingOwnerName = "operator" in constituent ? constituent.conflictingGovernedOwner : undefined;
-          const owner = buildObservation(request, constituent.owner, i, units, true, conflictingOwnerName);
+          const owner = buildObservation(request, constituent.owner, i, units, true, conflictingOwnerName,
+            undefined, undefined, spokenContext);
           let rolesProven = true;
           if ("operator" in constituent) {
             const name = owner.evidence.find(item => item.field === "identity.foodName");

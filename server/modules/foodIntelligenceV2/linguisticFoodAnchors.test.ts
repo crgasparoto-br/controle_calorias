@@ -329,3 +329,190 @@ describe("período entre medidas explícitas não funde duas superfícies (#1341
     expect(row.evidence.some(evidence => evidence.field === "quantity.value")).toBe(false);
   });
 });
+
+
+describe("decimal verbal usa o mesmo leitor canônico sem inventar contagem (#1341 P0)", () => {
+  const cases = [
+    { raw: "trinta e cinco vírgula cinco gramas de Maçã", amount: "trinta e cinco vírgula cinco gramas", name: "Maçã", value: 35.5, unit: "g" },
+    { raw: "35,5 g de Maçã", amount: "35,5 g", name: "Maçã", value: 35.5, unit: "g" },
+    { raw: "35.5 g de Maçã", amount: "35.5 g", name: "Maçã", value: 35.5, unit: "g" },
+    { raw: "dois ponto cinco mililitros de Água", amount: "dois ponto cinco mililitros", name: "Água", value: 2.5, unit: "ml" },
+    { raw: "zero virgula cinco kg de Nabo", amount: "zero virgula cinco kg", name: "Nabo", value: 0.5, unit: "kg" },
+    { raw: "zero vírgula zero cinco litro de leite", amount: "zero vírgula zero cinco litro", name: "leite", value: 0.05, unit: "l" },
+    { raw: "2 vírgula 05 g de Pera", amount: "2 vírgula 05 g", name: "Pera", value: 2.05, unit: "g" },
+    { raw: "cento e vinte e duas vírgula cinco gramas de Pera", amount: "cento e vinte e duas vírgula cinco gramas", name: "Pera", value: 122.5, unit: "g" },
+    { raw: "vinte e duas fatias de pão", amount: "vinte e duas fatias", name: "pão", value: 22, unit: "fatia" },
+    { raw: "1/2 copo de leite", amount: "1/2 copo", name: "leite", value: 0.5, unit: "copo" },
+    { raw: "2 Ponto Azul", amount: "2", name: "Ponto Azul", value: 2, unit: "un" },
+    { raw: "dois vírgula cinco g de Ponto Azul", amount: "dois vírgula cinco g", name: "Ponto Azul", value: 2.5, unit: "g" },
+  ];
+  it.each(cases)("preserva o numeral completo, a unidade e os offsets de $raw", ({ raw, amount, name, value, unit }) => {
+    const slots: FoodQuantitySourceSpans = {};
+    expect(readQuantity(raw, [], false, slots)).toMatchObject({ value, unit, name, uncertain: false });
+    expect(slots.quantity).toEqual(range(0, amount));
+    expect(slots.name).toEqual(range(raw.length - name.length, name));
+    expect(splitFoodSurface(raw)).toEqual([{ text: raw, start: 0, end: raw.length }]);
+  });
+
+  it.each(["text", "audio_transcript"] as const)(
+    "conserva fatos e âncoras no produtor material R3/R4 %s", async modality => {
+      for (const { raw, amount, name, value, unit } of cases) {
+        const request = input(raw, modality);
+        const ordinary = await comprehendFoodLanguage(request, lexicon);
+        expect(ordinary).toHaveLength(1);
+        expect(ordinary[0].quantityHints).toMatchObject({ value, unit });
+        const r3 = await comprehendFoodMaterialLanguage(request, lexicon);
+        const r4 = await diagnoseFoodMaterialClarificationEvidence(request, lexicon);
+        for (const result of [r3, r4]) {
+          expect(result.ok).toBe(true);
+          if (!result.ok) throw new Error("Expected independent scoped quantity: " + raw);
+          expect(result.observations).toHaveLength(1);
+          const row = result.observations[0];
+          const origin = modality === "text" ? "text" : "transcription";
+          expect(row.rawInput).toBe(raw);
+          expect(row.surfaceSpan.span).toEqual(range(0, raw));
+          expect(row.quantityHints).toMatchObject({ value, unit });
+          expect(row.evidence.filter(e => e.field === "quantity.value")).toEqual([
+            expect.objectContaining({ value, unit, origin, anchor: expect.objectContaining({
+              sourceRef: request.sourceRef, span: range(0, amount),
+            }) }),
+          ]);
+          expect(row.evidence.filter(e => e.field === "identity.foodName")).toEqual([
+            expect.objectContaining({ value: name, anchor: expect.objectContaining({
+              sourceRef: request.sourceRef, span: range(raw.length - name.length, name),
+            }) }),
+          ]);
+        }
+      }
+    },
+  );
+
+  const incomplete = [
+    "dois vírgula cinco", "dois vírgula g de Pera", "dois vírgula cinco g",
+    "dois vírgula cinco ponto seis g de Pera", "dois vírgula cinco e seis g de Pera",
+    "dois vírgula cinco ſeis gramas de Pera",
+    "dois vírgula cinco, 5 g de Pera", "dois vírgula cinco copos de leite",
+    "dois vírgula, cinco g de Pera", "dois ponto, cinco g de Pera",
+    "dois vírgula/ cinco g de Pera", "dois vírgula+ cinco g de Pera",
+    "dois ponto/ cinco g de Pera", "dois ponto+ cinco g de Pera",
+    "dois\u00a0vírgula cinco g de Pera", "dois vírgula\u00a0cinco g de Pera",
+    "dois vírgula\r cinco g de Pera",
+    "dois vírgula e cinco g de Pera",
+    "2,5 vírgula cinco g de Pera", "dois vírgula cinco g a 6 g de Pera",
+    "dois vírgula cinco g de Pera vinte g de Nabo",
+    "1.500 g de Nabo", "1,500 g de Nabo",
+    "35 g de Nabo. dois vírgula cinco g de Pera",
+    "35 g de Nabo. dois vírgula cinco g de Pera madura",
+    "35 g de Nabo cozido. dois vírgula cinco g de Pera madura",
+    "35 g de Nabo. dois vírgula g de Pera",
+    "dois vírgula cinco g de Nabo. 30 g de Pera. 20 g de Couve",
+  ];
+  it.each(incomplete)("retém a superfície %s sem falso inteiro nem irmão de pontuação", raw => {
+    const slots: FoodQuantitySourceSpans = {};
+    expect(readQuantity(raw, [], false, slots)).toMatchObject({
+      value: null, unit: null, name: raw, uncertain: true,
+    });
+    expect(slots.quantity).toBeUndefined();
+    expect(splitFoodSurface(raw)).toEqual([{ text: raw, start: 0, end: raw.length }]);
+  });
+
+  it.each(["text", "audio_transcript"] as const)(
+    "não produz quantidade falsa no material %s", async modality => {
+      for (const raw of incomplete) {
+        const result = await diagnoseFoodMaterialClarificationEvidence(input(raw, modality), lexicon);
+        expect(result.ok).toBe(true);
+        if (!result.ok) throw new Error("Expected retained non-assigned scope: " + raw);
+        expect(result.observations).toHaveLength(1);
+        const row = result.observations[0];
+        expect(row.surfaceSpan.span).toEqual(range(0, raw));
+        expect(row.rawInput).toBe(raw);
+        expect(row.quantityHints).toMatchObject({ value: null, unit: null });
+        expect(row.evidence.some(e => e.field === "quantity.value")).toBe(false);
+      }
+    },
+  );
+
+  it.each(["text", "audio_transcript"] as const)(
+    "separa irmãos realmente independentes sem cortar o numeral verbal ou perder o ingrediente %s", async modality => {
+      for (const separator of ["; ", ", ", " e ", "\n"]) {
+        const left = "dois vírgula cinco g de Nabo";
+        const right = "30 g de Pera";
+        const raw = left + separator + right;
+        const result = await diagnoseFoodMaterialClarificationEvidence(input(raw, modality), lexicon);
+        if (!result.ok) throw new Error("Expected independent siblings: " + raw);
+        expect(result.observations.map(row => [row.quantityHints.value, row.quantityHints.unit,
+          row.surfaceSpan.span])).toEqual([[2.5, "g", range(0, left)], [30, "g", range(left.length + separator.length, right)]]);
+      }
+      const raw = "Pera com dois vírgula cinco gramas de linhaça; 20 g de Kiwi";
+      const result = await comprehendFoodMaterialLanguage(input(raw, modality), lexicon);
+      if (!result.ok) throw new Error("Expected scoped ingredient");
+      expect(result.observations).toHaveLength(2);
+      const [first, second] = result.observations;
+      expect(first.quantityHints.value).toBeNull();
+      expect(first.materialClaims).toMatchObject([{ ingredient: { name: "linhaça" },
+        binding: { status: "bound", ownerObservationId: first.observationId }, amount: { value: 2.5, unit: "g" } }]);
+      expect(first.evidence.find(e => e.field === "material.amount")?.anchor.span)
+        .toEqual(range(raw.indexOf("dois"), "dois vírgula cinco gramas"));
+      expect(second.quantityHints).toMatchObject({ value: 20, unit: "g" });
+    },
+  );
+
+  it.each(["text", "audio_transcript"] as const)(
+    "não transforma uma cauda malformada em irmão após enquadramento ou operador material %s", async modality => {
+      const framed = "Comi dois vírgula cinco e seis g de Pera";
+      const first = await diagnoseFoodMaterialClarificationEvidence(input(framed, modality), lexicon);
+      if (!first.ok) throw new Error("Expected retained framed scope");
+      expect(first.observations).toHaveLength(1);
+      expect(first.observations[0].surfaceSpan.span).toEqual(range(5, framed.slice(5)));
+      expect(first.observations[0].quantityHints.value).toBeNull();
+      expect(first.observations[0].evidence.some(e => e.field === "quantity.value")).toBe(false);
+
+      for (const material of [
+        "Pera com dois vírgula cinco e seis g de linhaça",
+        "Pera com dois vírgula/ cinco g de linhaça",
+        "Pera com dois ponto+ cinco g de linhaça",
+      ]) {
+        const second = await diagnoseFoodMaterialClarificationEvidence(input(material, modality), lexicon);
+        expect(second.ok).toBe(false);
+        if (second.ok || !("affected" in second)) throw new Error("Expected explicit affected material");
+        expect(second.reason).toBe("unproven-material");
+        expect(second.observations).toEqual([]);
+        expect(second.affected).toHaveLength(1);
+        expect(second.affected[0].surfaceSpan.span).toEqual(range(0, material));
+      }
+      // Hard boundaries retain independent siblings. The incomplete marker
+      // does not grant a quantity, but neither does it erase a later clause.
+      for (const delimiter of ["; ", "\n"]) {
+        const hard = "dois vírgula" + delimiter + "5 g de Pera";
+        const split = splitFoodSurface(hard);
+        expect(split.map(segment => segment.text)).toEqual(["dois vírgula", "5 g de Pera"]);
+        expect(split.map(segment => readQuantity(segment.text).value)).toEqual([null, 5]);
+      }
+    },
+  );
+
+  it.each(["text", "audio_transcript"] as const)(
+    "protege a expressão nominal governada sem reclassificar parte como decimal %s", async modality => {
+      const raw = "2 Ponto Cinco g de Nabo";
+      const roles = [
+        { kind: "protected_token", term: "Ponto Cinco", targetType: "none", targetRef: null },
+        { kind: "alias_surface", term: raw, targetType: "food_variant", targetRef: "synthetic-variant" },
+      ] as const;
+      for (const role of roles) {
+        const store: LinguisticLexiconStore = { load: async () => [{
+          ...role, id: 901, normalizedTerm: role.term.toLocaleLowerCase("pt-BR"), locale: "pt-BR",
+          scope: "global", userId: null, source: null, status: "verified", confidence: 1,
+          requiresClarification: false, current: true, validFrom: null, validTo: null,
+        }] };
+        const result = await diagnoseFoodMaterialClarificationEvidence(input(raw, modality), store);
+        if (!result.ok) throw new Error("Expected retained governed surface");
+        expect(result.observations).toHaveLength(1);
+        const row = result.observations[0];
+        expect(row.rawInput).toBe(raw);
+        expect(row.surfaceSpan.span).toEqual(range(0, raw));
+        expect(row.quantityHints).toMatchObject({ value: null, unit: null });
+        expect(row.evidence.some(e => e.field === "quantity.value")).toBe(false);
+      }
+    },
+  );
+});
