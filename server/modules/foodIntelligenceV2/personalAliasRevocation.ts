@@ -127,12 +127,15 @@ export function createPersonalAliasRevocation(deps: Dependencies) {
         eq(userFoodAliases.foodVariantId, expected.variantId));
       const [row] = await tx.select().from(userFoodAliases).where(ownTarget).limit(1).for("update");
       if (!row || personalAliasRevision(row) !== expected.aliasRevision) return { kind: "denied" };
+      const confirmedAt = decisionTime(row.confirmedAt);
+      if (!confirmedAt) return { kind: "denied" };
 
       if (row.status === "revoked") {
         const revokedAt = decisionTime(row.revokedAt);
         // Retention or loss of the original proof must not create a second
         // effect. Re-deliver only the exact durable receipt and never grant a new one.
-        return row.revocationRequestHash === requestHash && row.currentSlot === null && revokedAt
+        return row.revocationRequestHash === requestHash && row.currentSlot === null && revokedAt &&
+          Date.parse(revokedAt) >= Date.parse(confirmedAt)
           ? { kind: "revoked", revokedAt } : { kind: "denied" };
       }
       if (!row.confirmedAt || row.currentSlot !== 1 || row.revokedAt !== null ||
@@ -146,14 +149,17 @@ export function createPersonalAliasRevocation(deps: Dependencies) {
       const [updated] = await tx.update(userFoodAliases).set({
         status: "revoked", currentSlot: null, revokedAt: sql`CURRENT_TIMESTAMP`, revocationRequestHash: requestHash,
       }).where(and(ownTarget, eq(userFoodAliases.source, "user_confirmed"),
-        eq(userFoodAliases.confirmedAt, row.confirmedAt), eq(userFoodAliases.status, "active"),
+        eq(userFoodAliases.confirmedAt, new Date(confirmedAt)),
+        sql`CURRENT_TIMESTAMP >= ${userFoodAliases.confirmedAt}`, eq(userFoodAliases.status, "active"),
         eq(userFoodAliases.currentSlot, 1), isNull(userFoodAliases.revokedAt),
         isNull(userFoodAliases.revocationRequestHash)));
       if (updated.affectedRows !== 1) return { kind: "conflict" };
       const [recorded] = await tx.select({ revokedAt: userFoodAliases.revokedAt }).from(userFoodAliases)
         .where(and(ownTarget, eq(userFoodAliases.revocationRequestHash, requestHash))).limit(1);
       const revokedAt = decisionTime(recorded?.revokedAt ?? null);
-      if (!revokedAt) throw new Error("personal-alias-revocation-receipt-unavailable");
+      if (!revokedAt || Date.parse(revokedAt) < Date.parse(confirmedAt)) {
+        throw new Error("personal-alias-revocation-receipt-unavailable");
+      }
       return { kind: "revoked", revokedAt };
     });
   };
