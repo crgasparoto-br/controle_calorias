@@ -109,6 +109,85 @@ describe("Inactive diary shortcut interaction", () => {
     expect(searchInput().value).toBe(exact.query);
   });
 
+  it.each(["replacement", "new-scope", "unavailable", "loading", "exhausted", "inactive"] as const)(
+    "returns focus to visible Recentes when publication removes the focused shortcut (%s)", kind => {
+      const scope = {};
+      const select = vi.fn(() => old.query);
+      const port = { scope, kind: "filled" as const, shortcuts: [old], select };
+      const { rerender } = render(<StrictMode><RecentDiarySearchHandoffPreview port={port} /></StrictMode>);
+      const focused = screen.getByRole("button", { name: old.query });
+      focused.focus();
+      expect(document.activeElement).toBe(focused);
+      const retry = vi.fn(async () => false);
+      const updated: React.ComponentProps<typeof RecentDiarySearchHandoffPreview>["port"] =
+        kind === "replacement" || kind === "new-scope"
+          ? { ...port, scope: kind === "new-scope" ? {} : scope, shortcuts: [next] }
+          : kind === "unavailable" ? { scope, kind, retry }
+          : kind === "exhausted" ? { ...port, kind, shortcuts: [] }
+          : { scope, kind };
+      rerender(<StrictMode><RecentDiarySearchHandoffPreview port={updated} /></StrictMode>);
+      expect(focused.isConnected).toBe(false);
+      expect(screen.queryByRole("button", { name: old.query })).toBeNull();
+      expect(recentSection()).not.toBeNull();
+      expect(searchSection()).toBeNull();
+      const title = screen.getByRole("heading", { name: "Recentes" });
+      expect(title.tabIndex).toBe(-1);
+      expect(document.activeElement).toBe(title);
+      expect(select).not.toHaveBeenCalled();
+      expect(retry).not.toHaveBeenCalled();
+    },
+  );
+
+  it("preserves the actual surviving keyed shortcut's focus across publication", () => {
+    const select = vi.fn(() => null);
+    const port = { scope: {}, kind: "partial" as const, shortcuts: [old], select, loadingMore: false, loadMore: async () => false };
+    const { rerender } = render(<StrictMode><RecentDiarySearchHandoffPreview port={port} /></StrictMode>);
+    const focused = screen.getByRole("button", { name: old.query });
+    focused.focus();
+    rerender(<StrictMode><RecentDiarySearchHandoffPreview port={{ ...port, shortcuts: [next, { ...old }] }} /></StrictMode>);
+    expect(screen.getByRole("button", { name: old.query })).toBe(focused);
+    expect(document.activeElement).toBe(focused);
+    expect(select).not.toHaveBeenCalled();
+  });
+
+  it("does not steal external focus when Recentes loses a shortcut", () => {
+    const select = vi.fn(() => null);
+    const port = { scope: {}, kind: "filled" as const, shortcuts: [old], select };
+    const fixture = (value: React.ComponentProps<typeof RecentDiarySearchHandoffPreview>["port"]) => (
+      <StrictMode>
+        <button type="button">Fora da prévia</button>
+        <RecentDiarySearchHandoffPreview port={value} />
+      </StrictMode>
+    );
+    const { rerender } = render(fixture(port));
+    const external = screen.getByRole("button", { name: "Fora da prévia" });
+    external.focus();
+    rerender(fixture({ ...port, scope: {}, shortcuts: [next] }));
+    expect(screen.queryByRole("button", { name: old.query })).toBeNull();
+    expect(document.activeElement).toBe(external);
+    expect(select).not.toHaveBeenCalled();
+  });
+
+  it.each(["retry", "more"] as const)(
+    "restores focus after background publication removes %s without invoking the operation", action => {
+      const scope = {};
+      const invoke = vi.fn(async () => false);
+      const select = vi.fn(() => null);
+      const port: React.ComponentProps<typeof RecentDiarySearchHandoffPreview>["port"] = action === "retry"
+        ? { scope, kind: "unavailable", retry: invoke }
+        : { scope, kind: "partial", shortcuts: [old], select, loadingMore: false, loadMore: invoke };
+      const { rerender } = render(<StrictMode><RecentDiarySearchHandoffPreview port={port} /></StrictMode>);
+      const focused = screen.getByRole("button", { name: action === "retry" ? "Tentar novamente" : "Carregar mais" });
+      focused.focus();
+      expect(document.activeElement).toBe(focused);
+      rerender(<StrictMode><RecentDiarySearchHandoffPreview port={{ scope, kind: "exhausted", shortcuts: [next], select }} /></StrictMode>);
+      expect(focused.isConnected).toBe(false);
+      expect(document.activeElement).toBe(screen.getByRole("heading", { name: "Recentes" }));
+      expect(invoke).not.toHaveBeenCalled();
+      expect(select).not.toHaveBeenCalled();
+    },
+  );
+
   it("resets the old literal and restores visible focus when a new session hides the focused Search", async () => {
     const user = userEvent.setup();
     const a = { scope: {}, kind: "filled" as const, shortcuts: [old], select: vi.fn(() => old.query) };
