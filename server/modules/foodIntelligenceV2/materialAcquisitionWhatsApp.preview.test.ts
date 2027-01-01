@@ -1,12 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
 import { createHash, createHmac } from "node:crypto";
-import { prepareInactiveWhatsAppText, withInactiveVerifiedWhatsAppText, withInactiveVerifiedWhatsAppPost } from "./materialAcquisitionWhatsApp";
+import { prepareInactiveWhatsAppText, withInactiveVerifiedWhatsAppText, withInactiveVerifiedWhatsAppPost, createInactiveVerifiedWhatsAppClarificationPost, nativeWhatsAppClarificationBindingForReader } from "./materialAcquisitionWhatsApp";
 import { createServer, request as httpRequest } from "node:http";
 import { gzipSync } from "node:zlib";
 import type { AddressInfo } from "node:net";
 import express from "express";
 import { registerWhatsAppPublicPostRoute } from "../../whatsappPublicRoute";
-import { acquireMaterialTurn } from "./materialAcquisition";
+import { acquireMaterialTurn, digestOriginalMaterialTurn } from "./materialAcquisition";
+import { resolveFoodObservations } from "./resolver";
+import { readMaterialContext } from "./materialAcquisitionContext";
+import { FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION } from "./contracts";
+import type { GovernedLexiconEntry } from "./linguisticComprehension";
+import type { InactiveNativeWebClarificationSelection } from "./mealOperationSelection";
 import { getWhatsAppPhoneNumberVariants } from "../../dbImplementation";
 import { createMaterialSyntheticTransport } from "./materialAcquisitionSyntheticTransport";
 import type { WhatsAppConversationMessageRecord, WhatsAppConversationRecord } from "../../repositories/whatsappConversationRepository";
@@ -438,8 +443,8 @@ describe("inactive signed WhatsApp textual acquisition", () => {
 const nativeLifecycle = { beginVerifiedInboundMessage, claimVerifiedMessageForProcessingState,
   ensureVerifiedMessageProcessingOwnership, releaseVerifiedMessageForRetry };
 type NativeLoss = "none" | "context-once" | "lexical" | "after-dispatch" | "local-lookup" | "pending-lookup";
-function nativeFixture(loss: NativeLoss = "none") {
-  const state = setup(bodyText, loss === "pending-lookup");
+function nativeFixture(loss: NativeLoss = "none", text = bodyText) {
+  const state = setup(text, loss === "pending-lookup");
   let lost = false, heartbeat = 0;
   let persisted: WhatsAppConversationMessageRecord | null = null;
   const repository = {
@@ -704,4 +709,184 @@ describe("H06: isolated real POST to native verified source", () => {
       await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     }
   });
+});
+
+describe("H06: inactive selected WhatsApp clarification over actual signed POST", () => {
+  it.each(["positive", "alternate-adapter", "wrong-source", "foreign-turn", "foreign-connection", "foreign-conversation", "foreign-owner", "expired", "independent", "measured", "missing-role", "lost-claim", "released-reader"] as const)(
+    "uses the actual selected source and owned snapshot: %s", async mode => {
+      const raw = mode === "independent" ? "80 g de Nabo" :
+        mode === "measured" ? "80 g de Nabo com 5 g de Pera" : "80 g de Nabo com Pera";
+      const fixture = nativeFixture(mode === "lost-claim" ? "after-dispatch" : "none", raw), ingress = createInactiveVerifiedHttpIngress();
+      const role = (term: string, id: number): GovernedLexiconEntry => ({
+        id, term, normalizedTerm: term.toLowerCase(), kind: "alias_surface", targetType: "food_variant", targetRef: String(id + 100),
+        locale: "pt-BR", scope: "user", userId: 7, source: "user_confirmed", status: "active",
+        confidence: 1, requiresClarification: false, current: true, validFrom: null, validTo: null,
+      });
+      const entries = [role("Nabo", 301), ...(mode === "missing-role" ? [] : [role("Pera", 302)])];
+      const lexicon = { load: vi.fn(async () => structuredClone(entries)) };
+      const alternate = { load: vi.fn(async () => structuredClone(entries)) };
+      const selection: InactiveNativeWebClarificationSelection = {
+        mode: "bound-unmeasured-affirmation", ownerUserId: mode === "foreign-owner" ? 8 : 7,
+        sourceTextSha256: createHash("sha256").update(mode === "wrong-source" ? "unrelated" : raw).digest("hex"),
+        timeZone: "America/Sao_Paulo", selectedAtUtc: new Date(now.getTime() - 2000).toISOString(),
+        expiresAtUtc: new Date(now.getTime() + (mode === "expired" ? -1 : 600000)).toISOString(),
+        operation: { action: "add_items_to_meal", targetMeal: "Almoço", date: "2026-12-29" },
+        scheduleRevision: "fixture-schedule-v1",
+        schedule: { ownerUserId: mode === "foreign-owner" ? 8 : 7, revision: "fixture-schedule-v1", entries: [{ mealLabel: "Almoço", enabled: true }] },
+      };
+      const origin = { channelId: channel, messageId: mode === "foreign-turn" ? "different-event" : messageId,
+        connectionId: mode === "foreign-connection" ? 3 : 2,
+        conversationId: mode === "foreign-conversation" ? 6 : 5 };
+      const retainedVerifier: Array<() => Promise<string | null>> = [];
+      const consume = vi.fn(async (admission: Extract<Awaited<ReturnType<typeof prepareInactiveWhatsAppText>>, { status: "admitted" }>) => {
+        // A composition created while this actual signed grant is live cannot
+        // replace the pre-verified lexical adapter or selected operation.
+        expect(() => createInactiveVerifiedWhatsAppClarificationPost(
+          fixture.verifiedDeps, nativeLifecycle, alternate, selection, origin, async () => null)).toThrow();
+        if (mode === "released-reader") {
+          const op = admission.original.operation;
+          const originalDigest = digestOriginalMaterialTurn(admission.original);
+          const scope = { ownerUserId: op.ownerUserId, traceId: op.traceId,
+            conversationRef: op.conversationRef!, turnRef: op.turnRef! };
+          expect(await admission.sourceReader.readOriginalTurn({ ...scope, admissionAtUtc: admission.now.toISOString() }))
+            .toMatchObject({ sha256: originalDigest });
+          const context = await readMaterialContext(admission.contextReader, scope, admission.now, new Date(admission.original.occurredAtUtc));
+          const bound = nativeWhatsAppClarificationBindingForReader(admission.sourceReader);
+          if (!bound) throw Error("actual native WA binding required");
+          const owned = await bound.loadSnapshot();
+          const proof = { originalDigest, operation: { ...op, contextSources: context.contextSources },
+            sourceRef: "acq:" + createHash("sha256").update(JSON.stringify([7, op.traceId, "text"])).digest("hex"),
+            rawText: raw, lexicalAtUtc: admission.now.toISOString() };
+          expect(await bound.snapshotDigest(proof, owned.reader)).toBe(createHash("sha256").update(JSON.stringify(entries)).digest("hex"));
+          retainedVerifier.push(() => bound.snapshotDigest(proof, owned.reader));
+          return { proposal: undefined };
+        }
+        const result = await acquireMaterialTurn(admission.original, admission.authenticatedOwnerUserId, {
+          sourceReader: admission.sourceReader, contextReader: admission.contextReader, now: admission.now,
+          lexicon: mode === "alternate-adapter" ? alternate : lexicon,
+          knowledge: fixture.state.deps.knowledge,
+          materialContractVersion: FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION,
+          skipCommercialNutritionSearch: true, syntheticTransport: fixture.state.deps.syntheticTransport,
+        });
+        const proposal = "clarificationProposal" in result ? result.clarificationProposal : undefined;
+        if (mode === "positive") {
+          expect(result.status).toBe("prepared");
+          expect(result.observations).toHaveLength(1);
+          expect(result.decisions).toHaveLength(1);
+          expect(proposal).toMatchObject({
+            operationKey: result.envelope.idempotencyKey, ownerUserId: 7, traceId: result.envelope.traceId,
+            operation: selection.operation, reason: "quantity_missing",
+            owner: { literal: "Nabo", anchor: { span: { start: 8, end: 12 } } },
+            ingredient: { literal: "Pera", anchor: { span: { start: 17, end: 21 } } },
+          });
+          expect(result.envelope.idempotencyKey).toBe("wa-material:" + createHash("sha256")
+            .update(JSON.stringify(["idempotency", 7, channel, messageId])).digest("hex"));
+          expect(proposal).not.toHaveProperty("questionRef");
+          expect(proposal).not.toHaveProperty("receipt");
+          expect(result.observations[0].quantityHints).toMatchObject({ value: 80, unit: "g" });
+          expect(result.observations[0].materialClaims).toHaveLength(1);
+          expect(result.observations[0].materialClaims[0]).toMatchObject({ kind: "ingredient", binding: { status: "bound" }, amount: null });
+          expect(result.decisions[0]).toMatchObject({
+            materialState: "held", scalarProof: { profile: "r6-lexical-source-exact",
+              lexiconSnapshotDigest: createHash("sha256").update(JSON.stringify(entries)).digest("hex") },
+          });
+          expect(result.decisions[0].status).toBe("unknown");
+          expect(result.decisions[0].nextAction).toBe("clarify");
+          expect(result.decisions[0].quantity.grams).toBeNull();
+          expect(result.decisions[0].quantity.value).toBeNull();
+          expect(result.decisions[0].identity.variantId).toBeNull();
+          expect(result.decisions[0].nutrition.consumed).toBeNull();
+          const replay = () => resolveFoodObservations(result.observations,
+            { sourceContext: result.sourceContext, envelope: result.envelope, authenticatedOwnerUserId: 7 },
+            fixture.state.deps.knowledge, {
+              materialContractVersion: FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION, skipCommercialNutritionSearch: true,
+              scalarAuthority: { now: admission.now, lexicon: alternate,
+                nativeOriginalText: { reader: admission.sourceReader, originalDigest: digestOriginalMaterialTurn(admission.original) } },
+            });
+          await expect(replay()).rejects.toThrow("Native lexical snapshot authority");
+        } else expect(proposal).toBeUndefined();
+        return { result, proposal };
+      });
+      const handlePost = createInactiveVerifiedWhatsAppClarificationPost(fixture.verifiedDeps,
+        nativeLifecycle, lexicon, selection, origin, consume);
+      const observed: Array<Awaited<ReturnType<typeof handlePost>>> = [];
+      const app = express();
+      registerWhatsAppPublicPostRoute(app, {
+        runtimeBootId: "synthetic-r6-native-clarification-post",
+        observeIngress: (_req, _res, next) => next(), webhookRateLimit: (_req, _res, next) => next(),
+        inactiveVerifiedIngress: ingress,
+        async handle(req, res) {
+          observed.push(await withMessageLifecycleService(fixture.service,
+            () => handlePost({ ingress, request: req })));
+          // The preparation itself is single-use, even if the first input
+          // failed. No new verified grant can inherit this selection.
+          observed.push(await withMessageLifecycleService(fixture.service,
+            () => handlePost({ ingress, request: req })));
+          res.status(204).end();
+        },
+      });
+      const server = createServer(app);
+      await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+      try {
+        const address = server.address() as AddressInfo;
+        const body = Buffer.from(JSON.stringify(payload([message({ text: { body: raw } })]), null, 2));
+        const httpStatus = await new Promise<number>((resolve, reject) => {
+          const req = httpRequest(`http://127.0.0.1:${address.port}/api/whatsapp/webhook`, {
+            method: "POST", headers: { "Content-Type": "application/json", "Content-Length": body.length,
+              "X-Hub-Signature-256": "sha256=" + createHmac("sha256", key).update(body).digest("hex") },
+          }, res => { res.resume(); res.once("end", () => resolve(res.statusCode!)); });
+          req.once("error", reject); req.end(body);
+        });
+        expect(httpStatus).toBe(204);
+        const [diagnostic, replay] = observed;
+        expect(observed).toHaveLength(2);
+        expect(replay).toEqual({ status: "blocked", reason: "claim_unavailable" });
+        if (mode === "released-reader") {
+          expect(diagnostic?.status).toBe("diagnostic");
+          expect(retainedVerifier).toHaveLength(1);
+          expect(await retainedVerifier[0]()).toBeNull();
+        }
+        if (mode === "positive") {
+          expect(diagnostic?.status).toBe("diagnostic");
+          expect(diagnostic?.status === "diagnostic" && diagnostic.result.proposal).toBeDefined();
+          expect(lexicon.load).toHaveBeenCalledTimes(1);
+        } else {
+          expect(diagnostic?.status === "blocked" ||
+            diagnostic?.status === "diagnostic" && !diagnostic.result.proposal).toBe(true);
+        }
+        const beforeClaimRejected = mode === "wrong-source" || mode === "foreign-turn" || mode === "expired" ||
+          mode === "foreign-owner" || mode === "foreign-connection";
+        if (beforeClaimRejected) {
+          expect(diagnostic).toEqual({ status: "blocked", reason: "turn_conflict" });
+          expect(consume).not.toHaveBeenCalled();
+          expect(fixture.repository.beginVerifiedInboundMessage).not.toHaveBeenCalled();
+          expect(fixture.claims.claimUnprocessedMessage).not.toHaveBeenCalled();
+        }
+        if (mode === "foreign-conversation") {
+          expect(diagnostic).toEqual({ status: "blocked", reason: "turn_conflict" });
+          expect(consume).not.toHaveBeenCalled();
+          expect(fixture.repository.beginVerifiedInboundMessage).toHaveBeenCalledTimes(1);
+          expect(fixture.claims.claimUnprocessedMessage).toHaveBeenCalledTimes(1);
+        }
+        if (mode === "alternate-adapter" || beforeClaimRejected || mode === "foreign-conversation")
+          expect(lexicon.load).not.toHaveBeenCalled();
+        if (mode === "lost-claim") {
+          expect(diagnostic?.status).toBe("blocked");
+          expect(fixture.state.transport.observedRequests()).toHaveLength(1);
+        }
+        expect(alternate.load).not.toHaveBeenCalled();
+        expect(fixture.state.deps.knowledge.readLocal).not.toHaveBeenCalled();
+        expect(fixture.state.deps.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+        expect(fixture.state.deps.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+        expect(fixture.repository.markProcessed).not.toHaveBeenCalled();
+        expect(fixture.repository.linkDomainRecord).not.toHaveBeenCalled();
+        expect(fixture.repository.appendMessage).not.toHaveBeenCalled();
+        expect(fixture.repository.linkResponse).not.toHaveBeenCalled();
+        expect(fixture.claims.releaseOwnedUnprocessedMessage).toHaveBeenCalledTimes(
+          beforeClaimRejected ? 0 : 1);
+        expect(legacy).not.toHaveBeenCalled();
+      } finally {
+        await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+      }
+    });
 });

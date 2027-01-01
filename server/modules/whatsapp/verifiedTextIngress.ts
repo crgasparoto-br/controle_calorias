@@ -123,6 +123,12 @@ export function verifiedGrantForSourceReader(reader: object) {
   return verifiedReaders.get(reader) ?? null;
 }
 /** The existing reader marker also carries the admitted source kind. No new grant is minted. */
+export function verifiedReaderAdmitsOriginalText(reader: object, grant: VerifiedInboundOriginGrant): boolean {
+  const state = verifiedReaders.get(reader) === grant ? verifiedOrigins.get(grant) : undefined;
+  if (state?.phase !== "reading") return false;
+  const origin = state.read();
+  return typeof origin.text === "string" && !origin.audioMimeType && !origin.imageMimeType;
+}
 export function verifiedReaderAdmitsInlineAudio(reader: object): boolean {
   const grant = verifiedReaders.get(reader);
   const state = grant && verifiedOrigins.get(grant);

@@ -4,15 +4,19 @@
  * Supplies only the original-source and context ports; execution remains in
  * the canonical acquisition module. */
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { ensureCurrentVerifiedSourceAllowed, isCurrentVerifiedSourceScopeActive } from "../../_core/effectFenceContext";
+import { createPinnedLinguisticReader, type GovernedLexiconEntry, type LinguisticLexiconStore } from "./linguisticComprehension";
+import { inactiveClarificationSelectionSchema, type InactiveNativeWebClarificationSelection } from "./mealOperationSelection";
 import type { IncomingMessage } from "node:http";
 import { bindVerifiedSourceReader, consumeVerifiedSourceBinding, invalidateVerifiedInboundOrigin,
-  verifySignedWhatsAppText, verifyCapturedWhatsAppText, type SignedTextIngressInput,
+  verifySignedWhatsAppText, verifyCapturedWhatsAppText, verifiedReaderAdmitsOriginalText, type SignedTextIngressInput,
   type InactiveVerifiedHttpIngress, type SyntheticAudioAsset, type SyntheticImageAsset } from "../whatsapp/verifiedTextIngress";
 import type { WhatsAppMaterialConnectionRepository } from "../../repositories/whatsappRepository";
 import type { WhatsAppMaterialSourceRepository, WhatsAppVerifiedMaterialSourceRepository, WhatsAppConversationMessageRecord } from "../../repositories/whatsappConversationRepository";
-import { digestOriginalMaterialTurn, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
+import { digestOriginalMaterialTurn, materialSourceRef, type SourceTurn, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
 import type { MaterialContextReader } from "./materialAcquisitionContext";
-import { FOOD_CONTRACT_LIMITS, FOOD_OPERATION_ENVELOPE_SCHEMA_VERSION } from "./contracts";
+import { DEFAULT_FOOD_LOCALE, FOOD_CONTRACT_LIMITS, FOOD_OPERATION_ENVELOPE_SCHEMA_VERSION } from "./contracts";
 import { foodOperationEnvelopeSchema, type FoodOperationEnvelope } from "./schemas";
 
 type Policy = Pick<FoodOperationEnvelope, "effectiveTimeZone" | "revisions">;
@@ -99,9 +103,49 @@ type ClaimedOrigin = {
   findPrevious: WhatsAppMaterialSourceRepository["findMaterialPreviousMessages"];
 };
 
-async function prepareVerifiedWhatsAppText(verified: VerifiedIngress, at: number, claim?: ClaimedOrigin): Promise<Result> {
+type ClarificationOrigin = Readonly<{ channelId: string; messageId: string; connectionId: number; conversationId: number }>;
+type ClarificationAuthority = Readonly<{
+  origin: ClarificationOrigin;
+  selection: InactiveNativeWebClarificationSelection;
+  adapter: LinguisticLexiconStore;
+  load: LinguisticLexiconStore["load"];
+}>;
+type ClarificationTextProof = Readonly<{
+  originalDigest: string; operation: FoodOperationEnvelope;
+  sourceRef: string; rawText: string; lexicalAtUtc: string;
+}>;
+type ClarificationBinding = Readonly<{
+  contextReader: MaterialContextReader;
+  adapter: LinguisticLexiconStore;
+  loadSnapshot: () => Promise<Readonly<{ reader: LinguisticLexiconStore; entries: readonly GovernedLexiconEntry[] }>>;
+  snapshotDigest: (proof: ClarificationTextProof, reader: LinguisticLexiconStore) => Promise<string | null>;
+}>;
+const clarificationReaders = new WeakMap<object, ClarificationBinding>();
+/** Read-only verifier of the actual selected signed source, never a mint. */
+export function nativeWhatsAppClarificationBindingForReader(reader: object) {
+  return clarificationReaders.get(reader) ?? null;
+}
+
+function admittedClarificationSelection(selection: InactiveNativeWebClarificationSelection,
+  verified: VerifiedIngress, at: number) {
+  const selected = Date.parse(selection.selectedAtUtc), expires = Date.parse(selection.expiresAtUtc);
+  return verified.text !== null && !verified.audio && !verified.image &&
+    selection.ownerUserId === verified.ownerUserId && selection.timeZone === verified.effectiveTimeZone &&
+    selection.sourceTextSha256 === createHash("sha256").update(verified.text, "utf8").digest("hex") &&
+    Number.isFinite(selected) && Number.isFinite(expires) &&
+    new Date(selected).toISOString() === selection.selectedAtUtc && new Date(expires).toISOString() === selection.expiresAtUtc &&
+    selected <= at && expires > at;
+}
+
+async function prepareVerifiedWhatsAppText(verified: VerifiedIngress, at: number, claim?: ClaimedOrigin,
+  clarification?: ClarificationAuthority): Promise<Result> {
   const { currentAt, channel, messageId, phone, occurredAt, text, audio, image, active, ownerUserId, connectionId,
     effectiveTimeZone, revisions, findConnections, readContext } = verified;
+  if (clarification && (!claim || clarification.origin.channelId !== channel ||
+      clarification.origin.messageId !== messageId || clarification.origin.connectionId !== connectionId ||
+      clarification.origin.conversationId !== claim.conversationId ||
+      !admittedClarificationSelection(clarification.selection, verified, at)))
+    return fail("turn_conflict");
   const findOriginal = claim?.findOriginal ?? verified.findOriginal;
   const findPrevious = claim?.findPrevious ?? verified.findPrevious;
   // The new lane holds the original only in the signed in-memory authority.
@@ -158,10 +202,10 @@ async function prepareVerifiedWhatsAppText(verified: VerifiedIngress, at: number
   const operation = foodOperationEnvelopeSchema.omit({ contextSources: true }).safeParse({
     schemaVersion: FOOD_OPERATION_ENVELOPE_SCHEMA_VERSION, ownerUserId, traceId: opaque("trace", ownerUserId, channel, conversation.id, current.id, messageId),
     idempotencyKey: opaque("idempotency", ownerUserId, channel, messageId),
-    conversationRef, turnRef, effectiveTimeZone, revisions, mealOperation: null,
+    conversationRef, turnRef, effectiveTimeZone, revisions, mealOperation: clarification?.selection.operation ?? null,
   });
   if (!operation.success) return fail("turn_unavailable");
-  const original = { operation: operation.data, occurredAtUtc: new Date(occurredAt).toISOString(),
+  const original: SourceTurn = { operation: operation.data, occurredAtUtc: new Date(occurredAt).toISOString(),
     ...(audio ? { audio: { ...audio, transcript: null } } : image ? {
       image: { sourceRef: image.sourceRef, inline: image.inline }, ...(image.caption === null ? {} : { text: image.caption }),
     } : { text: text! }) };
@@ -216,6 +260,47 @@ async function prepareVerifiedWhatsAppText(verified: VerifiedIngress, at: number
     },
   });
   if (claim && !bindVerifiedSourceReader(verified.grant, sourceReader)) return fail("claim_unavailable");
+  if (clarification) {
+    // Even a retained reader with equal bytes cannot authorize lexical replay
+    // after this exact persisted claim/signed grant has ended.
+    let lexicalReadConsumed = false;
+    let owned: Readonly<{ reader: LinguisticLexiconStore; digest: string }> | null = null;
+    const assertLive = async () => {
+      await ensureCurrentVerifiedSourceAllowed(verified.grant);
+      if (!verifiedReaderAdmitsOriginalText(sourceReader, verified.grant) || !sourceAdmitted || !admittedClarificationSelection(clarification.selection, verified, currentAt()) ||
+          !await unchangedAuthority()) throw new TypeError("Native WhatsApp clarification source unavailable");
+      await ensureCurrentVerifiedSourceAllowed(verified.grant);
+      if (!verifiedReaderAdmitsOriginalText(sourceReader, verified.grant) ||
+          !admittedClarificationSelection(clarification.selection, verified, currentAt()))
+        throw new TypeError("Native WhatsApp clarification selection expired");
+    };
+    clarificationReaders.set(sourceReader, Object.freeze({
+      contextReader, adapter: clarification.adapter,
+      async loadSnapshot() {
+        if (lexicalReadConsumed) throw new TypeError("Native WhatsApp lexical source already consumed");
+        lexicalReadConsumed = true;
+        await assertLive();
+        const lexicalAtUtc = new Date(at).toISOString();
+        const entries = structuredClone(await clarification.load({ locale: DEFAULT_FOOD_LOCALE,
+          ownerUserId, revision: operation.data.revisions.lexicon, now: new Date(at) }));
+        await assertLive();
+        if (entries.length > 5000) throw new TypeError("Material lexical snapshot limit");
+        const reader = Object.freeze(createPinnedLinguisticReader(entries,
+          { ownerUserId, revision: operation.data.revisions.lexicon, lexicalAtUtc }));
+        owned = Object.freeze({ reader, digest: createHash("sha256").update(JSON.stringify(entries)).digest("hex") });
+        return Object.freeze({ reader, entries: structuredClone(entries) });
+      },
+      async snapshotDigest(proof: ClarificationTextProof, reader: LinguisticLexiconStore) {
+        const { contextSources: _context, ...offered } = proof.operation;
+        if (!owned || owned.reader !== reader || !sourceAdmitted || proof.originalDigest !== digest ||
+            !isDeepStrictEqual(offered, operation.data) || original.text === undefined ||
+            proof.rawText !== original.text || proof.sourceRef !== materialSourceRef(original, "text") ||
+            proof.lexicalAtUtc !== new Date(at).toISOString()) return null;
+        try { await assertLive(); } catch { return null; }
+        return owned.digest;
+      },
+    }));
+  }
   return Object.freeze({ status: "admitted", original: structuredClone(original), authenticatedOwnerUserId: ownerUserId,
     // Return a fresh Date; mutating a previously returned instance cannot
     // change this grant. Canonical execution must submit this pinned instant.
@@ -254,9 +339,35 @@ export async function withInactiveVerifiedWhatsAppPost<T>(
   return withVerifiedNativeIngress({ mode: "http", input }, deps, lifecycle, consume);
 }
 
+/** Separate inactive signed POST composition. The trusted server binds the
+ * exact adapter/load and detached operation selection before any verified grant
+ * is issued; it cannot retrofit authority onto a live reader. */
+export function createInactiveVerifiedWhatsAppClarificationPost<T>(
+  deps: LifecycleDependencies, lifecycle: NativeLifecycle,
+  lexicon: LinguisticLexiconStore, selection: InactiveNativeWebClarificationSelection, origin: ClarificationOrigin,
+  consume: (source: AdmittedMaterialTurn) => Promise<T>,
+) {
+  if (isCurrentVerifiedSourceScopeActive()) throw new TypeError("Native WhatsApp lexical preparation must precede verification");
+  const checked = inactiveClarificationSelectionSchema.parse(selection);
+  const pinnedOrigin = structuredClone(origin);
+  if (!safeId(pinnedOrigin.channelId) || !safeId(pinnedOrigin.messageId) ||
+      !positive(pinnedOrigin.connectionId) || !positive(pinnedOrigin.conversationId))
+    throw new TypeError("Native WhatsApp clarification origin selection");
+  let remaining: ClarificationAuthority | null = Object.freeze({
+    selection: structuredClone(checked), origin: Object.freeze(pinnedOrigin), adapter: lexicon, load: lexicon.load.bind(lexicon),
+  });
+  return (input: HttpInput): Promise<Blocked | { status: "diagnostic"; result: T }> => {
+    const prepared = remaining;
+    remaining = null;
+    if (!prepared || isCurrentVerifiedSourceScopeActive()) return Promise.resolve(fail("claim_unavailable"));
+    return withVerifiedNativeIngress({ mode: "http", input }, deps, lifecycle, consume, prepared);
+  };
+}
+
 async function withVerifiedNativeIngress<T>(
   incoming: NativeIngress, deps: LifecycleDependencies, lifecycle: NativeLifecycle,
   consume: (source: AdmittedMaterialTurn) => Promise<T>,
+  clarification?: ClarificationAuthority,
 ): Promise<Blocked | { status: "diagnostic"; result: T }> {
   const begin = lifecycle.beginVerifiedInboundMessage.bind(lifecycle);
   const claim = lifecycle.claimVerifiedMessageForProcessingState.bind(lifecycle);
@@ -268,6 +379,10 @@ async function withVerifiedNativeIngress<T>(
   if (verified.status === "blocked") return verified;
   const source = verified.snapshot;
   try {
+    if (clarification && (clarification.origin.channelId !== source.channel ||
+        clarification.origin.messageId !== source.messageId || clarification.origin.connectionId !== source.connectionId ||
+        !admittedClarificationSelection(clarification.selection, source, source.currentAt())))
+      return fail("turn_conflict");
     let handle: Awaited<ReturnType<NativeLifecycle["beginVerifiedInboundMessage"]>>;
     try { handle = await begin(source.grant); }
     catch { return fail("turn_unavailable"); }
@@ -295,7 +410,7 @@ async function withVerifiedNativeIngress<T>(
         ownerUserId: source.ownerUserId, connectionId: source.connectionId })) throw new Error("verified-source-binding-unavailable");
       // The signed event clock is unchanged. The new source row was actually
       // persisted later, so use the current monotonic operation observation.
-      const admission = await prepareVerifiedWhatsAppText(source, source.currentAt(), claimed);
+      const admission = await prepareVerifiedWhatsAppText(source, source.currentAt(), claimed, clarification);
       if (admission.status === "blocked") outcome = admission;
       else {
         const result = await consume(admission);
