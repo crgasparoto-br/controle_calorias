@@ -15,7 +15,8 @@ import { bindVerifiedSourceReader, consumeVerifiedSourceBinding, invalidateVerif
 import type { WhatsAppMaterialConnectionRepository } from "../../repositories/whatsappRepository";
 import type { WhatsAppMaterialSourceRepository, WhatsAppVerifiedMaterialSourceRepository, WhatsAppConversationMessageRecord } from "../../repositories/whatsappConversationRepository";
 import { digestOriginalMaterialTurn, materialSourceRef, type SourceTurn, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
-import type { MaterialContextReader } from "./materialAcquisitionContext";
+import { readMaterialContext, type MaterialContextReader } from "./materialAcquisitionContext";
+import { decodeR6HeldSnapshot, isR6HeldEmptyContext, type R6HeldSnapshotBytes, type R6HeldSnapshotScope } from "./r6HeldSnapshot";
 import { DEFAULT_FOOD_LOCALE, FOOD_CONTRACT_LIMITS, FOOD_OPERATION_ENVELOPE_SCHEMA_VERSION } from "./contracts";
 import { foodOperationEnvelopeSchema, type FoodOperationEnvelope } from "./schemas";
 
@@ -104,11 +105,15 @@ type ClaimedOrigin = {
 };
 
 type ClarificationOrigin = Readonly<{ channelId: string; messageId: string; connectionId: number; conversationId: number }>;
+export const NATIVE_R6_HELD_CAPTURE = Symbol("native-r6-held-capture");
+export const NATIVE_R6_HELD_RESUME = Symbol("native-r6-held-resume");
+type HeldSnapshotMode = typeof NATIVE_R6_HELD_CAPTURE | typeof NATIVE_R6_HELD_RESUME;
 type ClarificationAuthority = Readonly<{
   origin: ClarificationOrigin;
   selection: InactiveNativeWebClarificationSelection;
   adapter: LinguisticLexiconStore;
   load: LinguisticLexiconStore["load"];
+  heldSnapshotMode?: HeldSnapshotMode;
 }>;
 type ClarificationTextProof = Readonly<{
   originalDigest: string; operation: FoodOperationEnvelope;
@@ -119,6 +124,8 @@ type ClarificationBinding = Readonly<{
   adapter: LinguisticLexiconStore;
   loadSnapshot: () => Promise<Readonly<{ reader: LinguisticLexiconStore; entries: readonly GovernedLexiconEntry[] }>>;
   snapshotDigest: (proof: ClarificationTextProof, reader: LinguisticLexiconStore) => Promise<string | null>;
+  heldSnapshotMode?: HeldSnapshotMode;
+  heldSnapshotAuthority?: () => Promise<Readonly<{ scope: R6HeldSnapshotScope; currentAtUtc: string; originalDigest: string; lexicalDigest: string }>>;
 }>;
 const clarificationReaders = new WeakMap<object, ClarificationBinding>();
 /** Read-only verifier of the actual selected signed source, never a mint. */
@@ -276,6 +283,24 @@ async function prepareVerifiedWhatsAppText(verified: VerifiedIngress, at: number
     };
     clarificationReaders.set(sourceReader, Object.freeze({
       contextReader, adapter: clarification.adapter,
+      ...(clarification.heldSnapshotMode ? {
+        heldSnapshotMode: clarification.heldSnapshotMode,
+        async heldSnapshotAuthority() {
+          await assertLive();
+          if (!owned || original.text === undefined || !current.retentionExpiresAt)
+            throw new TypeError("Native R6 held snapshot authority unavailable");
+          const selection = clarification.selection;
+          const checkedAt = currentAt();
+          if (current.retentionExpiresAt.getTime() <= checkedAt || Date.parse(selection.expiresAtUtc) <= checkedAt)
+            throw new TypeError("Native R6 held snapshot authority expired");
+          const currentAtUtc = new Date(checkedAt).toISOString();
+          const scope: R6HeldSnapshotScope = { ownerUserId, connectionId, conversationId: conversation.id,
+            messageRowId: current.id, channelId: channel, messageId, sourceTextSha256: selection.sourceTextSha256,
+            scheduleRevision: selection.scheduleRevision, selectedAtUtc: selection.selectedAtUtc,
+            selectedExpiresAtUtc: selection.expiresAtUtc, sourceExpiresAtUtc: current.retentionExpiresAt.toISOString() };
+          return Object.freeze({ scope: Object.freeze(scope), currentAtUtc, originalDigest: digest, lexicalDigest: owned.digest });
+        },
+      } : {}),
       async loadSnapshot() {
         if (lexicalReadConsumed) throw new TypeError("Native WhatsApp lexical source already consumed");
         lexicalReadConsumed = true;
@@ -347,6 +372,14 @@ export function createInactiveVerifiedWhatsAppClarificationPost<T>(
   lexicon: LinguisticLexiconStore, selection: InactiveNativeWebClarificationSelection, origin: ClarificationOrigin,
   consume: (source: AdmittedMaterialTurn) => Promise<T>,
 ) {
+  return prepareClarificationPost(deps, lifecycle, lexicon, selection, origin, consume);
+}
+
+function prepareClarificationPost<T>(
+  deps: LifecycleDependencies, lifecycle: NativeLifecycle,
+  lexicon: LinguisticLexiconStore, selection: InactiveNativeWebClarificationSelection, origin: ClarificationOrigin,
+  consume: (source: AdmittedMaterialTurn) => Promise<T>, heldSnapshotMode?: HeldSnapshotMode,
+) {
   if (isCurrentVerifiedSourceScopeActive()) throw new TypeError("Native WhatsApp lexical preparation must precede verification");
   const checked = inactiveClarificationSelectionSchema.parse(selection);
   const pinnedOrigin = structuredClone(origin);
@@ -355,6 +388,7 @@ export function createInactiveVerifiedWhatsAppClarificationPost<T>(
     throw new TypeError("Native WhatsApp clarification origin selection");
   let remaining: ClarificationAuthority | null = Object.freeze({
     selection: structuredClone(checked), origin: Object.freeze(pinnedOrigin), adapter: lexicon, load: lexicon.load.bind(lexicon),
+    ...(heldSnapshotMode ? { heldSnapshotMode } : {}),
   });
   return (input: HttpInput): Promise<Blocked | { status: "diagnostic"; result: T }> => {
     const prepared = remaining;
@@ -362,6 +396,83 @@ export function createInactiveVerifiedWhatsAppClarificationPost<T>(
     if (!prepared || isCurrentVerifiedSourceScopeActive()) return Promise.resolve(fail("claim_unavailable"));
     return withVerifiedNativeIngress({ mode: "http", input }, deps, lifecycle, consume, prepared);
   };
+}
+
+/** Internal capture only. The caller uses the actual canonical acquisition
+ * wrapper; neither this composition nor the codec writes a snapshot. */
+export function createInactiveVerifiedWhatsAppHeldCapturePost<T>(
+  deps: LifecycleDependencies, lifecycle: NativeLifecycle, lexicon: LinguisticLexiconStore,
+  selection: InactiveNativeWebClarificationSelection, origin: ClarificationOrigin,
+  consume: (source: AdmittedMaterialTurn) => Promise<T>,
+) {
+  return prepareClarificationPost(deps, lifecycle, lexicon, selection, origin, consume, NATIVE_R6_HELD_CAPTURE);
+}
+
+/** Trusted pre-grant internal read port. No production implementation, no
+ * arbitrary public JSON, no writer or claim of durable record authenticity.
+ * The owner of this port must return only the exact immutable captured record. */
+type HeldSnapshotReadPort = Readonly<{
+  read(scope: Readonly<{ ownerUserId: number; operationKey: string; traceId: string }>): Promise<R6HeldSnapshotBytes | null>;
+}>;
+
+export function createInactiveVerifiedWhatsAppHeldResumePost(
+  deps: LifecycleDependencies, lifecycle: NativeLifecycle, lexicon: LinguisticLexiconStore,
+  selection: InactiveNativeWebClarificationSelection, origin: ClarificationOrigin, records: HeldSnapshotReadPort,
+) {
+  // Bind the trusted port before the native grant; it is not caller wire data.
+  if (isCurrentVerifiedSourceScopeActive()) throw new TypeError("Native WhatsApp lexical preparation must precede verification");
+  const read = records.read.bind(records);
+  return prepareClarificationPost(deps, lifecycle, lexicon, selection, origin, async admitted => {
+    const binding = nativeWhatsAppClarificationBindingForReader(admitted.sourceReader);
+    const op = admitted.original.operation;
+    if (binding?.heldSnapshotMode !== NATIVE_R6_HELD_RESUME || !binding.heldSnapshotAuthority ||
+        op.conversationRef === null || op.turnRef === null || op.mealOperation === null ||
+        admitted.original.text === undefined) throw new TypeError("Native R6 held resume authority");
+    const scope = { ownerUserId: op.ownerUserId, traceId: op.traceId,
+      conversationRef: op.conversationRef, turnRef: op.turnRef };
+    const original = await admitted.sourceReader.readOriginalTurn({ ...scope, admissionAtUtc: admitted.now.toISOString() });
+    const originalDigest = digestOriginalMaterialTurn(admitted.original);
+    if (!original || original.sha256 !== originalDigest || !isDeepStrictEqual(original.original, admitted.original))
+      throw new TypeError("Native R6 held resume source");
+    const context = await readMaterialContext(admitted.contextReader, scope, admitted.now, new Date(admitted.original.occurredAtUtc));
+    if (context.guidance.length || !isR6HeldEmptyContext(context.contextSources))
+      throw new TypeError("Native R6 held resume context");
+    const envelope = foodOperationEnvelopeSchema.parse({ ...op, contextSources: context.contextSources });
+    // An authorization-only load from this new reader, never LCL/producer,
+    // acquisition, resolver or external dispatch. A governed store refuses
+    // revoked/changed revisions; a fixture only proves its own boundary.
+    const owned = await binding.loadSnapshot();
+    const proof = { originalDigest, operation: envelope, sourceRef: materialSourceRef(admitted.original, "text"),
+      rawText: admitted.original.text, lexicalAtUtc: admitted.now.toISOString() };
+    const currentDigest = await binding.snapshotDigest(proof, owned.reader);
+    const authority = await binding.heldSnapshotAuthority();
+    if (!currentDigest || currentDigest !== authority.lexicalDigest || authority.originalDigest !== originalDigest)
+      throw new TypeError("Native R6 held resume lexical authority");
+    const offered = await read(Object.freeze({ ownerUserId: op.ownerUserId, operationKey: op.idempotencyKey, traceId: op.traceId }));
+    const record = decodeR6HeldSnapshot(offered);
+    const lastDigest = await binding.snapshotDigest(proof, owned.reader);
+    const current = await binding.heldSnapshotAuthority();
+    const { selectedAtUtc: _oldSelected, selectedExpiresAtUtc: _oldExpiry, ...originalScope } = record.scope;
+    const { selectedAtUtc: _newSelected, selectedExpiresAtUtc: _newExpiry, ...currentScope } = current.scope;
+    // Fresh scope grants current access, not replacement of original facts.
+    // A later selection cannot prolong the original expiry.
+    const clock = Date.parse(current.currentAtUtc);
+    if (!isDeepStrictEqual(originalScope, currentScope) ||
+        !isDeepStrictEqual(authority.scope, current.scope) ||
+        !isDeepStrictEqual(record.held.envelope, envelope) ||
+        record.held.clarificationProposal.originalDigest !== originalDigest ||
+        record.held.clarificationProposal.scalarProof.lexiconSnapshotDigest !== currentDigest ||
+        record.held.sourceContext.sources[0].rawText !== admitted.original.text ||
+        record.held.sourceContext.sources[0].sourceRef !== proof.sourceRef ||
+        lastDigest !== currentDigest || current.lexicalDigest !== currentDigest || current.originalDigest !== originalDigest ||
+        clock < Date.parse(record.held.clarificationProposal.scalarProof.lexicalAtUtc) ||
+        clock >= Math.min(Date.parse(record.expiresAtUtc), Date.parse(current.scope.selectedExpiresAtUtc),
+          Date.parse(current.scope.sourceExpiresAtUtc)))
+      throw new TypeError("Native R6 held resume mismatch");
+    // Detached canonical facts, including the original lexicalAt. No old
+    // grant is restored, no question/receipt/effect or product pending.
+    return record;
+  }, NATIVE_R6_HELD_RESUME);
 }
 
 async function withVerifiedNativeIngress<T>(
