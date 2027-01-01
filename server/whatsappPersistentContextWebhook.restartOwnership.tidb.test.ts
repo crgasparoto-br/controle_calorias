@@ -2118,3 +2118,372 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
     }
   }, 40_000);
 });
+
+describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB ownership", () => {
+  it("binds the held proposal to one signed persisted source and fences stale owners without domain effects", async () => {
+    const sql = await mysql.createConnection(process.env.DATABASE_URL!);
+    const userIds: number[] = [];
+    const { createHmac } = await import("node:crypto");
+    const { getWhatsAppPhoneNumberVariants } = await import("./dbImplementation");
+    const { createDrizzleWhatsAppRepository } = await import("./repositories/whatsappRepository");
+    const { createInactiveVerifiedWhatsAppClarificationPost } = await import("./modules/foodIntelligenceV2/materialAcquisitionWhatsApp");
+    const { createInactiveVerifiedHttpIngress } = await import("./modules/whatsapp/verifiedTextIngress");
+    const { registerWhatsAppPublicPostRoute } = await import("./whatsappPublicRoute");
+    const { default: express } = await import("express");
+    const { createServer, request: httpRequest } = await import("node:http");
+    const { acquireMaterialTurn, digestOriginalMaterialTurn } = await import("./modules/foodIntelligenceV2/materialAcquisition");
+    const { createMaterialSyntheticTransport } = await import("./modules/foodIntelligenceV2/materialAcquisitionSyntheticTransport");
+    const { FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION } = await import("./modules/foodIntelligenceV2/contracts");
+    const lifecycle = await import("./modules/whatsapp/messageLifecycle");
+    type Selection = import("./modules/foodIntelligenceV2/mealOperationSelection").InactiveNativeWebClarificationSelection;
+    type LexicalEntry = import("./modules/foodIntelligenceV2/linguisticComprehension").GovernedLexiconEntry;
+    type Admitted = import("./modules/foodIntelligenceV2/materialAcquisitionSource").AdmittedMaterialTurn;
+    const repositories = { getDb, onWarning: () => {}, phoneVariants: getWhatsAppPhoneNumberVariants };
+    const messages = createDrizzleWhatsAppConversationRepository(repositories);
+    const connections = createDrizzleWhatsAppRepository(repositories);
+    const claims = createDrizzleWhatsAppProcessingClaimRepository(repositories);
+    const key = Buffer.alloc(32, 54);
+    const channel = "synthetic-r6-tidb-channel";
+    const raw = "80 g de Nabo com Pera";
+    const occurredAtMs = Math.floor(Date.now() / 1000) * 1000 - 4000;
+    const revisions = { code: "synthetic-r6", knowledge: "kb", lexicon: "lex", policy: "policy", resolver: "c2" };
+    const legacyBefore = controls.processMealInput.mock.calls.length;
+    let networkCalls = 0, knowledgeReads = 0, knowledgeWrites = 0;
+    // The only HTTP in this recut is the Node loopback client below. Any
+    // unexpected fetch, even one intercepted by an earlier fixture, is fatal.
+    const fetchGuard = vi.spyOn(globalThis, "fetch").mockImplementation(async () => {
+      networkCalls++;
+      throw Error("unexpected network or provider call");
+    });
+
+    const seed = async () => {
+      const fixture = await createPersistedQuestionFixture(sql);
+      userIds.push(fixture.userId);
+      const linkedAt = new Date(occurredAtMs - 60_000);
+      await sql.execute("UPDATE whatsappConnections SET createdAt=?, updatedAt=? WHERE userId=?",
+        [linkedAt, linkedAt, fixture.userId]);
+      const [links] = await sql.execute<RowDataPacket[]>(
+        "SELECT id FROM whatsappConnections WHERE userId=? AND status='active'", [fixture.userId]);
+      expect(links).toHaveLength(1);
+      const connectionId = Number(links[0].id);
+      const conversation = await messages.createOrGetActiveConversation(fixture.userId, connectionId,
+        fixture.phoneNumber, new Date(occurredAtMs - 2000));
+      if (!conversation) throw Error("synthetic active conversation unavailable");
+      expect(conversation.whatsappConnectionId).toBe(connectionId);
+      return { ...fixture, connectionId, conversationId: conversation.id };
+    };
+    type Owner = Awaited<ReturnType<typeof seed>>;
+    const signed = (owner: Owner, id: string, text = raw) => {
+      const rawBody = Buffer.from(JSON.stringify({
+        object: "whatsapp_business_account",
+        entry: [{ changes: [{ field: "messages", value: { metadata: { phone_number_id: channel },
+          messages: [{ id, from: owner.phoneNumber, timestamp: String(occurredAtMs / 1000),
+            type: "text", text: { body: text } }] } }] }],
+      }, null, 2));
+      return { rawBody, signature: "sha256=" + createHmac("sha256", key).update(rawBody).digest("hex"), messageId: id };
+    };
+    const select = (owner: Owner, text = raw): Selection => {
+      const clock = Date.now();
+      return {
+        mode: "bound-unmeasured-affirmation", ownerUserId: owner.userId,
+        sourceTextSha256: createHash("sha256").update(text, "utf8").digest("hex"),
+        timeZone: "America/Sao_Paulo", selectedAtUtc: new Date(clock - 2000).toISOString(),
+        expiresAtUtc: new Date(clock + 600_000).toISOString(),
+        operation: { action: "add_items_to_meal", targetMeal: "Almoço", date: "2026-12-29" },
+        scheduleRevision: "fixture-schedule-v1",
+        schedule: { ownerUserId: owner.userId, revision: "fixture-schedule-v1",
+          entries: [{ mealLabel: "Almoço", enabled: true }] },
+      };
+    };
+    const origin = (owner: Owner, id: string) => ({
+      channelId: channel, messageId: id, connectionId: owner.connectionId, conversationId: owner.conversationId,
+    });
+    const roleEntries = (owner: Owner): LexicalEntry[] => ["Nabo", "Pera"].map((term, i) => ({
+      id: 301 + i, term, normalizedTerm: term.toLowerCase(), kind: "alias_surface",
+      targetType: "food_variant", targetRef: String(401 + i), locale: "pt-BR",
+      scope: "user", userId: owner.userId, source: "user_confirmed", status: "active",
+      confidence: 1, requiresClarification: false, current: true, validFrom: null, validTo: null,
+    }));
+    const readMessage = async (id: string) => {
+      const [rows] = await sql.execute<RowDataPacket[]>(`
+        SELECT m.*, c.whatsappConnectionId FROM whatsappConversationMessages m
+        JOIN whatsappConversations c ON c.id=m.conversationId WHERE m.externalMessageId=?`, [id]);
+      return rows;
+    };
+    const readClaim = async (id: number) => {
+      const [rows] = await sql.execute<RowDataPacket[]>(
+        "SELECT messageId, ownerToken FROM whatsappMessageProcessingClaims WHERE messageId=?", [id]);
+      return rows;
+    };
+    const assertInbound = async (owner: Owner, messageId: string) => {
+      const stored = await readMessage(messageId);
+      expect(stored).toHaveLength(1);
+      const row = stored[0];
+      expect(row).toMatchObject({ userId: owner.userId, conversationId: owner.conversationId,
+        whatsappConnectionId: owner.connectionId, direction: "inbound", contentType: "text",
+        rawTextStored: 0, text: null, sanitizedText: raw, transcript: null, sanitizedTranscript: null,
+        captionText: null, mediaStorageKey: null, processedAt: null, respondsToMessageId: null,
+        idempotencyKey: "whatsapp:inbound:" + messageId });
+      return Number(row.id);
+    };
+    type RunInput = {
+      owner: Owner; input: ReturnType<typeof signed>; token: string;
+      selection?: Selection; selectedOrigin?: ReturnType<typeof origin>;
+      beforeExecution?: (admission: Admitted) => Promise<void>; replayFactory?: boolean;
+    };
+    const run = async (input: RunInput) => {
+      const { owner, token } = input;
+      const entries = roleEntries(owner);
+      let loads = 0, dispatches = 0, admissions = 0;
+      let admittedDigest: string | null = null;
+      const lexicon = { load: async () => { loads++; return structuredClone(entries); } };
+      const service = createMessageLifecycleService({ conversationRepository: messages, processingClaimRepository: claims,
+        processingHeartbeatTimeoutMs: 30_000, processingHeartbeatIntervalMs: 120_000, ownerTokenFactory: () => token });
+      const deps = {
+        now: new Date(), expectedChannelId: channel, syntheticSigningKey: key, connections, messages,
+        policy: { effectiveTimeZone: "America/Sao_Paulo", revisions },
+        contextReader: { readSource: async () => ({ entries: [] }) },
+      };
+      const consume = async (admitted: Admitted) => {
+        admissions++;
+        admittedDigest = digestOriginalMaterialTurn(admitted.original);
+        const ref = "acq:" + createHash("sha256").update(JSON.stringify([
+          admitted.authenticatedOwnerUserId, admitted.original.operation.traceId, "text",
+        ])).digest("hex");
+        const transport = createMaterialSyntheticTransport({
+          selectors: { AI_MEAL_TEXT_PROVIDER: "openai", AI_MEAL_TEXT_MODEL: "gpt-4.1-mini" },
+          reports: [JSON.stringify({ textualOccurrences: [{ sourceRef: ref, span: { start: 0, end: raw.length } }],
+            ocrBlocks: [], visualObservations: [] })],
+        });
+        try {
+          await input.beforeExecution?.(admitted);
+          return await acquireMaterialTurn(admitted.original, admitted.authenticatedOwnerUserId, {
+            sourceReader: admitted.sourceReader, contextReader: admitted.contextReader, now: admitted.now,
+            syntheticTransport: transport.handle, lexicon,
+            materialContractVersion: FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION,
+            skipCommercialNutritionSearch: true,
+            knowledge: {
+              readLocal: async () => { knowledgeReads++; throw Error("R6 clarification must not call C2"); },
+              readPendingEvidence: async () => { knowledgeReads++; throw Error("R6 clarification must not call C2"); },
+              stagePendingEvidence: async () => { knowledgeWrites++; throw Error("R6 clarification must not write"); },
+            },
+          });
+        } finally { dispatches += transport.observedRequests().length; }
+      };
+      const handlePost = createInactiveVerifiedWhatsAppClarificationPost(deps, lifecycle, lexicon,
+        input.selection ?? select(owner), input.selectedOrigin ?? origin(owner, input.input.messageId), consume);
+      const ingress = createInactiveVerifiedHttpIngress();
+      const outcomes: Array<Awaited<ReturnType<typeof handlePost>>> = [];
+      const app = express();
+      registerWhatsAppPublicPostRoute(app, { runtimeBootId: "synthetic-r6-tidb-clarification-post",
+        observeIngress: (_req, _res, next) => next(), webhookRateLimit: (_req, _res, next) => next(),
+        inactiveVerifiedIngress: ingress,
+        async handle(req, res) {
+          outcomes.push(await withMessageLifecycleService(service, () => handlePost({ ingress, request: req })));
+          res.status(204).end();
+        },
+      });
+      const server = createServer(app);
+      await new Promise<void>((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
+      try {
+        const address = server.address();
+        if (!address || typeof address === "string") throw Error("synthetic HTTP route unavailable");
+        const post = () => new Promise<number>((resolve, reject) => {
+          const request = httpRequest(`http://127.0.0.1:${address.port}/api/whatsapp/webhook`, {
+            method: "POST", headers: { host: `127.0.0.1:${address.port}`, "content-type": "application/json",
+              "x-hub-signature-256": input.input.signature, "content-length": input.input.rawBody.length, connection: "close" },
+          }, response => {
+            response.resume();
+            response.once("error", reject);
+            response.once("end", () => resolve(response.statusCode!));
+          });
+          request.once("error", reject);
+          request.end(input.input.rawBody);
+        });
+        expect(await post()).toBe(204);
+        if (input.replayFactory) expect(await post()).toBe(204);
+        expect(outcomes).toHaveLength(input.replayFactory ? 2 : 1);
+        return { outcome: outcomes[0], replay: outcomes[1], loads, dispatches, admissions, entries, admittedDigest };
+      } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
+    };
+    type RunResult = Awaited<ReturnType<typeof run>>;
+    const assertHeld = (result: RunResult, owner: Owner, selection: Selection, id: string) => {
+      expect(result.outcome.status).toBe("diagnostic");
+      if (result.outcome.status !== "diagnostic") throw Error("synthetic R6 acquisition unavailable");
+      const acquired = result.outcome.result;
+      if (!("clarificationProposal" in acquired) || !acquired.clarificationProposal)
+        throw Error("actual canonical held clarification required");
+      const proposal = acquired.clarificationProposal;
+      expect(acquired.status).toBe("prepared");
+      expect(acquired.envelope.ownerUserId).toBe(owner.userId);
+      expect(acquired.envelope.mealOperation).toEqual(selection.operation);
+      expect(acquired.envelope.revisions).toEqual(revisions);
+      expect(acquired.envelope.idempotencyKey).toBe("wa-material:" + createHash("sha256")
+        .update(JSON.stringify(["idempotency", owner.userId, channel, id])).digest("hex"));
+      expect(acquired.sourceContext.sources).toHaveLength(1);
+      const [source] = acquired.sourceContext.sources;
+      expect(source).toMatchObject({ origin: "text", status: "available", rawText: raw,
+        sourceRef: "acq:" + createHash("sha256").update(JSON.stringify([owner.userId, acquired.envelope.traceId, "text"])).digest("hex") });
+      expect(acquired.observations).toHaveLength(1);
+      expect(acquired.decisions).toHaveLength(1);
+      const [row] = acquired.observations, [decision] = acquired.decisions;
+      expect(row).toMatchObject({ schemaVersion: 6, rawInput: raw,
+        surfaceSpan: { sourceRef: source.sourceRef, span: { start: 0, end: raw.length } },
+        quantityHints: { value: 80, unit: "g" } });
+      expect(row.materialClaims).toHaveLength(1);
+      const [claim] = row.materialClaims;
+      expect(claim).toMatchObject({ kind: "ingredient", amount: null, ingredient: { name: "Pera" },
+        binding: { status: "bound", ownerObservationId: row.observationId } });
+      expect(decision).toMatchObject({ schemaVersion: 4, materialState: "held", status: "unknown", nextAction: "clarify",
+        identity: { variantId: null }, quantity: { value: null, grams: null }, nutrition: { consumed: null },
+        materialObservation: row, scalarProof: { profile: "r6-lexical-source-exact",
+          lexiconSnapshotDigest: createHash("sha256").update(JSON.stringify(result.entries)).digest("hex") } });
+      expect(proposal).toMatchObject({ operationKey: acquired.envelope.idempotencyKey,
+        ownerUserId: owner.userId, traceId: acquired.envelope.traceId, reason: "quantity_missing",
+        operation: selection.operation, revisions, observationId: row.observationId, claimId: claim.claimId,
+        owner: { literal: "Nabo", anchor: { sourceRef: source.sourceRef, span: { start: 8, end: 12 } } },
+        ingredient: { literal: "Pera", anchor: { sourceRef: source.sourceRef, span: { start: 17, end: 21 } } },
+        scalarProof: decision.scalarProof, sourceContextDigest: decision.sourceContextDigest,
+        operationContextDigest: decision.operationContextDigest });
+      expect(result.admittedDigest).toMatch(/^[a-f0-9]{64}$/u);
+      expect(proposal.originalDigest).toBe(result.admittedDigest);
+      expect(proposal).not.toHaveProperty("questionRef");
+      expect(proposal).not.toHaveProperty("receipt");
+      expect(result.loads).toBe(1);
+      expect(result.dispatches).toBe(1);
+      expect(result.admissions).toBe(1);
+      return { operationKey: proposal.operationKey, sourceRef: source.sourceRef, traceId: proposal.traceId };
+    };
+    const assertBlocked = (result: RunResult, reason?: string) => {
+      expect(result.outcome.status).toBe("blocked");
+      if (reason) expect(result.outcome).toEqual({ status: "blocked", reason });
+      expect(result.loads).toBe(0);
+      expect(result.dispatches).toBe(0);
+    };
+
+    try {
+      const owner = await seed(), foreign = await seed();
+      const positiveId = owner.messageId + ".r6-positive";
+      const positive = signed(owner, positiveId), selection = select(owner);
+      const first = await run({ owner, input: positive, token: "r6-first", selection, replayFactory: true,
+        async beforeExecution(admitted) {
+          expect(admitted.authenticatedOwnerUserId).toBe(owner.userId);
+          const row = await assertInbound(owner, positiveId);
+          expect(await readClaim(row)).toEqual([{ messageId: row, ownerToken: "r6-first" }]);
+        },
+      });
+      const firstIdentity = assertHeld(first, owner, selection, positiveId);
+      expect(first.replay).toEqual({ status: "blocked", reason: "claim_unavailable" });
+      const positiveRow = await assertInbound(owner, positiveId);
+      expect(await readClaim(positiveRow)).toHaveLength(0);
+
+      // The diagnostic may be regenerated by a fresh explicit synthetic
+      // selection under a new lease, but no original question or proposal
+      // is durably persisted. Only the signed source/key must remain stable.
+      const repeatedSelection = select(owner);
+      const repeated = await run({ owner, input: positive, token: "r6-repeated", selection: repeatedSelection });
+      expect(assertHeld(repeated, owner, repeatedSelection, positiveId)).toEqual(firstIdentity);
+      expect(await assertInbound(owner, positiveId)).toBe(positiveRow);
+      expect(await readClaim(positiveRow)).toHaveLength(0);
+
+      // Fail before constructing a source row or reaching the consumer
+      // when the signed event or independently selected owner/source differs.
+      const invalidId = owner.messageId + ".r6-invalid";
+      const invalid = signed(owner, invalidId);
+      const badSignature = await run({ owner, input: { ...invalid, signature: "sha256=" + "0".repeat(64) }, token: "r6-bad-hmac" });
+      assertBlocked(badSignature, "invalid_ingress");
+      const expiredSelection = select(owner);
+      expiredSelection.expiresAtUtc = new Date(Date.now() - 1).toISOString();
+      const beforeClaimNegatives = [
+        { token: "r6-expired", selection: expiredSelection },
+        { token: "r6-wrong-source", selection: select(owner, "unrelated") },
+        { token: "r6-foreign-owner", selection: select(foreign) },
+        { token: "r6-foreign-connection", selectedOrigin: { ...origin(owner, invalidId), connectionId: foreign.connectionId } },
+      ];
+      for (const negative of beforeClaimNegatives) {
+        const rejected = await run({ owner, input: invalid, ...negative });
+        assertBlocked(rejected, "turn_conflict");
+        expect(rejected.admissions).toBe(0);
+        expect(await readMessage(invalidId)).toHaveLength(0);
+      }
+      const conversationId = owner.messageId + ".r6-foreign-conversation";
+      const wrongConversation = await run({ owner, input: signed(owner, conversationId), token: "r6-foreign-conversation",
+        selectedOrigin: { ...origin(owner, conversationId), conversationId: foreign.conversationId } });
+      assertBlocked(wrongConversation, "turn_conflict");
+      expect(wrongConversation.admissions).toBe(0);
+      const rejectedRow = await assertInbound(owner, conversationId);
+      expect(await readClaim(rejectedRow)).toHaveLength(0);
+
+      // An actual stale database lease must be taken over by a separately
+      // constructed lifecycle instance. A still-live competing lease is
+      // denied, and the suspended predecessor cannot dispatch after takeover.
+      const takeoverId = owner.messageId + ".r6-takeover", takeoverInput = signed(owner, takeoverId);
+      let ready!: () => void, proceed!: () => void;
+      const claimed = new Promise<void>(resolve => { ready = resolve; });
+      const held = new Promise<void>(resolve => { proceed = resolve; });
+      const older = run({ owner, input: takeoverInput, token: "r6-old",
+        async beforeExecution() { ready(); await held; } });
+      let takeoverRow = 0;
+      try {
+        await Promise.race([claimed, older.then(() => { throw Error("synthetic native claim not acquired"); })]);
+        takeoverRow = await assertInbound(owner, takeoverId);
+        expect(await readClaim(takeoverRow)).toEqual([{ messageId: takeoverRow, ownerToken: "r6-old" }]);
+        const busy = await run({ owner, input: takeoverInput, token: "r6-busy" });
+        assertBlocked(busy, "claim_inflight");
+        expect(busy.admissions).toBe(0);
+        expect(await readClaim(takeoverRow)).toEqual([{ messageId: takeoverRow, ownerToken: "r6-old" }]);
+        await sql.execute("UPDATE whatsappMessageProcessingClaims SET heartbeatAt=? WHERE messageId=?",
+          [new Date(Date.now() - 60_000), takeoverRow]);
+        const recoveredSelection = select(owner);
+        const recovered = await run({ owner, input: takeoverInput, token: "r6-recovered", selection: recoveredSelection,
+          async beforeExecution() {
+            expect(await readClaim(takeoverRow)).toEqual([{ messageId: takeoverRow, ownerToken: "r6-recovered" }]);
+          },
+        });
+        assertHeld(recovered, owner, recoveredSelection, takeoverId);
+      } finally { proceed(); await older; }
+      const lost = await older;
+      assertBlocked(lost);
+      expect(lost.admissions).toBe(1);
+      expect(await assertInbound(owner, takeoverId)).toBe(takeoverRow);
+      expect(await readClaim(takeoverRow)).toHaveLength(0);
+
+      // Expire only this synthetic persisted row. A fresh valid selection
+      // does not make its retained original eligible again.
+      await sql.execute("UPDATE whatsappConversationMessages SET retentionExpiresAt=? WHERE id=?",
+        [new Date(Date.now() - 1000), positiveRow]);
+      const expiredOriginal = await run({ owner, input: positive, token: "r6-expired-original" });
+      assertBlocked(expiredOriginal);
+      expect(expiredOriginal.admissions).toBe(0);
+      expect(await assertInbound(owner, positiveId)).toBe(positiveRow);
+      expect(await readClaim(positiveRow)).toHaveLength(0);
+
+      const [allInbound] = await sql.execute<RowDataPacket[]>(
+        "SELECT id FROM whatsappConversationMessages WHERE userId=? AND direction='inbound' ORDER BY id", [owner.userId]);
+      expect(allInbound.map(row => Number(row.id)).sort((a, b) => a - b))
+        .toEqual([positiveRow, rejectedRow, takeoverRow].sort((a, b) => a - b));
+      const [foreignInbound] = await sql.execute<RowDataPacket[]>(
+        "SELECT id FROM whatsappConversationMessages WHERE userId=?", [foreign.userId]);
+      expect(foreignInbound).toHaveLength(0);
+      const [outbound] = await sql.execute<RowDataPacket[]>(
+        "SELECT id FROM whatsappConversationMessages WHERE userId=? AND direction='outbound'", [owner.userId]);
+      const [domainLinks] = await sql.execute<RowDataPacket[]>(
+        "SELECT id FROM whatsappMessageDomainLinks WHERE messageId IN (?,?,?)", [positiveRow, rejectedRow, takeoverRow]);
+      const [meals] = await sql.execute<RowDataPacket[]>("SELECT id FROM meals WHERE userId IN (?,?)", [owner.userId, foreign.userId]);
+      const [pending] = await sql.execute<RowDataPacket[]>("SELECT id FROM whatsappPendingOperations WHERE userId IN (?,?)",
+        [owner.userId, foreign.userId]);
+      expect(outbound).toHaveLength(0);
+      expect(domainLinks).toHaveLength(0);
+      expect(meals).toHaveLength(0);
+      expect(pending).toHaveLength(0);
+      expect(networkCalls).toBe(0);
+      expect(knowledgeReads).toBe(0);
+      expect(knowledgeWrites).toBe(0);
+      expect(controls.processMealInput.mock.calls.length).toBe(legacyBefore);
+    } finally {
+      fetchGuard.mockRestore();
+      for (const userId of userIds) await sql.execute("DELETE FROM users WHERE id=?", [userId]);
+      await sql.end();
+    }
+  }, 60_000);
+});
