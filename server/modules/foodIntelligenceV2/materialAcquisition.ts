@@ -22,17 +22,15 @@ import { AiOperationalError, parseJsonOutput } from "../../_core/ai/policyExecut
 import { getAiUsageGate } from "../../_core/ai/usageGate";
 import { getCurrentAiUsageScope } from "../../_core/ai/usageContext";
 import { inferMealLabelByTime } from "../../mealLabelResolver";
-import { FOOD_CONTRACT_LIMITS, DEFAULT_FOOD_LOCALE, FOOD_INPUT_TYPES, FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION } from "./contracts";
+import { FOOD_CONTRACT_LIMITS, DEFAULT_FOOD_LOCALE, FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION } from "./contracts";
 import { foodAnchorSchema } from "./schemaShared";
 import { foodOperationEnvelopeSchema, parseFoodMultisourceMaterialObservationBatch, parseFoodLexicalMaterialObservationBatch,
-  foodLexicalMaterialResolutionDecisionSchema, heldState,
   type FoodAnchor, type FoodMaterialResolutionDecision, type FoodMaterialSourceContext,
   type FoodMultisourceMaterialObservation, type FoodOperationEnvelope,
   type FoodLexicalMaterialObservation, type FoodLexicalMaterialResolutionDecision,
 } from "./schemas";
 import { availableSourceStatus, unavailableSourceStatus, foodMaterialSourceContextSchema } from "./materialMultisourceSchemas";
-import { ingredientClaimKind, ingredientEvidenceField, boundStatus, unresolvedStatus, wholeQuantityEvidenceField, type WrittenAffectedMeasure, parseNeutralWrittenAffectedMeasure, type NeutralWrittenAffectedMeasure } from "./materialObservationSchemas";
-import { lexicalSourceEvidenceField } from "./materialLexicalSchemas";
+import { unresolvedStatus, type WrittenAffectedMeasure, parseNeutralWrittenAffectedMeasure, type NeutralWrittenAffectedMeasure } from "./materialObservationSchemas";
 import { diagnoseFoodMaterialClarificationEvidence, diagnoseNeutralLiteralMeasure, createPinnedLinguisticReader,
   projectFoodLexicalMaterialObservation, GOVERNED_TERMINAL_METRIC_TEXT, BOUND_UNMEASURED_AFFIRMATION, NEUTRAL_LITERAL_METRIC_TEXT, type LinguisticLexiconStore } from "./linguisticComprehension";
 import { isUnqualifiedSpoonUnit, readWrittenMetricPhrase, readQuantity, type FoodQuantitySourceSpans } from "./linguisticSurface";
@@ -42,10 +40,11 @@ import { ensureCurrentVerifiedSourceAllowed, isCurrentVerifiedSourceScopeActive 
 import { verifiedGrantForSourceReader, verifiedReaderAdmitsInlineAudio, verifiedReaderAdmitsInlineImage } from "../whatsapp/verifiedTextIngress";
 import { isNativeWebDraftGrantActive, isNativeWebDraftScopeActive, type NativeWebDraftGrant } from "../meals/processDraftHandler";
 import { nativeWebBindingForReader, nativeWebTerminalMetricSnapshotDigest, matchesNativeWebClarificationOperation } from "./materialAcquisitionWeb";
-import { nativeWhatsAppClarificationBindingForReader } from "./materialAcquisitionWhatsApp";
+import { nativeWhatsAppClarificationBindingForReader, NATIVE_R6_HELD_CAPTURE, NATIVE_R6_HELD_RESUME } from "./materialAcquisitionWhatsApp";
+import { deriveInactiveIngredientClarification, encodeR6HeldSnapshot, type InactiveIngredientClarificationProposal, type R6HeldSnapshotBytes } from "./r6HeldSnapshot";
 import { readMaterialContext, type MaterialContextReader } from "./materialAcquisitionContext";
 import { digestOriginalMaterialTurn, materialSourceRef as ref, sourceTurnSchema, originalSourceDigestSchema,
-  type SourceTurn, type MaterialOriginalTurnReader } from "./materialAcquisitionSource";
+  type SourceTurn, type MaterialOriginalTurnReader, type AdmittedMaterialTurn } from "./materialAcquisitionSource";
 export { digestOriginalMaterialTurn, type MaterialOriginalTurnReader } from "./materialAcquisitionSource";
 import { consumeMaterialSyntheticTransport, type MaterialSyntheticTransport } from "./materialAcquisitionSyntheticTransport";
 
@@ -88,19 +87,7 @@ export type MaterialAcquisitionResult = {
     writtenMeasureForClarification: WrittenAffectedMeasure;
   }>>;
 };
-/** Inactive proposal only: exact existing operation and canonical held
- * observation evidence. This is not a question, receipt, accepted identity,
- * quantity/meal decision or a pending operation eligible for persistence. */
-export type InactiveIngredientClarificationProposal = Readonly<{
-  reason: "quantity_missing"; operationKey: string; ownerUserId: number; traceId: string;
-  operation: NonNullable<FoodOperationEnvelope["mealOperation"]>;
-  observationId: string; claimId: string;
-  owner: Readonly<{ evidenceId: string; literal: string; anchor: FoodAnchor }>;
-  ingredient: Readonly<{ evidenceId: string; literal: string; anchor: FoodAnchor }>;
-  originalDigest: string; sourceContextDigest: string; operationContextDigest: string;
-  revisions: FoodOperationEnvelope["revisions"];
-  scalarProof: NonNullable<FoodLexicalMaterialResolutionDecision["scalarProof"]>;
-}>;
+export type { InactiveIngredientClarificationProposal } from "./r6HeldSnapshot";
 /** R6 is emitted only by the explicitly selected, validated native text lane. */
 export type LexicalMaterialAcquisitionResult = Omit<MaterialAcquisitionResult, "observations" | "decisions"> & {
   observations: FoodLexicalMaterialObservation[];
@@ -116,85 +103,6 @@ export type NativeNeutralLiteralMetricResult = Omit<MaterialAcquisitionResult, "
   decisions: [];
   neutralAffectedMeasure: Readonly<{ surfaceSpan: FoodAnchor; measure: NeutralWrittenAffectedMeasure }>;
 };
-
-/** Called only after the active native operation and exact lexical replay
- * have been revalidated by acquireMaterialTurn. No second parser or role
- * inference: a canonical retained row must already prove the unique target. */
-function deriveInactiveIngredientClarification(
-  rows: readonly FoodLexicalMaterialObservation[], decisions: readonly FoodLexicalMaterialResolutionDecision[],
-  sourceContext: FoodMaterialSourceContext, envelope: FoodOperationEnvelope,
-  originalDigest: string, expectedLexicalDigest: string, lexicalAtUtc: string,
-): InactiveIngredientClarificationProposal | null {
-  if (rows.length !== 1 || decisions.length !== 1 || envelope.mealOperation === null ||
-      sourceContext.ownerUserId !== envelope.ownerUserId || sourceContext.traceId !== envelope.traceId ||
-      sourceContext.sources.length !== 1 || sourceContext.associations.length || sourceContext.independence.length)
-    return null;
-  const [textModality] = FOOD_INPUT_TYPES;
-  const [source] = sourceContext.sources;
-  const [row] = rows;
-  const [decision] = decisions;
-  const validatedSource = foodMaterialSourceContextSchema.safeParse(sourceContext);
-  const validatedOperation = foodOperationEnvelopeSchema.safeParse(envelope);
-  if (!validatedSource.success || !validatedOperation.success ||
-      !parseFoodLexicalMaterialObservationBatch(rows, validatedSource.data).ok ||
-      !foodLexicalMaterialResolutionDecisionSchema.safeParse(decision).success ||
-      source.origin !== textModality || source.status !== availableSourceStatus.value ||
-      row.modality !== textModality || row.rawInput !== source.rawText ||
-      row.lexiconRevision !== envelope.revisions.lexicon ||
-      decision.ownerUserId !== envelope.ownerUserId || decision.traceId !== envelope.traceId ||
-      decision.materialState !== heldState.value ||
-      !isDeepStrictEqual(decision.materialObservation, row) || !decision.scalarProof ||
-      decision.scalarProof.lexicalAtUtc !== lexicalAtUtc ||
-      decision.scalarProof.lexiconSnapshotDigest !== expectedLexicalDigest ||
-      decision.sourceContextDigest !== createHash("sha256").update(JSON.stringify(validatedSource.data)).digest("hex") ||
-      decision.operationContextDigest !== createHash("sha256").update(JSON.stringify(validatedOperation.data)).digest("hex"))
-    return null;
-  const scope = row.surfaceSpan.span;
-  const raw = source.rawText;
-  if (!scope || row.surfaceSpan.region !== null || row.surfaceSpan.sourceRef !== source.sourceRef ||
-      scope.start !== raw.length - raw.trimStart().length || scope.end !== raw.trimEnd().length ||
-      row.sourceScopes.length !== 1 || !isDeepStrictEqual(row.sourceScopes[0], row.surfaceSpan) ||
-      row.associationId !== null || row.materialClaims.length !== 1 || row.clarificationEvidence !== null)
-    return null;
-  const [claim] = row.materialClaims;
-  if (claim.kind !== ingredientClaimKind.value || claim.binding.status !== boundStatus.value ||
-      claim.binding.ownerObservationId !== row.observationId || claim.amount !== null)
-    return null;
-  const owners = row.evidence.filter(evidence => evidence.field === lexicalSourceEvidenceField.enum["identity.foodName"] &&
-    evidence.origin === textModality);
-  const ingredients = row.evidence.filter(evidence => evidence.evidenceId === claim.ingredient.evidenceId &&
-    evidence.field === ingredientEvidenceField.value && evidence.origin === textModality);
-  const [owner] = owners;
-  const [ingredient] = ingredients;
-  if (owners.length !== 1 || ingredients.length !== 1 || !owner || !ingredient ||
-      typeof owner.value !== "string" || typeof ingredient.value !== "string" ||
-      owner.verified || ingredient.verified || owner.unit !== null || ingredient.unit !== null ||
-      ingredient.value !== claim.ingredient.name || row.identityHints.foodName === null)
-    return null;
-  const ownerSpan = owner.anchor.span, ingredientSpan = ingredient.anchor.span;
-  if (!ownerSpan || !ingredientSpan || owner.anchor.region !== null || ingredient.anchor.region !== null ||
-      owner.anchor.sourceRef !== source.sourceRef || ingredient.anchor.sourceRef !== source.sourceRef ||
-      ownerSpan.start < scope.start || ownerSpan.end > ingredientSpan.start || ingredientSpan.end > scope.end ||
-      raw.slice(ownerSpan.start, ownerSpan.end) !== owner.value ||
-      raw.slice(ingredientSpan.start, ingredientSpan.end) !== ingredient.value)
-    return null;
-  // A sole missing ingredient amount is not demonstrated when the whole
-  // owner's measure is also absent. Do not spend it as the ingredient amount.
-  const amounts = row.evidence.filter(evidence => evidence.field === wholeQuantityEvidenceField.value &&
-    evidence.origin === textModality && evidence.value === row.quantityHints.value &&
-    evidence.unit === row.quantityHints.unit && evidence.anchor.sourceRef === source.sourceRef &&
-    evidence.anchor.region === null && evidence.anchor.span !== null &&
-    evidence.anchor.span.start >= scope.start && evidence.anchor.span.end <= ownerSpan.start);
-  if (row.quantityHints.value === null || row.quantityHints.unit === null || amounts.length !== 1) return null;
-  return structuredClone({
-    reason: "quantity_missing" as const, operationKey: envelope.idempotencyKey, ownerUserId: envelope.ownerUserId,
-    traceId: envelope.traceId, operation: envelope.mealOperation, observationId: row.observationId, claimId: claim.claimId,
-    owner: { evidenceId: owner.evidenceId, literal: owner.value, anchor: owner.anchor },
-    ingredient: { evidenceId: ingredient.evidenceId, literal: ingredient.value, anchor: ingredient.anchor },
-    originalDigest, sourceContextDigest: decision.sourceContextDigest, operationContextDigest: decision.operationContextDigest,
-    revisions: envelope.revisions, scalarProof: decision.scalarProof,
-  });
-}
 
 /** Transport DTO only. A model reports locations, raw OCR and visual
  * observations, never canonical ownership, context authority or nutrition.
@@ -511,6 +419,7 @@ export async function acquireMaterialTurn(
   const webBinding = nativeWebBindingForReader(admittedReader);
   const webGrant = webBinding?.grant ?? null;
   const waClarification = nativeWhatsAppClarificationBindingForReader(admittedReader);
+  if (waClarification?.heldSnapshotMode === NATIVE_R6_HELD_RESUME) throw new TypeError("Native R6 held resume cannot reacquire");
   if (waClarification && (!verifiedGrant || webGrant || waClarification.contextReader !== deps.contextReader ||
       !turn.text || turn.audio || turn.image || getAiUsageGate() || getCurrentAiUsageScope()))
     throw new TypeError("Native WhatsApp clarification composition mismatch");
@@ -962,4 +871,30 @@ export async function acquireMaterialTurn(
   if (verifiedGrant) await ensureCurrentVerifiedSourceAllowed(verifiedGrant);
   assertWeb();
   return disposition("prepared", capability, acquired.attempted, decisions);
+}
+
+/** Explicit internal capture on the existing selected native reader. No
+ * storage or external callback. Ordinary R6 returns its original result. */
+export async function acquireInactiveR6HeldSnapshot(
+  admitted: AdmittedMaterialTurn, deps: LexicalMaterialAcquisitionDependencies,
+): Promise<R6HeldSnapshotBytes> {
+  const binding = nativeWhatsAppClarificationBindingForReader(admitted.sourceReader);
+  if (binding?.heldSnapshotMode !== NATIVE_R6_HELD_CAPTURE || !binding.heldSnapshotAuthority ||
+      deps.sourceReader !== admitted.sourceReader || deps.contextReader !== admitted.contextReader)
+    throw new TypeError("Native R6 held capture authority");
+  const result = await acquireMaterialTurn(admitted.original, admitted.authenticatedOwnerUserId, deps);
+  if (!("clarificationProposal" in result) || !result.clarificationProposal)
+    throw new TypeError("Native R6 held capture requires actual held proposal");
+  const authority = await binding.heldSnapshotAuthority();
+  const proposal = result.clarificationProposal;
+  if (authority.originalDigest !== proposal.originalDigest ||
+      authority.lexicalDigest !== proposal.scalarProof.lexiconSnapshotDigest ||
+      admitted.now.toISOString() !== proposal.scalarProof.lexicalAtUtc)
+    throw new TypeError("Native R6 held capture mismatch");
+  const captured = encodeR6HeldSnapshot(result, authority.scope);
+  const current = await binding.heldSnapshotAuthority();
+  if (!isDeepStrictEqual(current.scope, authority.scope) || current.originalDigest !== authority.originalDigest ||
+      current.lexicalDigest !== authority.lexicalDigest)
+    throw new TypeError("Native R6 held capture authority changed");
+  return captured;
 }
