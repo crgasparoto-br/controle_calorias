@@ -2127,19 +2127,23 @@ describeTidb("R5 inactive verified textual origin and native lease", () => {
 
 const r6ProcessTitle = "recovers the same signed R6 source after actual process loss without domain effects";
 const r6SnapshotTitle = "preserves the first authorized R6 held snapshot across transaction and process loss";
+const r6CanonicalTitle = "recovers canonical R6 held bytes from TiDB under the actual governed lexical revision and refuses committed revocation";
 const r6DisposableDatabase = "mysql://root@127.0.0.1:4000/controle_calorias";
 const r6ChildPhase = process.env.FOOD_V2_WA_R6_FIXTURE_CHILD;
 const r6DisposableExecution = () => process.env.NODE_ENV === "test" &&
   process.env.WHATSAPP_RESTART_TIDB_REGRESSION === "1" && process.env.DATABASE_URL === r6DisposableDatabase;
 if (r6ChildPhase !== undefined && (!r6DisposableExecution() ||
-    !["crash", "busy", "recover", "snapshot-stage", "snapshot-commit", "snapshot-read"].includes(r6ChildPhase)))
+    !["crash", "busy", "recover", "snapshot-stage", "snapshot-commit", "snapshot-read",
+      "canonical-capture", "canonical-resume", "canonical-revoked"].includes(r6ChildPhase)))
   throw Error("invalid isolated R6 process fixture");
 
 describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB ownership", () => {
-  async function runScenario(processRecovery: boolean, durableSnapshot = false) {
+  async function runScenario(processRecovery: boolean, durableSnapshot = false, canonicalSnapshot = false) {
     if ((processRecovery || r6ChildPhase !== undefined) && !r6DisposableExecution())
       throw Error("R6 process proof requires the exact disposable workflow database");
-    if (r6ChildPhase !== undefined && (!processRecovery || durableSnapshot !== r6ChildPhase.startsWith("snapshot-")))
+    if (r6ChildPhase !== undefined && (!processRecovery ||
+        canonicalSnapshot !== r6ChildPhase.startsWith("canonical-") ||
+        durableSnapshot !== (r6ChildPhase.startsWith("snapshot-") || canonicalSnapshot)))
       throw Error("incorrect isolated R6 child test");
     const exchangeDir = r6ChildPhase === undefined ? null : process.env.FOOD_V2_WA_R6_FIXTURE_DIRECTORY;
     if (r6ChildPhase !== undefined && !exchangeDir) throw Error("missing isolated R6 exchange");
@@ -2147,23 +2151,32 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
       owner: { userId: number; phoneNumber: string; messageId: string; connectionId: number; conversationId: number };
       occurredAtMs: number; messageId: string; rawBodyBase64: string; signature: string;
       selection: import("./modules/foodIntelligenceV2/mealOperationSelection").InactiveNativeWebClarificationSelection;
+      lexicalRevision?: string;
     } : null;
     if (r6ChildPhase !== undefined && !plan) throw Error("empty isolated R6 fixture plan");
     if (plan && (![plan.owner.userId, plan.owner.connectionId, plan.owner.conversationId, plan.occurredAtMs]
       .every(value => Number.isSafeInteger(value) && value > 0) ||
-        plan.messageId !== plan.owner.messageId + (durableSnapshot ? ".r6-snapshot" : ".r6-process")))
+        plan.messageId !== plan.owner.messageId + (canonicalSnapshot ? ".r6-canonical" : durableSnapshot ? ".r6-snapshot" : ".r6-process") ||
+        (canonicalSnapshot && !/^[a-f0-9]{64}$/u.test(plan.lexicalRevision ?? ""))))
       throw Error("invalid isolated R6 fixture plan");
     const sql = await mysql.createConnection(process.env.DATABASE_URL!);
     const userIds: number[] = [];
+    const canonicalLexiconIds: Array<{ ownerUserId: number; id: number }> = [];
+    const canonicalFoods: Array<{ ownerUserId: number; foodId: number; variantId?: number }> = [];
     const { createHmac } = await import("node:crypto");
     const { getWhatsAppPhoneNumberVariants } = await import("./dbImplementation");
     const { createDrizzleWhatsAppRepository } = await import("./repositories/whatsappRepository");
-    const { createInactiveVerifiedWhatsAppClarificationPost } = await import("./modules/foodIntelligenceV2/materialAcquisitionWhatsApp");
+    const { createInactiveVerifiedWhatsAppClarificationPost, createInactiveVerifiedWhatsAppHeldCapturePost,
+      createInactiveVerifiedWhatsAppHeldResumePost } = await import("./modules/foodIntelligenceV2/materialAcquisitionWhatsApp");
     const { createInactiveVerifiedHttpIngress } = await import("./modules/whatsapp/verifiedTextIngress");
     const { registerWhatsAppPublicPostRoute } = await import("./whatsappPublicRoute");
     const { default: express } = await import("express");
     const { createServer, request: httpRequest } = await import("node:http");
-    const { acquireMaterialTurn, digestOriginalMaterialTurn } = await import("./modules/foodIntelligenceV2/materialAcquisition");
+    const { acquireMaterialTurn, acquireInactiveR6HeldSnapshot, digestOriginalMaterialTurn } = await import("./modules/foodIntelligenceV2/materialAcquisition");
+    const canonicalCodec = canonicalSnapshot ? await import("./modules/foodIntelligenceV2/r6HeldSnapshot") : null;
+    const governedLexicon = canonicalSnapshot ? await import("./modules/foodIntelligenceV2/linguisticLexiconRepository") : null;
+    type CanonicalWire = import("./modules/foodIntelligenceV2/r6HeldSnapshot").R6HeldSnapshotBytes;
+    type CanonicalRecord = import("./modules/foodIntelligenceV2/r6HeldSnapshot").R6HeldSnapshot;
     const { createMaterialSyntheticTransport } = await import("./modules/foodIntelligenceV2/materialAcquisitionSyntheticTransport");
     const { FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION } = await import("./modules/foodIntelligenceV2/contracts");
     const lifecycle = await import("./modules/whatsapp/messageLifecycle");
@@ -2178,8 +2191,9 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
     const channel = "synthetic-r6-tidb-channel";
     const raw = "80 g de Nabo com Pera";
     const occurredAtMs = plan?.occurredAtMs ?? Math.floor(Date.now() / 1000) * 1000 - 4000;
-    const revisions = { code: "synthetic-r6", knowledge: "kb", lexicon: "lex", policy: "policy", resolver: "c2" };
+    const revisions = { code: "synthetic-r6", knowledge: "kb", lexicon: plan?.lexicalRevision ?? "lex", policy: "policy", resolver: "c2" };
     const legacyBefore = controls.processMealInput.mock.calls.length;
+    const questionBefore = controls.questionCalls, downstreamBefore = controls.downstreamCalls;
     let networkCalls = 0, knowledgeReads = 0, knowledgeWrites = 0;
     // The only HTTP in this recut is the Node loopback client below. Any
     // unexpected fetch, even one intercepted by an earlier fixture, is fatal.
@@ -2272,18 +2286,35 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
       afterExecution?: (acquired: Acquired, evidence: AcquisitionEvidence, admitted: Admitted, actualToken: string,
         capture: () => CapturedScope) => Promise<void>;
       readSnapshot?: (admitted: Admitted, actualToken: string, capture: () => CapturedScope) => Promise<Acquired>;
+      captureCanonical?: (wire: CanonicalWire, acquired: Acquired, evidence: AcquisitionEvidence,
+        admitted: Admitted, actualToken: string, capture: () => CapturedScope) => Promise<void>;
+      readCanonical?: (scope: Readonly<{ ownerUserId: number; operationKey: string; traceId: string }>,
+        issuedToken: string, captured: CapturedScope) => Promise<CanonicalWire | null>;
     };
     const run = async (input: RunInput) => {
       const { owner, token } = input;
-      const entries = roleEntries(owner);
-      let loads = 0, dispatches = 0, admissions = 0, acquisitionCalls = 0;
+      let entries = canonicalSnapshot ? [] : roleEntries(owner);
+      let loads = 0, dispatches = 0, admissions = 0, acquisitionCalls = 0, recordReads = 0;
+      let lexicalError: string | null = null;
+      let resumed: CanonicalRecord | null = null;
       let issuedToken: string | null = null;
       let admittedDigest: string | null = null;
-      const lexicon = { load: async () => {
-        loads++;
-        if (input.readSnapshot) throw Error("snapshot recovery must never load lexical producer");
-        return structuredClone(entries);
-      } };
+      const lexicon: import("./modules/foodIntelligenceV2/linguisticComprehension").LinguisticLexiconStore = {
+        load: async request => {
+          loads++;
+          if (input.readSnapshot) throw Error("snapshot recovery must never load lexical producer");
+          if (canonicalSnapshot) {
+            if (!governedLexicon) throw Error("governed fixture store unavailable");
+            try {
+              entries = [...await governedLexicon.governedLinguisticLexiconStore.load(request)];
+            } catch (error) {
+              lexicalError = error instanceof Error ? error.message : "unexpected lexical failure";
+              throw error;
+            }
+          }
+          return structuredClone(entries);
+        },
+      };
       const service = createMessageLifecycleService({ conversationRepository: messages, processingClaimRepository: claims,
         processingHeartbeatTimeoutMs: processRecovery ? 120_000 : 30_000,
         processingHeartbeatIntervalMs: 120_000, ownerTokenFactory: () => {
@@ -2334,23 +2365,56 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
         try {
           await input.beforeExecution?.(admitted);
           acquisitionCalls++;
-          acquired = await acquireMaterialTurn(admitted.original, admitted.authenticatedOwnerUserId, {
+          const acquisitionDeps: Parameters<typeof acquireInactiveR6HeldSnapshot>[1] = {
             sourceReader: admitted.sourceReader, contextReader: admitted.contextReader, now: admitted.now,
             syntheticTransport: transport.handle, lexicon,
             materialContractVersion: FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION,
-            skipCommercialNutritionSearch: true,
+            skipCommercialNutritionSearch: true as const,
             knowledge: {
               readLocal: async () => { knowledgeReads++; throw Error("R6 clarification must not call C2"); },
               readPendingEvidence: async () => { knowledgeReads++; throw Error("R6 clarification must not call C2"); },
               stagePendingEvidence: async () => { knowledgeWrites++; throw Error("R6 clarification must not write"); },
             },
-          });
+          };
+          if (input.captureCanonical) {
+            if (!canonicalCodec) throw Error("canonical fixture codec unavailable");
+            const wire = await acquireInactiveR6HeldSnapshot(admitted, acquisitionDeps);
+            acquired = canonicalCodec.decodeR6HeldSnapshot(wire).held;
+            // Count exactly the existing external extraction invocation before committing.
+            await input.captureCanonical(wire, acquired,
+              { loads, dispatches: transport.observedRequests().length, admissions, entries, admittedDigest },
+              admitted, actualToken, capture);
+          } else {
+            if (input.readCanonical) throw Error("canonical recovery must never invoke acquisition");
+            acquired = await acquireMaterialTurn(admitted.original, admitted.authenticatedOwnerUserId, acquisitionDeps);
+          }
         } finally { dispatches += transport.observedRequests().length; }
         await input.afterExecution?.(acquired, { loads, dispatches, admissions, entries, admittedDigest }, admitted, actualToken, capture);
         return acquired;
       };
-      const handlePost = createInactiveVerifiedWhatsAppClarificationPost(deps, lifecycle, lexicon,
-        input.selection ?? select(owner), input.selectedOrigin ?? origin(owner, input.input.messageId), consume);
+      const selection = input.selection ?? select(owner);
+      const selectedOrigin = input.selectedOrigin ?? origin(owner, input.input.messageId);
+      const captureOrOrdinary = input.readCanonical ? null : input.captureCanonical ?
+        createInactiveVerifiedWhatsAppHeldCapturePost(deps, lifecycle, lexicon, selection, selectedOrigin, consume) :
+        createInactiveVerifiedWhatsAppClarificationPost(deps, lifecycle, lexicon, selection, selectedOrigin, consume);
+      const resume = input.readCanonical ? createInactiveVerifiedWhatsAppHeldResumePost(
+        deps, lifecycle, lexicon, selection, selectedOrigin, {
+          async read(scope) {
+            recordReads++;
+            if (!issuedToken || !input.readCanonical) throw Error("canonical fixture claim unavailable");
+            return input.readCanonical(scope, issuedToken, capture());
+          },
+        }) : null;
+      const handlePost = async (post: Parameters<NonNullable<typeof captureOrOrdinary>>[0]) => {
+        if (!resume) {
+          if (!captureOrOrdinary) throw Error("ordinary fixture composer unavailable");
+          return captureOrOrdinary(post);
+        }
+        const outcome = await resume(post);
+        if (outcome.status !== "diagnostic") return outcome;
+        resumed = outcome.result;
+        return { status: "diagnostic" as const, result: outcome.result.held };
+      };
       const ingress = createInactiveVerifiedHttpIngress();
       const outcomes: Array<Awaited<ReturnType<typeof handlePost>>> = [];
       const app = express();
@@ -2382,7 +2446,8 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
         expect(await post()).toBe(204);
         if (input.replayFactory) expect(await post()).toBe(204);
         expect(outcomes).toHaveLength(input.replayFactory ? 2 : 1);
-        return { outcome: outcomes[0], replay: outcomes[1], loads, dispatches, admissions, entries, admittedDigest, acquisitionCalls };
+        return { outcome: outcomes[0], replay: outcomes[1], loads, dispatches, admissions, entries, admittedDigest,
+          acquisitionCalls, recordReads, lexicalError: lexicalError as string | null, resumed: resumed as CanonicalRecord | null };
       } finally { await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())); }
     };
     type RunResult = Awaited<ReturnType<typeof run>>;
@@ -2452,6 +2517,10 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
       expect(knowledgeReads).toBe(0);
       expect(knowledgeWrites).toBe(0);
       expect(controls.processMealInput.mock.calls.length).toBe(legacyBefore);
+      if (canonicalSnapshot) {
+        expect(controls.questionCalls).toBe(questionBefore);
+        expect(controls.downstreamCalls).toBe(downstreamBefore);
+      }
     };
     const assertBlocked = (result: RunResult, reason?: string) => {
       expect(result.outcome.status).toBe("blocked");
@@ -2462,7 +2531,8 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
 
     // Fixture-only representation. This is deliberately outside both the
     // production pending-operation contract and its generic repository.
-    const fixtureType = "food_v2_r6_held_fixture_v1", fixtureState = "r6_fixture_held", fixtureOrigin = "ci-r6-snapshot";
+    const fixtureType = canonicalSnapshot ? "food_v2_r6_canonical_fixture_v1" : "food_v2_r6_held_fixture_v1",
+      fixtureState = "r6_fixture_held", fixtureOrigin = canonicalSnapshot ? "ci-r6-canonical" : "ci-r6-snapshot";
     const sha = (bytes: string) => createHash("sha256").update(bytes, "utf8").digest("hex");
     const exactFields = (value: object, names: string[]) => expect(Object.keys(value).sort()).toEqual([...names].sort());
     type Snapshot = { contract: typeof fixtureType; materialVersion: 6; ownerUserId: number;
@@ -2647,6 +2717,230 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
     const snapshotRows = async (owner: Owner) => (await sql.execute<RowDataPacket[]>(
       "SELECT id, type, state, origin, version, target, expiresAt FROM whatsappPendingOperations WHERE userId=?", [owner.userId]))[0];
     try {
+      if (canonicalSnapshot) {
+        if (!canonicalCodec || !governedLexicon) throw Error("canonical fixture modules unavailable");
+        for (const table of ["user_food_lexicon_entries", "food_lexicon_entries", "food_source_read_grants", "whatsappPendingOperations"]) {
+          const [tables] = await sql.execute<RowDataPacket[]>(
+            "SELECT TABLE_NAME AS name FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?", [table]);
+          expect(tables).toEqual([{ name: table }]);
+        }
+        const checkedWire = (row: RowDataPacket, owner: Owner, rowId: number) => {
+          expect(row).toMatchObject({ userId: owner.userId, type: fixtureType, state: fixtureState,
+            origin: fixtureOrigin, version: 1, consumedAt: null });
+          const wire: CanonicalWire = typeof row.target === "string" ? JSON.parse(row.target) : row.target;
+          const record = canonicalCodec.decodeR6HeldSnapshot(wire);
+          expect(record.scope).toMatchObject({ ownerUserId: owner.userId, connectionId: owner.connectionId,
+            conversationId: owner.conversationId, messageRowId: rowId });
+          expect(record.held.envelope.revisions).toEqual(revisions);
+          expect(row.expiresAt.getTime()).toBe(Date.parse(record.expiresAtUtc));
+          return { wire, record };
+        };
+        if (plan && exchangeDir && r6ChildPhase) {
+          const { owner, messageId, selection } = plan;
+          const input = signed(owner, messageId);
+          expect(input.rawBody.toString("base64")).toBe(plan.rawBodyBase64);
+          expect(input.signature).toBe(plan.signature);
+          const token = "r6-" + r6ChildPhase;
+          const write = (value: object) => writeFileSync(join(exchangeDir, r6ChildPhase + ".json"),
+            JSON.stringify({ pid: process.pid, ...value }), { flag: "wx", mode: 0o600 });
+          if (r6ChildPhase === "canonical-capture") {
+            let saved: Stored | null = null;
+            const result = await run({ owner, input, token, selection,
+              async captureCanonical(wire, acquired, evidence, admitted, actualToken, capture) {
+                expect([evidence.loads, evidence.dispatches, evidence.admissions]).toEqual([1, 1, 1]);
+                assertPrepared(acquired, evidence, owner, selection, messageId);
+                const record = canonicalCodec.decodeR6HeldSnapshot(wire);
+                expect(record.held.clarificationProposal.scalarProof.lexicalAtUtc).toBe(admitted.now.toISOString());
+                expect(record.held.envelope.revisions.lexicon).toBe(plan.lexicalRevision);
+                const rowId = await assertInbound(owner, messageId);
+                const dedupe = keyFor(admitted);
+                saved = await transactSnapshot(admitted, owner, selection, messageId, rowId, actualToken,
+                  capture(), async (_now, assertLive) => {
+                    const [before] = await sql.execute<RowDataPacket[]>(
+                      "SELECT id FROM whatsappPendingOperations WHERE dedupeKey=? FOR UPDATE", [dedupe]);
+                    expect(before).toHaveLength(0);
+                    assertLive();
+                    const [inserted] = await sql.execute<ResultSetHeader>(
+                      "INSERT INTO whatsappPendingOperations (userId,type,target,dedupeKey,origin,state,version,expiresAt) VALUES (?,?,?,?,?,?,?,?)",
+                      [owner.userId, fixtureType, JSON.stringify(wire), dedupe, fixtureOrigin, fixtureState, 1, new Date(record.expiresAtUtc)]);
+                    expect(inserted.affectedRows).toBe(1);
+                    const [rows] = await sql.execute<RowDataPacket[]>(
+                      "SELECT * FROM whatsappPendingOperations WHERE dedupeKey=? FOR UPDATE", [dedupe]);
+                    expect(rows).toHaveLength(1);
+                    expect(rows[0].id).toBe(inserted.insertId);
+                    const checked = checkedWire(rows[0], owner, rowId);
+                    expect(checked.wire).toEqual(wire);
+                    expect(checked.record).toEqual(record);
+                    assertLive();
+                    return { id: inserted.insertId, bytes: wire.bytes, digest: wire.sha256, result: acquired };
+                  });
+              },
+            });
+            expect(result.outcome.status).toBe("diagnostic");
+            expect([result.loads, result.dispatches, result.acquisitionCalls, result.admissions, result.recordReads]).toEqual([1, 1, 1, 1, 0]);
+            const stored = saved as Stored | null;
+            if (!stored) throw Error("canonical capture never committed");
+            const rowId = await assertInbound(owner, messageId);
+            expect(await readClaim(rowId)).toHaveLength(0);
+            await assertNoEffects(owner, rowId, stored.id);
+            write({ rowId, snapshotId: stored.id, wire: { bytes: stored.bytes, sha256: stored.digest } });
+            return;
+          }
+          const rowId = await assertInbound(owner, messageId);
+          const result = await run({ owner, input, token, selection,
+            async readCanonical(scope, actualToken, captured) {
+              // The native composer invokes this pre-bound read-only port only
+              // after genuine source/claim/lexical authority. No public JSON.
+              expect(actualToken).toBe(token);
+              expect(await readClaim(rowId)).toEqual([{ messageId: rowId, ownerToken: token }]);
+              expect(captured.record.message.id).toBe(rowId);
+              expect(captured.connection.id).toBe(owner.connectionId);
+              expect(scope.ownerUserId).toBe(owner.userId);
+              const dedupe = "ci:r6:" + sha(JSON.stringify([scope.ownerUserId, scope.operationKey]));
+              const [rows] = await sql.execute<RowDataPacket[]>(
+                "SELECT * FROM whatsappPendingOperations WHERE dedupeKey=? AND userId=? AND type=? AND origin=? AND state=? AND version=1",
+                [dedupe, scope.ownerUserId, fixtureType, fixtureOrigin, fixtureState]);
+              expect(rows).toHaveLength(1);
+              const { wire, record } = checkedWire(rows[0], owner, rowId);
+              expect(record.held.envelope.idempotencyKey).toBe(scope.operationKey);
+              expect(record.held.envelope.traceId).toBe(scope.traceId);
+              return wire;
+            },
+          });
+          const rows = await snapshotRows(owner);
+          expect(rows).toHaveLength(1);
+          expect(await readClaim(rowId)).toHaveLength(0);
+          await assertNoEffects(owner, rowId, Number(rows[0].id));
+          // admissions counts entry into the acquisition callback, not native
+          // signed admission. The fresh governed load occurs after admission.
+          expect([result.loads, result.dispatches, result.acquisitionCalls, result.admissions]).toEqual([1, 0, 0, 0]);
+          if (r6ChildPhase === "canonical-revoked") {
+            expect(result.outcome).toEqual({ status: "blocked", reason: "claim_unavailable" });
+            expect(result.lexicalError).toBe("stale-governed-lexicon-revision");
+            expect(result.recordReads).toBe(0);
+            expect(result.resumed).toBeNull();
+            write({ rowId, snapshotId: Number(rows[0].id), status: "blocked", lexicalError: result.lexicalError,
+              loads: result.loads, recordReads: result.recordReads });
+          } else {
+            expect(r6ChildPhase).toBe("canonical-resume");
+            expect(result.outcome.status).toBe("diagnostic");
+            expect(result.lexicalError).toBeNull();
+            expect(result.recordReads).toBe(1);
+            if (!result.resumed) throw Error("canonical resume never returned");
+            // Serialize the actual recovered object; do not call acquisition,
+            // codec encode or the lexical producer to reconstruct its facts.
+            const bytes = JSON.stringify(result.resumed);
+            const wire = { bytes, sha256: sha(bytes) };
+            write({ rowId, snapshotId: Number(rows[0].id), wire, loads: result.loads, recordReads: result.recordReads });
+          }
+          return;
+        }
+        if (r6ChildPhase !== undefined) throw Error("missing canonical child plan");
+        const require = createRequire(import.meta.url);
+        const runner = join(dirname(require.resolve("vitest/package.json")), "vitest.mjs");
+        // Deliberately separate owners/records for the positive and revocation
+        // contrast. Each capture and resume starts a fresh process. No repeat
+        // of the already-proven C1d hard-kill/transaction-loss case.
+        for (const revoke of [false, true]) {
+          const fixture = await seed();
+          const owner: Owner = { userId: fixture.userId, phoneNumber: fixture.phoneNumber, messageId: fixture.messageId,
+            connectionId: fixture.connectionId, conversationId: fixture.conversationId };
+          const messageId = owner.messageId + ".r6-canonical";
+          const input = signed(owner, messageId);
+          const selection = select(owner);
+          selection.expiresAtUtc = new Date(Math.floor(Date.parse(selection.expiresAtUtc) / 1000) * 1000).toISOString();
+          const confirmedAt = new Date(occurredAtMs - 1000);
+          const lexicalRows: number[] = [];
+          for (const term of ["Nabo", "Pera"]) {
+            const key = "r6-canonical:" + owner.userId + ":" + term;
+            // Synthetic private variant references only. Legacy NOT NULL
+            // nutritional placeholders are never consulted or claimed.
+            const [food] = await sql.execute<ResultSetHeader>(
+              "INSERT INTO foods (owner_user_id,name,scope,canonical_name,canonical_key,normalized_name,status,calories_kcal_per_100g,protein_grams_per_100g,carbs_grams_per_100g,fat_grams_per_100g) VALUES (?,?,?,?,?,?,?,0,0,0,0)",
+              [owner.userId, term, "user", term, key, term.toLowerCase(), "active"]);
+            expect(food.affectedRows).toBe(1);
+            const refs: { ownerUserId: number; foodId: number; variantId?: number } = { ownerUserId: owner.userId, foodId: food.insertId };
+            canonicalFoods.push(refs);
+            const [variant] = await sql.execute<ResultSetHeader>(
+              "INSERT INTO food_variants (food_id,variant_type,display_name,normalized_name,identity_key,status,governance_status,revision) VALUES (?,?,?,?,?,?,?,1)",
+              [refs.foodId, "custom", term, term.toLowerCase(), key, "active", "provisional"]);
+            expect(variant.affectedRows).toBe(1);
+            refs.variantId = variant.insertId;
+            const [inserted] = await sql.execute<ResultSetHeader>(
+              "INSERT INTO user_food_lexicon_entries (user_id,term,normalized_term,kind,target_type,target_ref,locale,source,confidence,status,current_slot,confirmed_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+              [owner.userId, term, term.toLowerCase(), "alias_surface", "food_variant", String(refs.variantId),
+                "pt-BR", "user_confirmed", 1, "active", 1, confirmedAt]);
+            expect(inserted.affectedRows).toBe(1);
+            lexicalRows.push(inserted.insertId);
+            canonicalLexiconIds.push({ ownerUserId: owner.userId, id: inserted.insertId });
+          }
+          const pinned = await governedLexicon.readGovernedLinguisticLexicon({
+            ownerUserId: owner.userId, locale: "pt-BR", now: new Date(),
+          });
+          expect(pinned.entries.filter(row => row.userId === owner.userId).map(row => row.id).sort((a,b) => a-b))
+            .toEqual([...lexicalRows].sort((a,b) => a-b));
+          revisions.lexicon = pinned.revision;
+          const exchange = mkdtempSync(join(tmpdir(), "food-v2-wa-r6-canonical-"));
+          try {
+            writeFileSync(join(exchange, "plan.json"), JSON.stringify({ owner, occurredAtMs, messageId, selection,
+              lexicalRevision: pinned.revision, rawBodyBase64: input.rawBody.toString("base64"), signature: input.signature }),
+              { flag: "wx", mode: 0o600 });
+            const child = (phase: "canonical-capture" | "canonical-resume" | "canonical-revoked") => {
+              const attempt = spawnSync(process.execPath, [runner, "run", fileURLToPath(import.meta.url),
+                "--testNamePattern", r6CanonicalTitle, "--pool=threads", "--maxWorkers=1", "--minWorkers=1"], {
+                env: { PATH: dirname(process.execPath) + ":/usr/bin:/bin", NODE_ENV: "test",
+                  DATABASE_URL: r6DisposableDatabase, WHATSAPP_RESTART_TIDB_REGRESSION: "1",
+                  WHATSAPP_CONTEXT_READ_MODE: "persistent", WHATSAPP_CONTEXT_ROLLOUT_PERCENT: "100",
+                  FOOD_V2_WA_R6_FIXTURE_CHILD: phase, FOOD_V2_WA_R6_FIXTURE_DIRECTORY: exchange },
+                encoding: "utf8", timeout: 30_000, killSignal: "SIGKILL", maxBuffer: 256 * 1024,
+              });
+              if (attempt.error) throw attempt.error;
+              expect(attempt.signal).toBeNull();
+              expect(attempt.status, attempt.stderr || attempt.stdout).toBe(0);
+              const witness = JSON.parse(readFileSync(join(exchange, phase + ".json"), "utf8"));
+              expect(witness.pid).toBe(attempt.pid);
+              expect(witness.pid).not.toBe(process.pid);
+              return witness;
+            };
+            const committed = child("canonical-capture");
+            const rowId = await assertInbound(owner, messageId);
+            const before = await snapshotRows(owner);
+            expect(before).toHaveLength(1);
+            expect(before[0]).toMatchObject({ id: committed.snapshotId, type: fixtureType,
+              state: fixtureState, origin: fixtureOrigin, version: 1 });
+            expect(committed.rowId).toBe(rowId);
+            const wire = typeof before[0].target === "string" ? JSON.parse(before[0].target) : before[0].target;
+            expect(wire).toEqual(committed.wire);
+            const original = canonicalCodec.decodeR6HeldSnapshot(wire);
+            expect(original.held.clarificationProposal.scalarProof.lexiconSnapshotDigest).toBe(sha(JSON.stringify(pinned.entries)));
+            expect(original.held.envelope.revisions.lexicon).toBe(pinned.revision);
+            if (revoke) {
+              await sql.beginTransaction();
+              try {
+                const [changed] = await sql.execute<ResultSetHeader>(
+                  "UPDATE user_food_lexicon_entries SET status='revoked', current_slot=NULL, revoked_at=CURRENT_TIMESTAMP WHERE id=? AND user_id=? AND status='active' AND current_slot=1 AND confirmed_at<=CURRENT_TIMESTAMP",
+                  [lexicalRows[1], owner.userId]);
+                expect(changed.affectedRows).toBe(1);
+                await sql.commit();
+              } catch (error) { await sql.rollback(); throw error; }
+              const [revokedRows] = await sql.execute<RowDataPacket[]>(
+                "SELECT status,current_slot,confirmed_at,revoked_at FROM user_food_lexicon_entries WHERE id=? AND user_id=?",
+                [lexicalRows[1], owner.userId]);
+              expect(revokedRows).toHaveLength(1);
+              expect(revokedRows[0]).toMatchObject({ status: "revoked", current_slot: null, revoked_at: expect.any(Date) });
+              expect(revokedRows[0].revoked_at.getTime()).toBeGreaterThanOrEqual(revokedRows[0].confirmed_at.getTime());
+            }
+            const recovered = child(revoke ? "canonical-revoked" : "canonical-resume");
+            expect(new Set([process.pid, committed.pid, recovered.pid]).size).toBe(3);
+            expect(recovered).toMatchObject({ rowId, snapshotId: committed.snapshotId, loads: 1,
+              recordReads: revoke ? 0 : 1, ...(revoke ? { status: "blocked", lexicalError: "stale-governed-lexicon-revision" } : { wire }) });
+            expect(await snapshotRows(owner)).toEqual(before);
+            expect(await readClaim(rowId)).toHaveLength(0);
+            await assertNoEffects(owner, rowId, committed.snapshotId);
+          } finally { rmSync(exchange, { recursive: true, force: true }); }
+        }
+        return;
+      }
       if (durableSnapshot && plan && exchangeDir && r6ChildPhase) {
         const owner = plan.owner, input = signed(owner, plan.messageId);
         expect(input.rawBody.toString("base64")).toBe(plan.rawBodyBase64);
@@ -3034,12 +3328,21 @@ describeTidb("R6 inactive selected WhatsApp clarification with actual TiDB owner
       expect(controls.processMealInput.mock.calls.length).toBe(legacyBefore);
     } finally {
       fetchGuard.mockRestore();
-      for (const userId of userIds) await sql.execute("DELETE FROM users WHERE id=?", [userId]);
-      await sql.end();
+      try {
+        for (const row of canonicalLexiconIds)
+          await sql.execute("DELETE FROM user_food_lexicon_entries WHERE id=? AND user_id=?", [row.id, row.ownerUserId]);
+        for (const food of canonicalFoods) {
+          if (food.variantId !== undefined)
+            await sql.execute("DELETE FROM food_variants WHERE id=? AND food_id=?", [food.variantId, food.foodId]);
+          await sql.execute("DELETE FROM foods WHERE id=? AND owner_user_id=?", [food.foodId, food.ownerUserId]);
+        }
+        for (const userId of userIds) await sql.execute("DELETE FROM users WHERE id=?", [userId]);
+      } finally { await sql.end(); }
     }
   }
   it("binds the held proposal to one signed persisted source and fences stale owners without domain effects",
     () => runScenario(false), 60_000);
   it(r6ProcessTitle, () => runScenario(true), 120_000);
   it(r6SnapshotTitle, () => runScenario(true, true), 120_000);
+  it(r6CanonicalTitle, () => runScenario(true, true, true), 150_000);
 });
