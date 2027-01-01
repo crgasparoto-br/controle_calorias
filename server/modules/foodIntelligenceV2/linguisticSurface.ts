@@ -191,7 +191,7 @@ export function readQuantity(
   // an emoji, or discard an emoji when the following quantity is ambiguous.
   const pictographicPrefix = /^(?:\p{Extended_Pictographic}\uFE0F?(?:\u200D\p{Extended_Pictographic}\uFE0F?)*\s+)+/u.exec(source);
   if (pictographicPrefix) {
-    const nested = sourceSpans ? {} : undefined;
+    const nested: FoodQuantitySourceSpans | undefined = sourceSpans ? {} : undefined;
     const following = readQuantity(source.slice(pictographicPrefix[0].length), governedUnits, requireExplicitUnit, nested, spokenContext);
     if (following.value !== null && following.unit !== null && following.name) {
       relay(nested, pictographicPrefix[0].length);
