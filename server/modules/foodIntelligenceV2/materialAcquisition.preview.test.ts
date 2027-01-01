@@ -1,7 +1,10 @@
 import { describe, it, vi } from "vitest";
 import assert from "node:assert/strict";
 import { acquireMaterialTurn, digestOriginalMaterialTurn } from "./materialAcquisition";
-import { diagnoseFoodMaterialClarificationEvidence, createPinnedLinguisticReader } from "./linguisticComprehension";
+import { diagnoseFoodMaterialClarificationEvidence, createPinnedLinguisticReader, comprehendFoodMaterialLanguage,
+  diagnoseFoodMaterialPendingIncrements, diagnoseFoodMaterialUnquantifiedIncrements, type GovernedLexiconEntry } from "./linguisticComprehension";
+import { FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION } from "./contracts";
+import { resolveFoodObservations } from "./resolver";
 import { pairs, roles } from "./linguisticLocalIngredientPolarity.preview.fixture";
 import { readQuantity, isUnqualifiedSpoonUnit, type FoodQuantitySourceSpans } from "./linguisticSurface";
 import { createMaterialContextReader } from "./materialAcquisitionContext";
@@ -143,6 +146,231 @@ const match = {
 } as const;
 
 describe("inactive actual R5 acquisition and canonical resolution", () => {
+
+  it("AC4/AC5: inactive canonical R4/R5 preserves literal measured owner alternatives without assigning them", async () => {
+    // Prospective public regressions: original literal clauses authored here,
+    // no sealed reference or parser-derived provider answer.
+    const modalities = ["text", "audio_transcript"] as const;
+    const scenarios = [
+      { first: "inhame", second: "quiabo", firstGrams: 120, secondGrams: 80, incrementGrams: 5 },
+      { first: "inhame", second: "quiabo", firstGrams: 120, secondGrams: 80, incrementGrams: 7 },
+      { first: "inhame", second: "chuchu", firstGrams: 120, secondGrams: 80, incrementGrams: 5 },
+    ] as const;
+    for (const modality of modalities) {
+      // Same actual provider and governance path, local miss, external eligible:
+      // ensure the zero-read result below isn't a pre-disabled or mock-match path.
+      const ordinary = setup();
+      ordinary.enableProvisional();
+      ordinary.deps.skipCommercialNutritionSearch = false;
+      const ordinaryText = "120 g de inhame";
+      const ordinaryResult = await ordinary.run({ operation, occurredAtUtc, ...(modality === "text"
+        ? { text: ordinaryText } : { audio: { sourceRef: "public-owner-alternatives-audio", transcript: ordinaryText, confidence: 0.61 } }) });
+      assert.equal(ordinaryResult.status, "prepared");
+      assert.deepEqual(ordinary.reads, ["local:inhame", "pending:inhame"]);
+      assert.equal(ordinary.provisionalCalls, 1);
+      assert.equal(ordinaryResult.observations[0].quantityHints.value, 120);
+      assert.equal(ordinaryResult.observations[0].quantityHints.unit, "g");
+
+      for (const scenario of scenarios) {
+        const clauses = [`${scenario.firstGrams} g de ${scenario.first}`,
+          `${scenario.secondGrams} g de ${scenario.second}`,
+          `mais ${scenario.incrementGrams} g para ${scenario.first} ou para ${scenario.second}`];
+        const raw = clauses.join("; ");
+        const spans = clauses.map((literal, index) => {
+          const start = clauses.slice(0, index).reduce((sum, preceding) => sum + preceding.length + 2, 0);
+          return { start, end: start + literal.length };
+        });
+        const state = setup(request => ({ ...empty(),
+          textualOccurrences: spans.map(span => ({ sourceRef: requestData(request).sources[0].sourceRef, span })),
+        }));
+        state.enableProvisional();
+        state.deps.skipCommercialNutritionSearch = false;
+        const result = await state.run({ operation, occurredAtUtc, ...(modality === "text" ? { text: raw }
+          : { audio: { sourceRef: "public-owner-alternatives-audio", transcript: raw, confidence: 0.61 } }) });
+        assert.equal(result.status, "quantity_clarification");
+        assert.deepEqual(result.acquisition, { capability: "MEAL_TEXT", attempted: true });
+        assert.equal(state.calls.length, 1);
+        assert.deepEqual(result.decisions, []);
+        assert.deepEqual(state.reads, []);
+        assert.equal(state.provisionalCalls, 0);
+        const checked = parseFoodMultisourceMaterialObservationBatch(result.observations, result.sourceContext);
+        assert(checked.ok, JSON.stringify(checked));
+        const source = result.sourceContext.sources[0];
+        assert.equal(source.rawText, raw);
+        assert.equal(result.observations.length, 3);
+        assert.deepEqual(result.observations.map(row => row.surfaceSpan.span), spans);
+        const [first, second, pending] = result.observations;
+        for (const [row, name, grams] of [[first, scenario.first, scenario.firstGrams],
+          [second, scenario.second, scenario.secondGrams]] as const) {
+          assert.equal(row.identityHints.foodName, name);
+          assert.equal(row.quantityHints.value, grams);
+          assert.equal(row.quantityHints.unit, "g");
+          assert.deepEqual(row.materialClaims, []);
+        }
+        assert.equal(pending.identityHints.foodName, null);
+        assert.equal(pending.quantityHints.value, null);
+        assert.equal(pending.quantityHints.unit, null);
+        assert.equal(pending.materialClaims.length, 1);
+        const claim = pending.materialClaims[0];
+        assert(claim.kind === "increment" && claim.binding.status === "unresolved");
+        assert.equal(claim.binding.reason, "owner_ambiguous");
+        assert.deepEqual(claim.binding.candidateObservationIds, [first.observationId, second.observationId]);
+        assert.equal(claim.target, null);
+        assert.equal(claim.ingredient, null);
+        assert.equal(claim.unresolvedAmount?.value, scenario.incrementGrams);
+        assert.equal(claim.unresolvedAmount?.unit, "g");
+        for (const [id, literal, field] of [
+          [claim.operatorEvidenceId, "mais", "material.increment"],
+          [claim.unresolvedAmount?.evidenceId, `${scenario.incrementGrams} g`, "material.amount"],
+        ] as const) {
+          const evidence = pending.evidence.find(item => item.evidenceId === id);
+          assert(evidence?.anchor.span);
+          assert.equal(evidence.field, field);
+          assert.equal(evidence.anchor.sourceRef, source.sourceRef);
+          assert.equal(raw.slice(evidence.anchor.span.start, evidence.anchor.span.end), literal);
+          assert.equal(evidence.origin, modality === "text" ? "text" : "transcription");
+          assert.equal(evidence.verified, false);
+          assert.equal(evidence.confidence, modality === "text" ? null : 0.61);
+        }
+        const pinned = createPinnedLinguisticReader([], { ownerUserId: 7, revision: "lex", lexicalAtUtc: occurredAtUtc });
+        const request = { rawText: raw, sourceRef: source.sourceRef, modality, ownerUserId: 7,
+          lexiconRevision: "lex", now: new Date(occurredAtUtc),
+          ...(modality === "audio_transcript" ? { transcriptionConfidence: 0.61 } : {}) };
+        const r4 = await diagnoseFoodMaterialClarificationEvidence(request, pinned);
+        assert(!r4.ok && "affected" in r4);
+        assert.equal(r4.affected.length, 1);
+        const canonical = r4.affected[0].pendingObservation;
+        assert(canonical);
+        assert.deepEqual(canonical.materialClaims, pending.materialClaims);
+        assert.deepEqual(canonical.evidence, pending.evidence);
+        assert.deepEqual(canonical.surfaceSpan, pending.surfaceSpan);
+        assert.equal(canonical.observationId, pending.observationId);
+        // Earlier dialects do not silently acquire the canonical opt-in.
+        const legacy = await comprehendFoodMaterialLanguage(request, pinned);
+        assert(!legacy.ok && "affected" in legacy);
+        assert.equal(legacy.affected.length, 1);
+        assert(!("pendingObservation" in legacy.affected[0]));
+        const historicV1 = await diagnoseFoodMaterialPendingIncrements(request, pinned);
+        const historicV2 = await diagnoseFoodMaterialUnquantifiedIncrements(request, pinned);
+        for (const old of [historicV1, historicV2]) {
+          assert(!old.ok && "affected" in old);
+          assert.equal(old.affected.length, 1);
+          assert.equal(old.affected[0].pendingObservation, undefined);
+        }
+
+        // Direct existing canonical replay is also held, even with successful
+        // exact source comparison and a reachable read-only local miss route.
+        // A proof of source identity is not scalar nutritional credit.
+        let external = 0;
+        const held = await resolveFoodObservations(checked.value,
+          { sourceContext: result.sourceContext, envelope: result.envelope, authenticatedOwnerUserId: 7 },
+          state.deps.knowledge, { materialContractVersion: FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION,
+            scalarAuthority: { now: new Date(occurredAtUtc), lexicon: pinned },
+            skipCommercialNutritionSearch: false, externalLookup: async () => { external++; return null; } });
+        assert.equal(held.length, 3);
+        assert(held.every(row => row.scalarProof?.profile === "r4-source-exact" && row.materialState === "held"));
+        assert(held.every(row => row.quantity.grams === null && row.nutrition.consumed === null));
+        assert.deepEqual(state.reads, []);
+        assert.equal(external, 0);
+      }
+    }
+  });
+
+  it("H04: a literal unresolved bare-spoon alternative never reaches extraction; qualified spoon stays distinct", async () => {
+    const clauses = ["120 g de inhame", "80 g de quiabo", "mais 1 colher para inhame ou para quiabo"];
+    const raw = clauses.join("; ");
+    for (const modality of ["text", "audio_transcript"] as const) {
+      // Valid fixture coverage, even though the transport must not be spent.
+      const answer = setup(request => ({ ...empty(), textualOccurrences: clauses.map((literal, index) => {
+        const start = clauses.slice(0, index).reduce((sum, preceding) => sum + preceding.length + 2, 0);
+        return { sourceRef: requestData(request).sources[0].sourceRef, span: { start, end: start + literal.length } };
+      }) }));
+      answer.enableProvisional();
+      answer.deps.skipCommercialNutritionSearch = false;
+      const result = await answer.run({ operation, occurredAtUtc, ...(modality === "text" ? { text: raw }
+        : { audio: { sourceRef: "public-bare-spoon-owner-audio", transcript: raw, confidence: 0.61 } }) });
+      assert.equal(result.status, "quantity_clarification");
+      assert.deepEqual(result.acquisition, { capability: null, attempted: false });
+      accepted(result);
+      const [first, second, pending] = result.observations;
+      assert.equal(result.observations.length, 3);
+      assert.equal(pending.quantityHints.value, null);
+      const claim = pending.materialClaims[0];
+      assert(claim.kind === "increment" && claim.binding.status === "unresolved");
+      assert.equal(claim.binding.reason, "owner_ambiguous");
+      assert.deepEqual(claim.binding.candidateObservationIds, [first.observationId, second.observationId]);
+      assert.equal(claim.unresolvedAmount?.unit, "colher");
+      assert.equal(claim.unresolvedAmount?.value, 1);
+      assert.equal(claim.target, null);
+      assert.deepEqual(answer.calls, []);
+      assert.deepEqual(answer.reads, []);
+      assert.equal(answer.provisionalCalls, 0);
+      assert.deepEqual(result.decisions, []);
+    }
+    const qualified = setup();
+    const ordinary = await qualified.run({ operation, occurredAtUtc, text: "1 colher de sopa de mel" });
+    assert.equal(ordinary.observations[0].quantityHints.unit, "colher de sopa");
+    assert.equal(ordinary.acquisition.attempted, true);
+    assert.equal(qualified.calls.length, 1);
+  });
+
+  it("AC4/AC5: canonical explicit owner alternatives refuse absent, duplicate, aliased and withheld prior scopes", async () => {
+    const alias: GovernedLexiconEntry = {
+      id: 910001, term: "mandi", normalizedTerm: "mandi", kind: "alias_surface",
+      targetType: "canonical_term", targetRef: "inhame", locale: "pt-BR", scope: "global", userId: null,
+      source: "imported", status: "verified", confidence: 1, requiresClarification: false, current: true,
+      validFrom: null, validTo: null,
+    };
+    const cases: ReadonlyArray<{ clauses: readonly string[]; entries: readonly GovernedLexiconEntry[]; kind: string }> = [
+      { clauses: ["120 g de inhame", "mais 5 g para inhame ou para quiabo"], entries: [], kind: "absent" },
+      { clauses: ["120 g de inhame", "90 g de inhame", "80 g de quiabo", "mais 5 g para inhame ou para quiabo"], entries: [], kind: "duplicate prior" },
+      { clauses: ["120 g de inhame", "80 g de quiabo", "mais 5 g para inhame ou para inhame"], entries: [], kind: "repeated mention" },
+      { clauses: ["120 g de mandi", "80 g de quiabo", "mais 5 g para mandi ou para quiabo"], entries: [alias], kind: "S2 alias" },
+      { clauses: ["mais 3 g", "120 g de inhame", "80 g de quiabo", "mais 5 g para inhame ou para quiabo"], entries: [], kind: "earlier withheld" },
+    ];
+    for (const modality of ["text", "audio_transcript"] as const) {
+      for (const { clauses, entries, kind } of cases) {
+        const raw = clauses.join("; ");
+        const sourceRef = "public-negative-owner-" + modality;
+        const r4 = await diagnoseFoodMaterialClarificationEvidence({ rawText: raw, sourceRef, modality,
+          ownerUserId: 7, lexiconRevision: "lex", now: new Date(occurredAtUtc) },
+        createPinnedLinguisticReader(entries, { ownerUserId: 7, revision: "lex", lexicalAtUtc: occurredAtUtc }));
+        assert(!r4.ok && "affected" in r4, kind);
+        const destination = r4.affected.find(row => row.surfaceSpan.span?.start === raw.lastIndexOf(clauses[clauses.length - 1]));
+        assert(destination, kind);
+        assert.equal(destination.pendingObservation, undefined, kind);
+        assert(r4.observations.every(row => row.materialClaims.every(claim =>
+          claim.binding.status !== "unresolved" || claim.binding.reason !== "owner_ambiguous")), kind);
+        if (kind === "S2 alias") assert(r4.observations.some(row => row.normalizationPath.some(step => step.stage === "S2")), kind);
+        if (kind === "earlier withheld") assert(r4.affected.some(row =>
+          row.surfaceSpan.span?.start === 0 && row.pendingObservation !== undefined), kind);
+      }
+    }
+    // Same utterance inventory, but owners belong to a different source:
+    // name equality across sources never authorizes either candidate.
+    const firstSource = "120 g de inhame; 80 g de quiabo";
+    const secondSource = "mais 5 g para inhame ou para quiabo";
+    const state = setup(request => ({ ...empty(), textualOccurrences: requestData(request).sources.flatMap(source =>
+      source.rawText === firstSource ? [
+        { sourceRef: source.sourceRef, span: { start: 0, end: "120 g de inhame".length } },
+        { sourceRef: source.sourceRef, span: { start: "120 g de inhame; ".length, end: firstSource.length } },
+      ] : [{ sourceRef: source.sourceRef, span: { start: 0, end: secondSource.length } }]) }));
+    state.enableProvisional();
+    state.deps.skipCommercialNutritionSearch = false;
+    const result = await state.run({ operation, occurredAtUtc, text: firstSource,
+      audio: { sourceRef: "public-foreign-owner-audio", transcript: secondSource, confidence: 0.61 } });
+    assert.equal(result.status, "quantity_clarification");
+    accepted(result);
+    const transcript = result.observations.find(row => row.rawInput === secondSource);
+    assert(transcript);
+    assert.equal(transcript.identityHints.foodName, null);
+    assert.equal(transcript.quantityHints.value, null);
+    assert.deepEqual(transcript.materialClaims, []);
+    assert.deepEqual(result.decisions, []);
+    assert.deepEqual(state.reads, []);
+    assert.equal(state.provisionalCalls, 0);
+  });
+
   it("H01: four native capability requests, owner-scoped context, original sources, no V1", async () => {
     recordConversationTurn(7, "previous-turn-guidance", null, Date.parse(occurredAtUtc) - 60_000);
     recordConversationTurn(8, "cross-owner-private-decoy", null, Date.parse(occurredAtUtc) - 60_000);
