@@ -116,7 +116,7 @@ describe("E1 revogação do alias pessoal: fronteira inativa", () => {
     expect(db.transaction).not.toHaveBeenCalled();
   });
 
-  it("faz CAS só com testemunho exato e não leva conteúdo de evidência para o recibo", async () => {
+  it.each([0, -1000])("valida o readback do CAS com testemunho exato e deslocamento de %s ms", async offset => {
     type Tx = Parameters<Parameters<Dependencies["db"]["transaction"]>[0]>[0];
     const confirmedAt = new Date(Date.now() - 60_000);
     const row = { id: 1, userId: 17, foodVariantId: 2, source: "user_confirmed" as const,
@@ -129,7 +129,7 @@ describe("E1 revogação do alias pessoal: fronteira inativa", () => {
     const confirmationHash = createHash("sha256").update(payloadJson).digest("hex");
     const input = { ...sample, aliasRevision, confirmationHash };
     const contents = [{ ...row }, { capturedAt: confirmedAt, retentionUntil: new Date(Date.now() + 60_000),
-      payloadJson, contentHash: confirmationHash }, { revokedAt: confirmedAt }];
+      payloadJson, contentHash: confirmationHash }, { revokedAt: new Date(confirmedAt.getTime() + offset) }];
     const reads = vi.fn(() => ({ from: () => ({ where: () => ({ limit: () => {
       const value = contents.shift();
       return Object.assign(Promise.resolve([value]), { for: async () => [value] });
@@ -142,7 +142,11 @@ describe("E1 revogação do alias pessoal: fronteira inativa", () => {
     const revoke = createPersonalAliasRevocation({
       db: stubDb, authenticateHolder: async () => row.userId, lockConfirmationAuthority,
     });
-    expect(await revoke(input)).toEqual({ kind: "revoked", revokedAt: confirmedAt.toISOString() });
+    if (offset === 0) {
+      await expect(revoke(input)).resolves.toEqual({ kind: "revoked", revokedAt: confirmedAt.toISOString() });
+    } else {
+      await expect(revoke(input)).rejects.toThrow("personal-alias-revocation-receipt-unavailable");
+    }
     expect(lockConfirmationAuthority.mock.calls[0][1]).toEqual({
       aliasId: row.id, userId: row.userId, variantId: row.foodVariantId, aliasRevision,
       confirmationId: input.confirmationId, confirmationHash,
@@ -465,12 +469,12 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
   }
 
   async function seed(label: string, problem?: Problem, options: {
-    holder?: number; normalizedAlias?: string; calories?: number;
+    holder?: number; normalizedAlias?: string; calories?: number; confirmedAt?: Date;
   } = {}) {
     const holder = options.holder ?? owner;
     const normalizedAlias = options.normalizedAlias ?? `alias fixture ${label}`;
     const { foodId, variantId } = await seedTarget(label, holder, options.calories ?? 100);
-    const confirmedAt = new Date(Math.floor(Date.now() / 1000 - 60) * 1000);
+    const confirmedAt = options.confirmedAt ?? new Date(Math.floor(Date.now() / 1000 - 60) * 1000);
     const [alias] = await db.insert(userFoodAliases).values({
       userId: holder, foodVariantId: variantId, alias: normalizedAlias, normalizedAlias, source: "user_confirmed", confirmedAt,
     });
@@ -683,6 +687,57 @@ describe.runIf(Boolean(databaseUrl) && !restartReader)("TiDB descartável: revog
     } finally {
       await Promise.all([warm.end(), cold.end()]);
     }
+  });
+
+  it("recusa CAS quando o relógio do TiDB precede a confirmação válida para a aplicação", async () => {
+    const [[databaseClock]] = await pool.query<RowDataPacket[]>(
+      "SELECT UNIX_TIMESTAMP(CURRENT_TIMESTAMP) AS seconds",
+    );
+    const dbMs = Number(databaseClock.seconds) * 1000;
+    expect(Number.isSafeInteger(dbMs)).toBe(true);
+    // Use the actual database clock, not a mocked SQL timestamp.
+    const confirmedAt = new Date(dbMs + 600_000);
+    const f = await seed("future-database-confirmation", undefined, { confirmedAt });
+    const before = await f.readAlias();
+    const proof = await f.readProof();
+    expect(before.confirmedAt).toEqual(confirmedAt);
+    expect(proof.capturedAt).toEqual(confirmedAt);
+    const authority = vi.fn(f.issuer);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(confirmedAt.getTime() + 60_000);
+    try {
+      expect(proof.retentionUntil!.getTime()).toBeGreaterThan(Date.now());
+      await expect(f.revoke(owner, authority)(f.input)).resolves.toEqual({ kind: "conflict" });
+      expect(authority).toHaveBeenCalledTimes(1);
+      await expect(f.revoke(owner, authority)(f.input)).resolves.toEqual({ kind: "conflict" });
+    } finally {
+      clock.mockRestore();
+    }
+    const [[afterClock]] = await pool.query<RowDataPacket[]>(
+      "SELECT UNIX_TIMESTAMP(CURRENT_TIMESTAMP) AS seconds",
+    );
+    expect(Number(afterClock.seconds) * 1000).toBeLessThan(confirmedAt.getTime());
+    expect(await f.readAlias()).toEqual(before);
+    expect(await f.readProof()).toEqual(proof);
+  });
+
+  it("nega reentrega de recibo historicamente anterior à confirmação sem alterar a linha", async () => {
+    const f = await seed("incoherent-revocation-receipt");
+    await expect(f.revoke()(f.input)).resolves.toMatchObject({ kind: "revoked" });
+    const original = await f.readAlias();
+    const proof = await f.readProof();
+    const malformedDate = new Date(original.confirmedAt!.getTime() - 1000);
+    // Model a legacy inconsistent receipt permitted by the existing schema.
+    const [changed] = await db.update(userFoodAliases).set({ revokedAt: malformedDate })
+      .where(eq(userFoodAliases.id, f.input.aliasId));
+    expect(changed.affectedRows).toBe(1);
+    const malformed = await f.readAlias();
+    expect(malformed.revokedAt).toEqual(malformedDate);
+    expect(malformed.revocationRequestHash).toEqual(original.revocationRequestHash);
+    const noNewAuthority = vi.fn(async () => null);
+    await expect(f.revoke(owner, noNewAuthority)(f.input)).resolves.toEqual(denied);
+    expect(noNewAuthority).not.toHaveBeenCalled();
+    expect(await f.readAlias()).toEqual(malformed);
+    expect(await f.readProof()).toEqual(proof);
   });
 
   it("erro SQL após o CAS desfaz status, slot e recibo juntos", async () => {
