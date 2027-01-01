@@ -681,6 +681,7 @@ export async function comprehendFoodLanguage(
   // snapshot for the new verbal numeral syntax in both splitter and reader.
   const spokenContext: SpokenMetricContext = {
     protectedTerms,
+    ...(material !== undefined ? { materialMetricPeriodGuard: true } : {}),
     hasExactWholeRole(literal) {
       const exact = selectLexicon(entries, literal, request.ownerUserId, now);
       return exact.selected !== null || exact.competing.length > 0;

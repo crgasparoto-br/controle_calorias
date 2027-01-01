@@ -4,7 +4,7 @@ import {
   type LinguisticLexiconStore, type LinguisticRequest,
 } from "./linguisticComprehension";
 import { parseFoodMaterialObservationBatch, parseFoodObservation } from "./schemas";
-import { readQuantity, splitFoodSurface, type FoodQuantitySourceSpans } from "./linguisticSurface";
+import { readQuantity, splitFoodSurface, type FoodQuantitySourceSpans, type MaterialSegmentSyntax } from "./linguisticSurface";
 
 import { compareC1bR3 } from "./corpus/semanticConservation1341.r3.test.support";
 import type { C1bCase } from "./corpus/semanticConservation1341.test.fixture";
@@ -513,6 +513,206 @@ describe("decimal verbal usa o mesmo leitor canônico sem inventar contagem (#13
         expect(row.quantityHints).toMatchObject({ value: null, unit: null });
         expect(row.evidence.some(e => e.field === "quantity.value")).toBe(false);
       }
+    },
+  );
+});
+
+
+describe("períodos múltiplos com medidas escritas concorrentes no material inativo (#1341)", () => {
+  const literalClauses = [
+    "12 g de Kiwi. 25 g de Melão. 40 g de Pera",
+    "12,5 g de Kiwi. 25 g de Melão. 40 g de Pera.",
+    "12 g de Kiwi. 25 g de Melão. 40 g de Pera. 15 g de Uva",
+  ];
+  const materialContext = { protectedTerms: [], materialMetricPeriodGuard: true } as const;
+
+  it.each(literalClauses)("limita o conflito de %s à projeção material", raw => {
+    const historical = readQuantity(raw);
+    expect(historical.value).not.toBeNull();
+    expect(historical.name).not.toBe(raw);
+    const slots: FoodQuantitySourceSpans = {};
+    expect(readQuantity(raw, [], false, slots, materialContext)).toMatchObject({
+      value: null, unit: null, name: raw, uncertain: true,
+    });
+    expect(slots).toEqual({ materialMetricPeriodConflict: true });
+    expect(splitFoodSurface(raw)).toEqual([{ text: raw, start: 0, end: raw.length }]);
+  });
+
+  it.each([
+    { raw: "125 g de Dr. Oetker", value: 125, name: "Dr. Oetker" },
+    { raw: "12,5 g de Kiwi", value: 12.5, name: "Kiwi" },
+    { raw: "12 g de Kiwi. 25 g de Melão", value: null, name: "12 g de Kiwi. 25 g de Melão" },
+    { raw: "2 vírgula cinco g de Kiwi. 25 g de Melão. 40 g de Pera", value: null,
+      name: "2 vírgula cinco g de Kiwi. 25 g de Melão. 40 g de Pera" },
+  ])("não amplia a gramática nem altera a leitura anterior de $raw", ({ raw, value, name }) => {
+    expect(readQuantity(raw)).toMatchObject({ value, name });
+    expect(readQuantity(raw, [], false, {}, materialContext)).toEqual(readQuantity(raw));
+  });
+
+  it.each([
+    "12 g de Kiwi. 25 g de Melão cozido. 40 g de Pera",
+    "12 g de Kiwi. 25 g de Melão. Pera",
+  ])("não atribui à nova guarda uma prova nominal ou de cláusula incompleta: %s", raw => {
+    // Acknowledged unchanged grammar outside this correction, not semantic approval.
+    expect(readQuantity(raw, [], false, {}, materialContext)).toEqual(readQuantity(raw));
+  });
+
+  it.each(["text", "audio_transcript"] as const)(
+    "preserva o escopo em R3/R4 %s sem publicar a primeira quantidade para o nome fundido", async modality => {
+      for (const clause of literalClauses) {
+        // Semicolon is an already supported hard boundary. Neither this
+        // positive sibling nor its raw anchor may inherit the held scope.
+        const sibling = "15 g de Uva";
+        const raw = clause + "; " + sibling;
+        const request = input(raw, modality);
+        const ordinary = await comprehendFoodLanguage(request, lexicon);
+        expect(ordinary).toHaveLength(2);
+        expect(ordinary[0].quantityHints.value).toBe(readQuantity(clause).value);
+        const r3 = await comprehendFoodMaterialLanguage(request, lexicon);
+        const r4 = await diagnoseFoodMaterialClarificationEvidence(request, lexicon);
+        for (const result of [r3, r4]) {
+          expect(result.ok).toBe(true);
+          if (!result.ok) throw new Error("Expected retained material scope");
+          expect(result.observations).toHaveLength(2);
+          const [held, independent] = result.observations;
+          expect(held.rawInput).toBe(raw);
+          expect(held.surfaceSpan.span).toEqual(range(0, clause));
+          expect(held.unresolvedReason).toBe("unknown_surface");
+          expect(held.quantityHints).toMatchObject({ value: null, unit: null });
+          expect(held.evidence.some(evidence => evidence.field === "quantity.value")).toBe(false);
+          expect(held.materialClaims).toEqual([]);
+          const begin = clause.length + 2;
+          expect(independent.rawInput).toBe(raw);
+          expect(independent.surfaceSpan.span).toEqual(range(begin, sibling));
+          expect(independent.quantityHints).toMatchObject({ value: 15, unit: "g" });
+          expect(independent.evidence.filter(evidence => evidence.field === "quantity.value")).toEqual([
+            expect.objectContaining({ value: 15, unit: "g",
+              anchor: expect.objectContaining({ sourceRef: request.sourceRef, span: range(begin, "15 g") }) }),
+          ]);
+          expect(independent.evidence.find(evidence => evidence.field === "identity.foodName")?.anchor.span)
+            .toEqual(range(begin + sibling.indexOf("Uva"), "Uva"));
+          expect(independent.materialClaims).toEqual([]);
+        }
+      }
+    },
+  );
+
+  it.each([", ", " e "])("não converte uma medida órfã depois de %s em novo dono", gap => {
+    const prefix = literalClauses[0];
+    const bare = "5 g";
+    const sibling = "15 g de Uva";
+    const raw = prefix + gap + bare + "; " + sibling;
+    // Same wider context object carried by the real comprehension caller.
+    // Only its historical fields may reach the route predicates.
+    const callerContext = { protectedTerms: [], materialMetricPeriodGuard: true as const,
+      boundarySurface: (surface: string) => surface };
+    for (const context of [undefined, callerContext]) {
+      const syntax: MaterialSegmentSyntax[] = [];
+      expect(splitFoodSurface(raw, [], [], syntax, undefined, false, context).map(part => part.text))
+        .toEqual([prefix, bare, sibling]);
+      const scope = range(0, prefix + gap + bare);
+      expect(syntax.map(item => item.withheldScope)).toEqual([scope, scope, undefined]);
+      const hard: MaterialSegmentSyntax[] = [];
+      splitFoodSurface(prefix + "; " + bare, [], [], hard, undefined, false, context);
+      expect(hard.every(item => item.withheldScope === undefined)).toBe(true);
+    }
+  });
+
+  it.each(["text", "audio_transcript"] as const)(
+    "mantém somente pendência quando a medida órfã termina o turno %s", async modality => {
+      const raw = literalClauses[0] + ", 5 g";
+      const request = input(raw, modality);
+      for (const result of [await comprehendFoodMaterialLanguage(request, lexicon),
+        await diagnoseFoodMaterialClarificationEvidence(request, lexicon)]) {
+        expect(result.ok).toBe(false);
+        if (result.ok || !("affected" in result)) throw new Error("Expected withheld material scope");
+        expect(result.reason).toBe("unproven-material");
+        expect(result.observations).toEqual([]);
+        expect(result.affected).toHaveLength(1);
+        expect(result.affected[0].surfaceSpan).toMatchObject({ sourceRef: request.sourceRef,
+          region: null, span: range(0, raw) });
+        expect(result.affected[0]).not.toHaveProperty("pendingObservation");
+      }
+    },
+  );
+
+  it.each(["text", "audio_transcript"] as const)(
+    "preserva o escopo afetado e irmão explícito sem dono sintético em R3/R4 %s", async modality => {
+      for (const [framing, gap] of [["", ", "], ["", " e "], ["Comi ", " e "]]) {
+        const prefix = framing + literalClauses[0];
+        const held = prefix + gap + "10 g";
+        const sibling = "15 g de Uva";
+        const raw = held + "; " + sibling;
+        const request = input(raw, modality);
+        const r3 = await comprehendFoodMaterialLanguage(request, lexicon);
+        const r4 = await diagnoseFoodMaterialClarificationEvidence(request, lexicon);
+        for (const result of [r3, r4]) {
+          expect(result.ok).toBe(false);
+          if (result.ok || !("affected" in result)) throw new Error("Expected withheld material scope");
+          expect(result.reason).toBe("unproven-material");
+          expect(result.affected).toHaveLength(1);
+          expect(result.affected[0].surfaceSpan).toMatchObject({ sourceRef: request.sourceRef,
+            region: null, span: range(0, held) });
+          expect(result.affected[0]).not.toHaveProperty("pendingObservation");
+          expect(result.observations).toHaveLength(1);
+          const [independent] = result.observations;
+          expect(independent.rawInput).toBe(raw);
+          expect(independent.surfaceSpan.span).toEqual(range(held.length + 2, sibling));
+          expect(independent.quantityHints).toMatchObject({ value: 15, unit: "g" });
+          expect(independent.evidence.filter(e => e.field === "quantity.value")).toEqual([
+            expect.objectContaining({ value: 15, unit: "g", anchor: expect.objectContaining({
+              sourceRef: request.sourceRef, span: range(held.length + 2, "15 g"),
+            }) }),
+          ]);
+          expect(independent.materialClaims).toEqual([]);
+        }
+      }
+    },
+  );
+
+  it.each(["text", "audio_transcript"] as const)(
+    "mantém o enquadramento existente sem criar observação do destino %s", async modality => {
+      const clause = literalClauses[0];
+      const raw = clause + ", no jantar";
+      expect(splitFoodSurface(raw)).toEqual([{ text: raw, start: 0, end: raw.length }]);
+      const syntax: MaterialSegmentSyntax[] = [];
+      const callerContext = { protectedTerms: [], materialMetricPeriodGuard: true as const,
+        boundarySurface: (surface: string) => surface };
+      expect(splitFoodSurface(raw, [], [], syntax, undefined, false, callerContext))
+        .toEqual([{ text: raw, start: 0, end: raw.length }]);
+      const request = input(raw, modality);
+      for (const result of [await comprehendFoodMaterialLanguage(request, lexicon),
+        await diagnoseFoodMaterialClarificationEvidence(request, lexicon)]) {
+        if (!result.ok) throw new Error("Expected retained scope without meal framing");
+        expect(result.observations).toHaveLength(1);
+        const [row] = result.observations;
+        expect(row.rawInput).toBe(raw);
+        expect(row.surfaceSpan.span).toEqual(range(0, clause));
+        expect(row.quantityHints).toMatchObject({ value: null, unit: null });
+        expect(row.evidence.some(e => e.field === "quantity.value")).toBe(false);
+      }
+    },
+  );
+
+  it.each(["text", "audio_transcript"] as const)(
+    "não usa a guarda para reescrever a superfície protegida S2 %s", async modality => {
+      const raw = literalClauses[0];
+      const protectedLexicon: LinguisticLexiconStore = { load: async () => [{
+        id: 91235, term: raw, normalizedTerm: raw.toLowerCase(), kind: "protected_token",
+        targetType: "none", targetRef: null, locale: "pt-BR", scope: "global",
+        userId: null, source: null, status: "verified", confidence: 1,
+        requiresClarification: false, current: true, validFrom: null, validTo: null,
+      }] };
+      const result = await diagnoseFoodMaterialClarificationEvidence(input(raw, modality), protectedLexicon);
+      expect(result.ok).toBe(true);
+      if (!result.ok) throw new Error("Expected protected scope");
+      expect(result.observations).toHaveLength(1);
+      const [row] = result.observations;
+      expect(row.rawInput).toBe(raw);
+      expect(row.surfaceSpan.span).toEqual(range(0, raw));
+      expect(row.normalizationPath.some(step => step.stage === "S2" && step.lexiconEntryId === 91235)).toBe(true);
+      expect(row.quantityHints).toMatchObject({ value: null, unit: null });
+      expect(row.evidence.some(evidence => evidence.field === "quantity.value")).toBe(false);
     },
   );
 });
