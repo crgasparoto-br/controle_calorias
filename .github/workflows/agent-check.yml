@@ -466,3 +466,101 @@ jobs:
             echo "PR policy: FAST uses pnpm check + Vitest related + affected build/docs; STANDARD uses pnpm check + pnpm test equivalent once + architecture + build; CRITICAL and pushes use the complete gate."
             echo "Vercel preview/deploy checks are complementary and do not replace this gate."
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Food review Chrome — isolated runner capability probe (diagnostic only)
+        if: >-
+          success() &&
+          github.event_name == 'pull_request' &&
+          github.event.action == 'opened' &&
+          github.run_attempt == 1 &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.head_ref == 'test/1310-isolation-capability-probe' &&
+          github.base_ref == 'develop' &&
+          needs.classify.outputs.risk_profile == 'critical'
+        timeout-minutes: 1
+        shell: bash
+        run: |
+          set -euo pipefail
+          report() {
+            printf 'review-console-isolation outcome=%s scope=linux-primitives-only stage=%s\n' "$1" "$2"
+            if [[ "$1" == ISOLATION_NOT_DEMONSTRATED ]]; then
+              printf '::warning title=Review console isolation not demonstrated::Diagnostic only; no browser or fixture was run.\n'
+            fi
+          }
+          if [[ $(id -u) == 0 || $(git rev-parse HEAD) != "$VERIFICATION_HEAD_SHA" ]]; then
+            report ISOLATION_NOT_DEMONSTRATED checkout-or-identity
+            exit 0
+          fi
+          for tool in unshare ip mount umount findmnt timeout; do
+            if ! command -v "$tool" >/dev/null; then
+              report ISOLATION_NOT_DEMONSTRATED host-tool
+              exit 0
+            fi
+          done
+          umask 077
+          if ! scratch=$(mktemp -d /tmp/cal-1310-preflight.XXXXXXXX); then
+            report ISOLATION_NOT_DEMONSTRATED temporary-directory
+            exit 0
+          fi
+          trap 'rm -rf -- "$scratch"' EXIT
+          if ! mkdir -- "$scratch"/{home,mnt} || ! net=$(readlink /proc/self/ns/net) ||
+             ! mnt=$(readlink /proc/self/ns/mnt) || ! pid=$(readlink /proc/self/ns/pid) || ! cd "$scratch"; then
+            report ISOLATION_NOT_DEMONSTRATED host-setup
+            exit 0
+          fi
+          if [[ ! $net =~ ^net:\[[1-9][0-9]*\]$ || ! $mnt =~ ^mnt:\[[1-9][0-9]*\]$ || ! $pid =~ ^pid:\[[1-9][0-9]*\]$ ]]; then
+            report ISOLATION_NOT_DEMONSTRATED host-namespace-format
+            exit 0
+          fi
+          uid=$(id -u)
+          if ! result=$(
+            timeout --kill-after=2s 12s env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+              HOME="$scratch/home" LANG=C.UTF-8 \
+              unshare --user --map-root-user --net --mount --propagation private \
+                --pid --fork --kill-child --mount-proc \
+                bash --noprofile --norc -s -- "$scratch" "$uid" "$net" "$mnt" "$pid" 2>/dev/null <<'PROBE'
+          set -euo pipefail
+          fail() { printf '%s\n' "$1"; exit 1; }
+          scratch=$1 uid=$2 old_net=$3 old_mnt=$4 old_pid=$5
+          # UID 0 is only inside this new namespace; the invoking UID must be nonzero.
+          read -r inside outside count < /proc/self/uid_map
+          [[ $inside == 0 && $outside == "$uid" && $outside != 0 && $count == 1 ]] || fail user-map
+          new_pid=$(readlink /proc/self/ns/pid) || fail pid-namespace
+          [[ $$ == 1 && $old_pid =~ ^pid:\[[1-9][0-9]*\]$ && $new_pid =~ ^pid:\[[1-9][0-9]*\]$ && $new_pid != "$old_pid" ]] || fail pid-namespace
+          new_net=$(readlink /proc/self/ns/net) || fail net-namespace
+          [[ $old_net =~ ^net:\[[1-9][0-9]*\]$ && $new_net =~ ^net:\[[1-9][0-9]*\]$ && $new_net != "$old_net" ]] || fail net-namespace
+          new_mnt=$(readlink /proc/self/ns/mnt) || fail mount-namespace
+          [[ $old_mnt =~ ^mnt:\[[1-9][0-9]*\]$ && $new_mnt =~ ^mnt:\[[1-9][0-9]*\]$ && $new_mnt != "$old_mnt" ]] || fail mount-namespace
+          while IFS= read -r name; do
+            case "$name" in PATH|HOME|LANG|PWD|SHLVL|_) ;; *) fail env-allowlist ;; esac
+          done < <(compgen -e)
+          [[ "$HOME" == "$scratch/home" ]] || fail clean-home
+          first=$(find "$HOME" -mindepth 1 -print -quit) || fail clean-home
+          [[ -z "$first" ]] || fail clean-home
+          ip link set dev lo up || fail loopback
+          links=$(ip -o link show) || fail network-devices
+          [[ $(awk -F": " '{print $2}' <<< "$links") == lo ]] || fail network-devices
+          v4=$(ip -4 route show table main) || fail external-route
+          v6=$(ip -6 route show table main) || fail external-route
+          [[ -z "$v4" && -z "$v6" ]] || fail external-route
+          mount -t tmpfs -o size=64k,mode=0700,nosuid,nodev,noexec tmpfs "$scratch/mnt" || fail private-mount
+          [[ $(findmnt -n -o FSTYPE --mountpoint "$scratch/mnt") == tmpfs ]] || fail mount-readback
+          printf own-marker > "$scratch/mnt/marker"
+          [[ $(cat "$scratch/mnt/marker") == own-marker ]] || fail mount-marker
+          umount "$scratch/mnt" || fail unmount
+          [[ ! -e "$scratch/mnt/marker" ]] || fail mount-leak
+          printf '%s\n' primitives
+          PROBE
+          ); then
+            case "$result" in
+              user-map|pid-namespace|net-namespace|mount-namespace|env-allowlist|clean-home|loopback|network-devices|external-route|private-mount|mount-readback|mount-marker|unmount|mount-leak) stage=$result ;;
+              *) stage=namespace-start-or-timeout ;;
+            esac
+            report ISOLATION_NOT_DEMONSTRATED "$stage"
+            exit 0
+          fi
+          if [[ "$result" != primitives || -e "$scratch/mnt/marker" ]]; then
+            report ISOLATION_NOT_DEMONSTRATED unexpected-result
+            exit 0
+          fi
+          report CAPABILITY_PROVEN primitives
