@@ -6,9 +6,9 @@
 import { z } from "zod";
 import { DEFAULT_FOOD_LOCALE, FOOD_CONTRACT_LIMITS, FOOD_INPUT_TYPES, FOOD_MATERIAL_CLARIFICATION_OBSERVATION_SCHEMA_VERSION, FOOD_MATERIAL_OBSERVATION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION } from "./contracts";
 import { foodQualifierSchema } from "./schemaShared";
-import { foldFoodSurface, readQuantity, recognizedUnit, splitFoodSurface, trimSpan, readTerminalMetricSlots, readNeutralTerminalMetricSlots, readTerminalUnboundMetricSlots, isCompleteHardSemicolonPartition } from "./linguisticSurface";
+import { foldFoodSurface, readQuantity, recognizedUnit, splitFoodSurface, trimSpan, readTerminalMetricSlots, readNeutralTerminalMetricSlots, readTerminalUnboundMetricSlots, isCompleteHardSemicolonPartition, TERMINAL_CONSTITUENT_METRIC } from "./linguisticSurface";
 import type { ExplicitIngredientAffirmation, ExplicitIngredientMeasure, ExplicitIngredientNegation, PendingIncrementCue, PendingIncrementMode, FoodQuantitySourceSpans, GovernedUnitAlias, MaterialSegmentSyntax, Segment, Span, SpokenMetricContext } from "./linguisticSurface";
-export { foldFoodSurface, splitFoodSurface } from "./linguisticSurface";
+export { foldFoodSurface, splitFoodSurface, TERMINAL_CONSTITUENT_METRIC } from "./linguisticSurface";
 import {
   parseFoodMaterialClarificationObservationBatch, parseFoodMaterialObservationBatch, parseFoodObservation,
   type FoodClarificationEvidence, type FoodMaterialClarificationObservation, type FoodMaterialObservation, type FoodObservation,
@@ -720,6 +720,9 @@ export async function comprehendFoodLanguage(
         hasCrossClauseLexicalRole(request.rawText, parsedParts, entries, request.ownerUserId, now)) return [];
     material.terminalClauseBatch.scopes = parsedParts.map(({ start, end }) => ({ start, end }));
   }
+  const constituentProfile = material?.pendingIncrementMode?.terminalConstituentMetric === TERMINAL_CONSTITUENT_METRIC;
+  const crossClauseConflict = constituentProfile &&
+    hasCrossClauseLexicalRole(request.rawText, parsedParts, entries, request.ownerUserId, now);
   const results: FoodObservation[] = [];
   for (let i = 0; i < parsedParts.length; i++) {
     const part = parsedParts[i];
@@ -877,7 +880,7 @@ export async function comprehendFoodLanguage(
     // The selected LCL diagnostic retains an exact physical occurrence in
     // an independently hard-bounded clause, without guessing a nominal.
     // The existing material splitter and pinned lexicon still own conflicts.
-    if (material?.terminalUnbound && segmentSyntax &&
+    if (material?.terminalUnbound && !constituentProfile && segmentSyntax &&
         !segmentSyntax.materialOperator && !segmentSyntax.continuation &&
         !segmentSyntax.withheldScope && !segmentSyntax.possibleLateVetoScope &&
         !segmentSyntax.measure && !segmentSyntax.negation && !segmentSyntax.affirmation &&
@@ -908,6 +911,40 @@ export async function comprehendFoodLanguage(
               material.facts.set(observation.observationId, null);
               material.terminalUnbound.set(observation.observationId, descriptor);
             }
+          }
+        }
+      }
+    }
+    // P4 spends only the existing terminal occurrence descriptor, never a
+    // constituent claim or an inferred whole-food amount. The source parser
+    // repeats the original full structural proof with the same selector.
+    if (constituentProfile && material?.terminalUnbound && !crossClauseConflict &&
+        segmentSyntax?.terminalConstituentMeasure && !segmentSyntax.withheldScope &&
+        !segmentSyntax.possibleLateVetoScope && !exactChoice.selected &&
+        !exactChoice.competing.length && !observation.alternatives.length &&
+        observation.quantityHints.value === null && observation.quantityHints.unit === null &&
+        observation.identityHints.qualifiers.length === 0) {
+      const food = foodOnlySpan(request.rawText, part);
+      const { owner, constituent, measure, unitLiteral } = segmentSyntax.terminalConstituentMeasure;
+      if (food.start === part.start && food.end === part.end &&
+          detectQualifiers(owner.text).length === 0 && detectQualifiers(constituent.text).length === 0) {
+        const slots = new Set([owner.text, constituent.text, food.text, measure.text, measure.unit, unitLiteral,
+          request.rawText.slice(part.start, measure.end), request.rawText.slice(part.start, measure.start),
+          request.rawText.slice(owner.end, measure.start), request.rawText.slice(owner.end, part.end),
+          request.rawText.slice(constituent.start, measure.end), request.rawText.slice(constituent.start, part.end)]
+          .map(value => foldFoodSurface(value)));
+        const conflict = entries.some(entry =>
+          slots.has(foldFoodSurface(entry.normalizedTerm)) || slots.has(foldFoodSurface(entry.term)));
+        if (!conflict) {
+          const descriptor = parseTerminalUnboundMeasure({
+            profile: "terminal_unbound_metric_v1", writtenNominal: null,
+            binding: { status: "unresolved", reason: "owner_unknown" },
+            measure: { literal: measure.text, value: measure.value, unit: measure.unit,
+              anchor: anchor(request.sourceRef, { start: measure.start, end: measure.end }) },
+          }, request.rawText, observation.surfaceSpan, TERMINAL_CONSTITUENT_METRIC);
+          if (descriptor) {
+            material.facts.set(observation.observationId, null);
+            material.terminalUnbound.set(observation.observationId, descriptor);
           }
         }
       }
@@ -1184,7 +1221,7 @@ export function diagnoseFoodMaterialClarificationEvidence(
 export function diagnoseFoodMaterialClarificationEvidence(
   request: LinguisticRequest, lexicon: LinguisticLexiconStore,
   governedTerminalMetricText: undefined, boundUnmeasuredAffirmation: undefined,
-  terminalProfile: typeof TERMINAL_UNBOUND_METRIC | typeof TERMINAL_METRIC_CLAUSE_BATCH,
+  terminalProfile: typeof TERMINAL_UNBOUND_METRIC | typeof TERMINAL_METRIC_CLAUSE_BATCH | typeof TERMINAL_CONSTITUENT_METRIC,
 ): Promise<TerminalUnboundLanguageResult>;
 export function diagnoseFoodMaterialClarificationEvidence(
   request: LinguisticRequest, lexicon: LinguisticLexiconStore,
@@ -1195,11 +1232,12 @@ export async function diagnoseFoodMaterialClarificationEvidence(
   request: LinguisticRequest, lexicon: LinguisticLexiconStore,
   governedTerminalMetricText?: GovernedTerminalMetricSelector,
   boundUnmeasuredAffirmation?: typeof BOUND_UNMEASURED_AFFIRMATION,
-  terminalProfile?: typeof NEUTRAL_LITERAL_METRIC_TEXT | typeof TERMINAL_UNBOUND_METRIC | typeof TERMINAL_METRIC_CLAUSE_BATCH,
+  terminalProfile?: typeof NEUTRAL_LITERAL_METRIC_TEXT | typeof TERMINAL_UNBOUND_METRIC | typeof TERMINAL_METRIC_CLAUSE_BATCH | typeof TERMINAL_CONSTITUENT_METRIC,
 ): Promise<FoodMaterialClarificationLanguageResult | NeutralFoodMaterialClarificationLanguageResult | TerminalUnboundLanguageResult> {
   if (!(request.now instanceof Date) || !Number.isFinite(request.now.getTime()) ||
       terminalProfile !== undefined && (terminalProfile !== NEUTRAL_LITERAL_METRIC_TEXT &&
-        terminalProfile !== TERMINAL_UNBOUND_METRIC && terminalProfile !== TERMINAL_METRIC_CLAUSE_BATCH ||
+        terminalProfile !== TERMINAL_UNBOUND_METRIC && terminalProfile !== TERMINAL_METRIC_CLAUSE_BATCH &&
+        terminalProfile !== TERMINAL_CONSTITUENT_METRIC ||
         governedTerminalMetricText !== undefined || boundUnmeasuredAffirmation !== undefined)) {
     return { ok: false, reason: "unsupported-input" };
   }
@@ -1215,13 +1253,14 @@ export async function diagnoseFoodMaterialClarificationEvidence(
   const neutralLiteralMetricText = terminalProfile === NEUTRAL_LITERAL_METRIC_TEXT ? terminalProfile : undefined;
   const neutralWritten = neutralLiteralMetricText
     ? new Map<string, NeutralWrittenAffectedMeasure>() : undefined;
-  const terminalUnbound = terminalProfile === TERMINAL_UNBOUND_METRIC || terminalClauseBatch
+  const terminalUnbound = terminalProfile === TERMINAL_UNBOUND_METRIC || terminalClauseBatch || terminalProfile === TERMINAL_CONSTITUENT_METRIC
     ? new Map<string, TerminalUnboundMeasure>() : undefined;
   const result = await collectFoodMaterialLanguage(snapshot, lexicon, {
     pending, written, affectedWritten, governedTerminalMetricText, governedTerminalV2Matches,
     neutralLiteralMetricText, neutralWritten, terminalUnbound, terminalClauseBatch,
     proveUnmeasuredAffirmation: boundUnmeasuredAffirmation === BOUND_UNMEASURED_AFFIRMATION ? true : undefined,
-    pendingIncrementMode: { allowUnquantified: true, retainWrittenMeasure: true, allowExplicitOwnerAlternatives: true },
+    pendingIncrementMode: { allowUnquantified: true, retainWrittenMeasure: true, allowExplicitOwnerAlternatives: true,
+      ...(terminalProfile === TERMINAL_CONSTITUENT_METRIC ? { terminalConstituentMetric: TERMINAL_CONSTITUENT_METRIC } as const : {}) },
   });
   if (terminalClauseBatch) {
     if (!("observations" in result) || terminalClauseBatch.scopes.length < 2 ||

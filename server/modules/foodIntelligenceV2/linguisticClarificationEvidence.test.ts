@@ -5,6 +5,7 @@ import {
   diagnoseNeutralLiteralMeasure,
   NEUTRAL_LITERAL_METRIC_TEXT,
   TERMINAL_UNBOUND_METRIC,
+  TERMINAL_CONSTITUENT_METRIC,
   TERMINAL_METRIC_CLAUSE_BATCH,
   GOVERNED_TERMINAL_METRIC_TEXT_V2,
   diagnoseFoodMaterialUnquantifiedIncrements,
@@ -592,5 +593,136 @@ describe("complete hard clauses in the inactive R4 terminal diagnostic", () => {
     expect(result.affected).toHaveLength(2);
     expect(result.affected[0].terminalUnboundMeasure).toBeUndefined();
     expect(result.affected[1].terminalUnboundMeasure?.measure).toMatchObject({ literal: "5 g", value: 5, unit: "g" });
+  });
+});
+
+describe("postposed physical constituent occurrence, affected-only P4 diagnostic", () => {
+  const select = (raw: string, modality: LinguisticRequest["modality"], entries: GovernedLexiconEntry[] = []) =>
+    diagnoseFoodMaterialClarificationEvidence({ ...request(raw), modality }, lexicon(entries),
+      undefined, undefined, TERMINAL_CONSTITUENT_METRIC);
+
+  it.each([
+    ["Nabo com alho 12 g; Pera com mel 3 g", [[0, 18, 14, 18, "12 g", 12], [20, 36, 33, 36, "3 g", 3]]],
+    ["Pera com mel três g; Nabo com alho 12,5 g.", [[0, 19, 13, 19, "três g", 3], [21, 42, 35, 41, "12,5 g", 12.5]]],
+    ["Nabo com alho 12 g; Pera com alho 12 g", [[0, 18, 14, 18, "12 g", 12], [20, 38, 34, 38, "12 g", 12]]],
+  ] as const)("retains only the exact distinct physical occurrences: %s", async (raw, expected) => {
+    for (const modality of ["text", "audio_transcript"] as const) {
+      const result = await select(raw, modality);
+      if (result.ok || result.reason !== "unproven-material") throw Error("expected affected-only P4");
+      expect(result.observations).toEqual([]);
+      expect(result.affected).toHaveLength(expected.length);
+      expect(new Set(result.affected.map(row => row.observationId)).size).toBe(expected.length);
+      for (const [index, [scopeStart, scopeEnd, start, end, literal, value]] of expected.entries()) {
+        const row = result.affected[index];
+        expect(row.surfaceSpan.span).toEqual({ start: scopeStart, end: scopeEnd });
+        const descriptor = { profile: "terminal_unbound_metric_v1", writtenNominal: null,
+          binding: { status: "unresolved", reason: "owner_unknown" },
+          measure: { literal, value, unit: "g", anchor: { sourceRef: request(raw).sourceRef,
+            region: null, span: { start, end } } } };
+        expect(row).toEqual({ observationId: row.observationId, surfaceSpan: row.surfaceSpan,
+          terminalUnboundMeasure: descriptor });
+        expect(raw.slice(start, end)).toBe(literal);
+        expect(parseTerminalUnboundMeasure(descriptor, raw, row.surfaceSpan, TERMINAL_CONSTITUENT_METRIC))
+          .toEqual(descriptor);
+        expect(parseTerminalUnboundMeasure(descriptor, raw, row.surfaceSpan)).toBeNull();
+        expect(parseNeutralWrittenAffectedMeasure(descriptor, raw, row.surfaceSpan)).toBeNull();
+        expect(parseWrittenAffectedMeasure(descriptor, raw, row.surfaceSpan)).toBeNull();
+        expect(parseTerminalUnboundMeasure(descriptor, raw, result.affected[1 - index].surfaceSpan,
+          TERMINAL_CONSTITUENT_METRIC)).toBeNull();
+        for (const forged of [{ ...descriptor, writtenNominal: { literal: "alho", anchor: descriptor.measure.anchor } },
+          { ...descriptor, binding: { status: "bound", ownerObservationId: row.observationId } },
+          { ...descriptor, measure: { ...descriptor.measure, value: value + 1 } },
+          { ...descriptor, measure: { ...descriptor.measure, unit: "ml" } },
+          { ...descriptor, measure: { ...descriptor.measure, anchor: { ...descriptor.measure.anchor, sourceRef: "foreign" } } },
+          { ...descriptor, measure: { ...descriptor.measure, anchor: { ...descriptor.measure.anchor, span: { start: start - 1, end } } } }])
+          expect(parseTerminalUnboundMeasure(forged, raw, row.surfaceSpan, TERMINAL_CONSTITUENT_METRIC)).toBeNull();
+      }
+      const old = await diagnoseFoodMaterialClarificationEvidence({ ...request(raw), modality }, lexicon(),
+        undefined, undefined, TERMINAL_UNBOUND_METRIC);
+      expect(JSON.stringify(old)).not.toContain("terminalUnboundMeasure");
+    }
+  });
+
+  it("preserves prior measured constituent and unrelated UTF-16 source without spending a new amount", async () => {
+    for (const modality of ["text", "audio_transcript"] as const) {
+      const raw = "🍊; Nabo com 12 g de alho; Pera com mel 3 g";
+      const old = await diagnoseFoodMaterialClarificationEvidence({ ...request(raw), modality }, lexicon());
+      const result = await select(raw, modality);
+      if (result.ok || result.reason !== "unproven-material" || !("observations" in old))
+        throw Error("expected existing material and P4 affected");
+      expect(result.observations).toEqual(old.observations);
+      const measured = result.observations.find(row => row.materialClaims.length === 1)!;
+      expect(measured.materialClaims[0]).toMatchObject({ kind: "ingredient",
+        ingredient: { name: "alho" }, amount: { value: 12, unit: "g" },
+        binding: { status: "bound", ownerObservationId: measured.observationId } });
+      const held = result.affected.find(row => row.terminalUnboundMeasure)!;
+      expect(held.surfaceSpan.span).toEqual({ start: 27, end: 43 });
+      expect(held.terminalUnboundMeasure?.measure).toEqual({ literal: "3 g", value: 3, unit: "g",
+        anchor: { sourceRef: request(raw).sourceRef, region: null, span: { start: 40, end: 43 } } });
+    }
+  });
+
+  it.each([
+    "Nabo sem alho 12 g", "Nabo com alho 12 g, Pera com mel 3 g",
+    "Nabo com alho 12 g e Pera com mel 3 g", "Nabo com alho 12 g. Pera com mel 3 g",
+    "Nabo com alho 12 g\nPera com mel 3 g", "Nabo com alho e mel 12 g",
+    "Nabo com alho 12 g 5 ml", "Nabo com alho 12 colher", "Nabo com alho 1/3 g",
+    "Nabo com mais alho 12 g", "Nabo ou Pera com alho 12 g", "(Nabo com alho 12 g)",
+  ])("does not manufacture a physical occurrence from %s", async raw => {
+    for (const modality of ["text", "audio_transcript"] as const)
+      expect(JSON.stringify(await select(raw, modality))).not.toContain("terminalUnboundMeasure");
+  });
+
+  it("does not spend a later independent increment as another constituent", async () => {
+    const raw = "Nabo com alho 12 g; mais mel 3 g";
+    for (const modality of ["text", "audio_transcript"] as const) {
+      const original = await diagnoseFoodMaterialClarificationEvidence({ ...request(raw), modality }, lexicon());
+      const result = await select(raw, modality);
+      if (original.ok || original.reason !== "unproven-material" ||
+          result.ok || result.reason !== "unproven-material") throw Error("expected explicit pending");
+      expect(result.observations).toEqual(original.observations);
+      expect(result.affected).toHaveLength(2);
+      expect(result.affected[0].terminalUnboundMeasure?.measure).toMatchObject({ literal: "12 g", value: 12, unit: "g" });
+      expect(result.affected[1]).toEqual(original.affected[1]);
+    }
+  });
+
+  it.each(["alias_surface", "protected_token"] as const)(
+    "vetoes a P4 literal when an applicable %s spans hard clauses", async kind => {
+      const raw = "Nabo com alho 12 g; Pera com mel 3 g";
+      const baseline = await select(raw, "text");
+      if (baseline.ok || baseline.reason !== "unproven-material") throw Error("expected affected-only P4");
+      expect(baseline.affected.map(row => row.terminalUnboundMeasure?.measure.value)).toEqual([12, 3]);
+      const spanning: GovernedLexiconEntry = {
+        id: 99, term: raw, normalizedTerm: raw.toLowerCase(), kind,
+        targetType: "food_variant", targetRef: "fixture:variant", locale: "pt-BR",
+        scope: "global", userId: null, source: "imported", status: "verified",
+        confidence: 1, requiresClarification: false, current: true, validFrom: null, validTo: null,
+      };
+      const result = await select(raw, "text", [spanning]);
+      expect(JSON.stringify(result)).not.toContain("terminalUnboundMeasure");
+    });
+
+  it("withholds an exact lexical conflict rather than inferring a constituent", async () => {
+    const entry: GovernedLexiconEntry = {
+      id: 99, term: "alho", normalizedTerm: "alho", kind: "alias_surface", targetType: "food_variant",
+      targetRef: "fixture:variant", locale: "pt-BR", scope: "global", userId: null, source: "imported",
+      status: "verified", confidence: 1, requiresClarification: false, current: true, validFrom: null, validTo: null,
+    };
+    for (const candidate of [entry, { ...entry, current: false },
+      { ...entry, status: "revoked" as const },
+      { ...entry, validTo: new Date("2026-11-26T00:00:00Z") },
+      { ...entry, scope: "user" as const, userId: 8, source: "user_confirmed" as const, status: "active" as const },
+      { ...entry, term: "alho 12 g", normalizedTerm: "alho 12 g" },
+      { ...entry, term: "Nabo com alho", normalizedTerm: "nabo com alho", kind: "protected_token" as const }]) {
+      const result = await select("Nabo com alho 12 g", "text", [candidate]);
+      expect(JSON.stringify(result)).not.toContain("terminalUnboundMeasure");
+    }
+    const raw = "Nabo 12 g";
+    const p1 = await diagnoseFoodMaterialClarificationEvidence(request(raw), lexicon(),
+      undefined, undefined, TERMINAL_UNBOUND_METRIC);
+    if (p1.ok || p1.reason !== "unproven-material") throw Error("expected P1");
+    expect(parseTerminalUnboundMeasure(p1.affected[0].terminalUnboundMeasure, raw,
+      p1.affected[0].surfaceSpan, TERMINAL_CONSTITUENT_METRIC)).toBeNull();
   });
 });

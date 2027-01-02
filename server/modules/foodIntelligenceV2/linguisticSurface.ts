@@ -754,11 +754,14 @@ function hasCompetingMetricSentences(source: string, governedUnits: readonly Gov
   return competing && (hasSpoken || historicalComplete && (boundaries.length === 1 || materialExtension));
 }
 
+/** Explicit affected-only diagnostic; no owner/quantity claim. */
+export const TERMINAL_CONSTITUENT_METRIC = Symbol("terminal-constituent-metric-v1");
 export type PendingIncrementMode = {
   readonly allowUnquantified: boolean;
   readonly allowExplicitOwnerAlternatives?: true;
   readonly retainWrittenMeasure?: true;
   readonly proveTerminalNominal?: (observedLiteral: string) => boolean;
+  readonly terminalConstituentMetric?: typeof TERMINAL_CONSTITUENT_METRIC;
 };
 
 export type WrittenClarificationPrefix = {
@@ -975,6 +978,7 @@ export type MaterialSegmentSyntax = {
   possibleLateVetoScope?: Span;
   pendingIncrement?: PendingIncrementCue;
   ambiguousCommaWritten?: WrittenClarificationPrefix;
+  terminalConstituentMeasure?: { owner: Segment; constituent: Segment; measure: WrittenClarificationPrefix["measure"]; unitLiteral: string };
 };
 
 /** Segmentação por offsets UTF-16 do ORIGINAL, sem split sobre vírgula decimal.
@@ -1522,6 +1526,29 @@ export function splitFoodSurface(
       !indefiniteBlockedBlocks.has(stopIndex) && !groupingDepthDelta[part.start] &&
       deContinuationAfter(stopIndex) === null &&
       !hasProtectedPhrase(scope, protectedTerms) ? readWrittenMetricPhrase(part, governedUnits) : null;
+    // P4 retains a physical occurrence only in a complete existing local
+    // affirmative-constituent scope. The names below are syntax slots, not
+    // assertions about either owner or ingredient. Legacy material vetoes
+    // and the prefix-measured constituent retain precedence.
+    let terminalConstituentMeasure: MaterialSegmentSyntax["terminalConstituentMeasure"];
+    if (pendingIncrementMode?.terminalConstituentMetric === TERMINAL_CONSTITUENT_METRIC &&
+        op && ingredientConnectors[0] === op && block?.start === part.start && block.end === part.end &&
+        !found && !negation && !affirmation && !continuation && !withheldScope &&
+        !pendingIncrement && !ambiguousCommaWritten && !blockHasNegation &&
+        !indefiniteBlockedBlocks.has(stopIndex) && !groupingDepthDelta[op.index] &&
+        deContinuationAfter(stopIndex) === null &&
+        /[ \t]/u.test(text[op.index - 1] ?? "") &&
+        /[ \t]/u.test(text[op.index + op[0].length] ?? "")) {
+      const proof = readTerminalUnboundMetricSlots(text, part, governedUnits, protectedTerms)?.literal;
+      const owner = trimSpan(text, part.start, op.index);
+      const constituent = proof && trimSpan(text, op.index + op[0].length, proof.prefix.end);
+      if (proof && owner && constituent && simpleName.test(owner.text) &&
+          simpleName.test(constituent.text) &&
+          !nonNominalWord.test(foldFoodSurface(owner.text)) &&
+          !nonNominalWord.test(foldFoodSurface(constituent.text))) {
+        terminalConstituentMeasure = { owner, constituent, measure: proof.measure, unitLiteral: proof.unitLiteral };
+      }
+    }
     const remainder = found?.remainder;
     const initial = remainder && found
       ? trimSpan(text, part.start, found.measure.ingredient.end) : part;
@@ -1536,7 +1563,8 @@ export function splitFoodSurface(
       // the hard-bounded source scope for the opt-in polarity diagnostic.
       ...(proveUnmeasuredAffirmation && found && block && !overBudgetParts.has(part)
         ? { possibleLateVetoScope: { start: block.start, end: block.end } } : {}),
-      ...(ambiguousCommaWritten?.writtenNominal ? { ambiguousCommaWritten } : {}) });
+      ...(ambiguousCommaWritten?.writtenNominal ? { ambiguousCommaWritten } : {}),
+      ...(terminalConstituentMeasure ? { terminalConstituentMeasure } : {}) });
     if (remainder) {
       parts.push(remainder);
       material.push({ measure: null, negation: null, materialOperator: true, continuation: true, withheldScope });
