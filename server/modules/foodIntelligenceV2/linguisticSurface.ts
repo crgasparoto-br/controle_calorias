@@ -148,6 +148,8 @@ export type FoodQuantitySourceSpans = {
   /** Internal syntactic witness: incomplete verbal decimal must not become a counted food. */
   spokenDecimalCandidate?: true;
   spokenDecimalMetric?: true;
+  /** New complete multi-period conflict, not a general uncertainty marker. */
+  materialMetricPeriodConflict?: true;
   /** Internal terminal witness only: require the physical phrase to end at its unit. */
   isolatedPhysicalMetric?: true;
   /** A complete isolated physical production lost precision; no measured value. */
@@ -160,6 +162,8 @@ export type FoodQuantitySourceSpans = {
 /** The same pinned lexical scope used by the caller, not a new food authority. */
 export type SpokenMetricContext = Readonly<{
   protectedTerms: readonly string[];
+  /** Diagnostic material projection only; no new separator or role. */
+  materialMetricPeriodGuard?: true;
   hasExactWholeRole?: (literal: string) => boolean;
   /** Existing canonical framing projection, used solely to guard soft boundaries. */
   boundarySurface?: (surface: string) => string;
@@ -208,6 +212,7 @@ export function readQuantity(
   if (sourceSpans) {
     delete sourceSpans.terminalMetricScope;
     delete sourceSpans.inexactPhysicalMetric;
+    delete sourceSpans.materialMetricPeriodConflict;
   }
   if (sourceSpans?.readTerminalMetricScope) {
     // A reused evidence object cannot carry a prior assigned quantity into
@@ -310,7 +315,7 @@ export function readQuantity(
   // A second complete metric-led clause after a sentence period cannot be
   // silently absorbed into the first food name. Without a proved boundary,
   // keep the original scope unresolved rather than attach the first amount.
-  if (hasCompetingMetricSentences(source, governedUnits, spokenContext)) return unresolved();
+  if (hasCompetingMetricSentences(source, governedUnits, spokenContext, sourceSpans)) return unresolved();
   // A-022: an interval/choice is evidence of an uncertain quantity, never
   // permission to select its first bound. Keep the entire original phrase.
   const bounds = "(?:" + quantityPattern + ")";
@@ -709,7 +714,7 @@ function isLosslessWrittenDecimal(literal: string, amount: number): boolean {
  * guard only withholds a conflicting assignment and never creates a food.
  */
 function hasCompetingMetricSentences(source: string, governedUnits: readonly GovernedUnitAlias[],
-  spokenContext?: SpokenMetricContext): boolean {
+  spokenContext?: SpokenMetricContext, sourceSpans?: FoodQuantitySourceSpans): boolean {
   const boundaries = [...source.matchAll(/\.[ \t]+(?=\S)/gu)];
   if (!boundaries.length) return false;
   const clauses = boundaries.map((boundary, index) => source.slice(
@@ -740,9 +745,13 @@ function hasCompetingMetricSentences(source: string, governedUnits: readonly Gov
     return metric !== null && metric[2].toLowerCase() === parsed.unit &&
       isLosslessWrittenDecimal(metric[1], parsed.value);
   });
-  // Preserve the historical exact two-clause guard. Extend only when the
-  // new verbal-decimal production participates; still never split here.
-  return competing && (hasSpoken || boundaries.length === 1 && historicalComplete);
+  // Preserve the historical two-clause and verbal-decimal guards. Only
+  // a material projection may extend the same complete written witness
+  // to more clauses; this still never establishes a new boundary or role.
+  const materialExtension = competing && !hasSpoken && historicalComplete && boundaries.length > 1 &&
+    spokenContext?.materialMetricPeriodGuard === true;
+  if (materialExtension && sourceSpans) sourceSpans.materialMetricPeriodConflict = true;
+  return competing && (hasSpoken || historicalComplete && (boundaries.length === 1 || materialExtension));
 }
 
 export type PendingIncrementMode = {
@@ -954,7 +963,10 @@ export function splitFoodSurface(
   proveUnmeasuredAffirmation = false,
   context?: Pick<SpokenMetricContext, "hasExactWholeRole" | "boundarySurface">,
 ): Segment[] {
-  const spokenContext: SpokenMetricContext = { protectedTerms, ...context };
+  // Keep the historical route predicates independent of material-only evidence.
+  // The caller may carry a wider internal context at runtime than its Pick type.
+  const spokenContext: SpokenMetricContext = { protectedTerms,
+    hasExactWholeRole: context?.hasExactWholeRole, boundarySurface: context?.boundarySurface };
   const mayHaveSpoken = new RegExp("(?:^|\\s)" + spokenDecimalMarker + spokenDecimalMarkerBoundary, "iu").test(text);
   const readScopedQuantity = (source: string, requireExplicitUnit = false, slots?: FoodQuantitySourceSpans) =>
     readQuantity(source, governedUnits, requireExplicitUnit, slots, spokenContext);
@@ -1178,6 +1190,29 @@ export function splitFoodSurface(
   // The same splitter owns raw boundaries, constituents and any withheld tail.
   if (!material) return joined;
 
+  // Delimitation remains historical above. Only material evidence may use
+  // the new conflict witness; an adjacent bare measure cannot regain an
+  // independent owner after that measured scope has been withheld.
+  const materialContext: SpokenMetricContext = { ...spokenContext, materialMetricPeriodGuard: true };
+  const readMaterialQuantity = (source: string, requireExplicitUnit = false, slots?: FoodQuantitySourceSpans) =>
+    readQuantity(source, governedUnits, requireExplicitUnit, slots, materialContext);
+  const withheldPeriodScopes = new Map<Segment, Span>();
+  for (let i = 0; i + 1 < joined.length; i++) {
+    const previous = joined[i], next = joined[i + 1];
+    const gap = text.slice(previous.end, next.start);
+    if (!/^[ \t]*,[ \t]*(?:e[ \t]+)?$/iu.test(gap) && !/^[ \t]+e[ \t]+$/iu.test(gap)) continue;
+    const slots: FoodQuantitySourceSpans = {};
+    const bare = readMaterialQuantity(next.text, true, slots);
+    if (bare.value === null || bare.unit === null || bare.name || bare.uncertain || bare.governedAlias ||
+        slots.quantity?.start !== 0 || slots.quantity.end !== next.text.length) continue;
+    const previousSlots: FoodQuantitySourceSpans = {};
+    readMaterialQuantity(spokenContext.boundarySurface?.(previous.text) ?? previous.text, false, previousSlots);
+    if (!previousSlots.materialMetricPeriodConflict) continue;
+    const scope = { start: previous.start, end: next.end };
+    withheldPeriodScopes.set(previous, scope);
+    withheldPeriodScopes.set(next, scope);
+  }
+
   // Decide which *existing* hard blocks lack an independent observation
   // before a soft split or quantity alternative can manufacture one.
   const withheldBlocks = new Map<number, Span>();
@@ -1314,7 +1349,7 @@ export function splitFoodSurface(
       const suffix = trimSpan(text, connector + 3, part.end);
       if (!owner || !suffix || /(?<![\p{L}\p{M}\p{N}])ou(?![\p{L}\p{M}\p{N}])/iu.test(owner.text)) break bindMeasure;
 
-      const parsed = readScopedQuantity(suffix.text, true);
+      const parsed = readMaterialQuantity(suffix.text, true);
       if (parsed.value === null || parsed.unit === null || parsed.uncertain ||
           !parsed.servingText || !parsed.name || !suffix.text.endsWith(parsed.name) ||
           !suffix.text.startsWith(parsed.servingText)) break bindMeasure;
@@ -1372,7 +1407,8 @@ export function splitFoodSurface(
         ingredientConnectors.length > 0) {
       ambiguousAffirmationBlocks.set(stopIndex, { start: block.start, end: block.end });
     }
-    const withheldScope = overBudgetParts.has(part) ? undefined : withheldBlocks.get(stopIndex);
+    const withheldScope = overBudgetParts.has(part) ? undefined :
+      withheldBlocks.get(stopIndex) ?? withheldPeriodScopes.get(part);
     let pendingIncrement: PendingIncrementCue | undefined;
     const incrementToken = op?.groups?.increment;
     if (pendingIncrementMode && !withheldScope && !found && !negation && op &&
