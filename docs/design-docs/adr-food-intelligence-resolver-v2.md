@@ -333,6 +333,39 @@ prospectivo nem altera a referência exposta de 31/12. Não criar revisão de
 schema, parser, consumidor ou autoridade operacional; R2–R6, leitores
 legados, #1298 histórico, critérios, reservas e V2 OFF permanecem intactos.
 
+**Complemento autorizado pelo proprietário, 02/01/2027, somente preparo e
+testes.** O seletor anterior sem contexto explícito continua limitado ao
+texto para a nova associação pós-posta. Dentro da mesma composição R4
+diagnóstica, a transcrição sintética de autoria independente pode usar
+essa associação exclusivamente com contexto explícito que confira a
+referência de fonte, texto original íntegro UTF-16, modalidade, proprietário,
+revisão, relógio e confiança reportada da transcrição contra o mesmo reader
+lexical pinado e digest do snapshot autorado; ambos os papéis nominais e a estrutura local conservam
+todos os vetos da decisão anterior. A coincidência de contexto não
+autentica fonte externa, não mede ASR e não promove papéis do texto à
+transcrição por equivalência presumida. Ausência de contexto mantém o
+modo anterior; contexto incompatível não autoriza a produção. O manifesto
+diagnóstico R4 do corpus declara antes da execução os IDs de transcrições
+sintéticas selecionados, vinculados aos inputs, snapshot e relógio já
+fixados; o manifesto anterior sem essa seleção não ganha autoridade.
+Nenhuma rota nativa, aquisição real, R5/R6, operação, C2, efeito ou
+persistência participa desse complemento.
+
+A declaração de par do mesmo comparador R4 pode prever, antes da captura,
+uma subprojeção de relação material com todos os slots materiais e
+conectores relevantes alinhados, adições/remoções e diferenças explícitas.
+A prova condicional exige todos os fatos e relações materiais de ambos os
+membros, fonte e ocorrência exatas, inclusive o operador local que
+fundamenta um claim de ingrediente; sem falta, divergência, duplicata,
+ambiguidade incompatível, sobra ou hipótese de dono convertida em prova.
+O conector pode sustentar a relação comprovada, sem declarar evidência
+wire autônoma inexistente. Classe material sem prova impede a subprojeção.
+Classes auxiliares não suportadas e os denominadores/status da projeção
+integral permanecem explícitos e intocados; resultado da relação material
+tem denominador e status separados. A referência antiga não é reaberta,
+não recebe nova classificação retroativa, e nenhum resultado público
+substitui a prova prospectiva independente, AC3/AC5 ou autorização de V2.
+
 ### 4.1. Camada de Compreensão Linguística
 
 A entrada do sistema é linguagem humana: texto digitado, transcrição de áudio, OCR de rótulo, legenda de imagem. A mesma intenção alimentar chega em formas muito diferentes — acento ausente, abreviação, gíria, regionalismo, erro de digitação, erro de transcrição, ordem variável, plural/singular, vírgula ou ponto decimal, numerais escritos, apelido pessoal.

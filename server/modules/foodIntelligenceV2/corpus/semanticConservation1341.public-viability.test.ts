@@ -569,13 +569,15 @@ function authoredR4Case(id:string,semanticGroup:string,modality:"text"|"audio_tr
   return {input:{id,text,modality,split:"calibration" as const,semanticGroup},label:{id,atoms,facts}};
 }
 
-export async function publicConsolidatedR4Evidence(outputDirectory:string) {
+export async function publicConsolidatedR4Evidence(outputDirectory:string,syntheticTranscript=false) {
   const git=(...args:string[])=>execFileSync("git",args,{encoding:"utf8"}).trim();
   const checkout=git("rev-parse","--show-toplevel"),head=git("rev-parse","HEAD"),tree=git("rev-parse","HEAD^{tree}");
   if(process.env.VERIFICATION_HEAD_SHA)assert.equal(process.env.VERIFICATION_HEAD_SHA,head);
   const id=(n:number)=>n.toString(16).padStart(32,"0");
   const hash=(b:Uint8Array)=>createHash("sha256").update(b).digest("hex"),json=(x:unknown)=>Buffer.from(JSON.stringify(x));
-  const clock="2026-11-27T00:00:00.000Z",revision="public-consolidated-r4-regression";
+  const clock="2026-11-27T00:00:00.000Z",revision=syntheticTranscript?
+    "public-consolidated-r4-synthetic-transcript-regression":"public-consolidated-r4-regression";
+  const studyId=id(syntheticTranscript?4001:4000);
   const whole=(key:string,name:string,nameKey:string,numeral:string,value:number):R4PublicClause=>({key,kind:"whole",name,nameKey,numeral,value,unit:"g"});
   const sugar=(key:string,name:string,nameKey:string,numeral:string,value:number):R4PublicClause=>
     ({key,kind:"measured",name,nameKey,ingredient:"açúcar",meaning:"açucar",numeral,value,unit:"g"});
@@ -586,11 +588,16 @@ export async function publicConsolidatedR4Evidence(outputDirectory:string) {
   const add=(n:number,group:number,mode:"text"|"audio_transcript",clauses:R4PublicClause[])=>{
     cases.push(authoredR4Case(id(n),id(group),mode,clauses));return cases.at(-1)!;
   };
-  const pairs:{id:string;left:string;right:string;relation:"preserve"|"change";aligned:[string,string][];changed:number[]}[]=[];
-  const pair=(n:number,left:ReturnType<typeof add>,right:ReturnType<typeof add>,change:string[])=>{
+  const pairs:{id:string;left:string;right:string;relation:"preserve"|"change";aligned:[string,string][];changed:number[];
+    materialRelation?:{slots:number[];relation:"preserve"|"change";changed:number[]}}[]=[];
+  const pair=(n:number,left:ReturnType<typeof add>,right:ReturnType<typeof add>,change:string[],material=false)=>{
     const aligned=left.label.facts.map(f=>[String(f.id),String(f.id)] as [string,string]);
-    pairs.push({id:id(n),left:left.input.id,right:right.input.id,relation:change.length?"change":"preserve",
-      aligned,changed:aligned.flatMap(([key],i)=>change.includes(key)?[i]:[])});
+    const relation=change.length?"change" as const:"preserve" as const;
+    const changed=aligned.flatMap(([key],i)=>change.includes(key)?[i]:[]);
+    pairs.push({id:id(n),left:left.input.id,right:right.input.id,relation,aligned,changed,
+      // The authored sugar clauses have exactly eight material/connector
+      // slots (not derived from captures or selected by results).
+      ...(syntheticTranscript&&material?{materialRelation:{slots:[0,1,2,3,4,5,6,7],relation,changed}}:{})});
   };
   const roles=["Crepe","Café","açúcar","leite"].map((term,i)=>({
     id:80+i,term,normalizedTerm:["crepe","cafe","acucar","leite"][i],kind:"alias_surface" as const,
@@ -605,7 +612,7 @@ export async function publicConsolidatedR4Evidence(outputDirectory:string) {
     const a=add(n,2000,mode,[sugar("c","Crepe","crepe","5",5),sugar("f","Café","cafe","2,5",2.5)]);
     const b=add(n+1,2000,mode,[sugar("f","Café","cafe","dois e meio",2.5),sugar("c","Crepe","crepe","5",5)]);
     const c=add(n+2,2000,mode,[sugar("c","Crepe","crepe","6",6),sugar("f","Café","cafe","2,5",2.5)]);
-    pair(3000+i*20,a,b,[]);pair(3001+i*20,a,c,["camount"]);
+    pair(3000+i*20,a,b,[],true);pair(3001+i*20,a,c,["camount"],true);
     add(n+3,2001,mode,[whole("n","Nabo","nabo","15",15),polarity("a","affirmation","Café","cafe"),
       polarity("b","negation","Crepe","crepe"),increment("p"),whole("q","Pequi","pequi","12",12)]);
     add(n+4,2002,mode,[whole("n","nabo","nabo","2",2),whole("q","quiabo","quiabo","3",3),
@@ -622,9 +629,10 @@ export async function publicConsolidatedR4Evidence(outputDirectory:string) {
   const lexiconSnapshot=json(roles),profile=G.genericReferenceProfileR4;
   const adrSha256=hash(fs.readFileSync(path.join(checkout,"docs/design-docs/adr-food-intelligence-resolver-v2.md")));
   const lockfileSha256=hash(fs.readFileSync(path.join(checkout,"pnpm-lock.yaml")));
-  const manifest=json({profile,schemaVersion:1,studyId:id(4000),parserSha:head,comparatorSha:head,adrSha256,lockfileSha256,
+  const syntheticTranscriptIds=syntheticTranscript?cases.filter(row=>row.input.modality==="audio_transcript").map(row=>row.input.id):undefined;
+  const manifest=json({profile,schemaVersion:1,studyId,parserSha:head,comparatorSha:head,adrSha256,lockfileSha256,
     lexiconRevision:revision,lexiconSha256:hash(lexiconSnapshot),inputsSha256:hash(inputs),labelsSha256:hash(labels),
-    caseCount:cases.length,lexicalAtUtc:clock});
+    caseCount:cases.length,lexicalAtUtc:clock,...(syntheticTranscriptIds?{syntheticTranscriptIds}:{})});
   const pins={manifest,inputs,lexiconSnapshot,pinnedManifestSha256:hash(manifest),parserCheckoutSha:head,
     comparatorCheckoutSha:head,adrSha256,lockfileSha256,expectedLexicalAtUtc:clock};
   fs.mkdirSync(outputDirectory);
@@ -637,31 +645,41 @@ export async function publicConsolidatedR4Evidence(outputDirectory:string) {
     save(name+".json",bytes);
   const projection=G.prepareGenericReferenceInputsR4(pins),preflight=G.preflightGenericReferenceR4({...pins,labels});
   assert.equal(preflight.caseCount,18);assert.equal(preflight.pairCount,8);
+  assert.equal(preflight.materialPairCount,syntheticTranscript?4:undefined);
+  assert.deepEqual(projection.syntheticTranscriptIds,syntheticTranscriptIds);
   save("preflight.json",json(preflight));save("projection.json",json(projection));
   const captureIdentity={head,tree,githubRunId:process.env.GITHUB_RUN_ID??null,
     githubRunAttempt:process.env.GITHUB_RUN_ATTEMPT??null,githubJob:process.env.GITHUB_JOB??null,
     verifiedHead:process.env.VERIFICATION_HEAD_SHA??null};
-  const runId=hash(json(captureIdentity)).slice(0,32);
+  const runId=hash(json(syntheticTranscript?{...captureIdentity,studyId}:captureIdentity)).slice(0,32);
   if(process.env.C3_EVIDENCE_OUTPUT_DIR){
     assert(captureIdentity.githubRunId&&captureIdentity.githubRunAttempt&&captureIdentity.githubJob);
     assert.equal(captureIdentity.verifiedHead,head);
   }
   const capture=async ({id,...input}:typeof projection.inputs[number])=>{
-    const result=await producer.diagnoseFoodMaterialClarificationEvidence({...input,ownerUserId:null,
-      locale:"pt-BR",lexiconRevision:revision,now:new Date(clock)}, {load:async()=>roles},
-      undefined,undefined,producer.TERMINAL_MATERIAL_CLAUSE_COMPOSITION);
-    return {id,result};
+    const request={...input,ownerUserId:null,locale:"pt-BR" as const,lexiconRevision:revision,now:new Date(clock)};
+    if(projection.syntheticTranscriptIds?.includes(id)){
+      assert.equal(input.modality,"audio_transcript");
+      const reader=producer.createPinnedLinguisticReader(roles,{ownerUserId:null,revision,lexicalAtUtc:clock});
+      const context:producer.SyntheticR4TranscriptContext=Object.freeze({sourceRef:input.sourceRef,rawText:input.rawText,
+        modality:"audio_transcript",ownerUserId:null,lexiconRevision:revision,lexicalAtUtc:clock,transcriptionConfidence:undefined,reader,
+        lexiconSnapshotDigest:hash(lexiconSnapshot)});
+      return {id,result:await producer.diagnoseFoodMaterialClarificationEvidence(request,reader,
+        undefined,undefined,producer.TERMINAL_MATERIAL_CLAUSE_COMPOSITION,context)};
+    }
+    return {id,result:await producer.diagnoseFoodMaterialClarificationEvidence(request,{load:async()=>roles},
+      undefined,undefined,producer.TERMINAL_MATERIAL_CLAUSE_COMPOSITION)};
   };
   const rows:Awaited<ReturnType<typeof capture>>[]=[];
   for(const input of projection.inputs)rows.push(await capture(input));
   const seal=(captured:unknown)=>{
-    const outputs=json(captured),receipt=json({profile,schemaVersion:1,studyId:id(4000),runId,parserSha:head,
+    const outputs=json(captured),receipt=json({profile,schemaVersion:1,studyId,runId,parserSha:head,
       manifestSha256:hash(manifest),outputsSha256:hash(outputs),lexicalAtUtc:clock});
     return {...pins,outputs,receipt,pinnedReceiptSha256:hash(receipt),expectedRunId:runId,readLabels:()=>labels};
   };
   const sealed=seal(rows);
   save("outputs.json",sealed.outputs);save("receipt.json",sealed.receipt);
-  save("capture-completion.json",json({purpose:"EXPOSED_PUBLIC_CONSOLIDATED_REGRESSION",captureIdentity,runId,
+  save("capture-completion.json",json({purpose:syntheticTranscript?"EXPOSED_PUBLIC_SYNTHETIC_TRANSCRIPT_REGRESSION":"EXPOSED_PUBLIC_CONSOLIDATED_REGRESSION",captureIdentity,runId,
     count:rows.length,outputsSha256:hash(sealed.outputs),receiptSha256:hash(sealed.receipt)}));
   const report=G.compareGenericReferenceR4(sealed);
   save("report.json",json(report));
@@ -671,14 +689,22 @@ export async function publicConsolidatedR4Evidence(outputDirectory:string) {
   // Six unsupported auxiliary facts per modality in the sugar group, plus
   // connector/context/unknown facts elsewhere. Transcript postposed owner
   // claims are missing by explicit authority restriction, never credited.
-  assert.deepEqual(report.totals,{PROVED:70,PROVED_PENDING:12,MISSING:18,MISMATCH:0,UNSUPPORTED:20});
-  assert.equal(report.extra,6);
+  assert.deepEqual(report.totals,syntheticTranscript?
+    {PROVED:88,PROVED_PENDING:12,MISSING:0,MISMATCH:0,UNSUPPORTED:20}:
+    {PROVED:70,PROVED_PENDING:12,MISSING:18,MISMATCH:0,UNSUPPORTED:20});
+  assert.equal(report.extra,syntheticTranscript?0:6);
+  assert.equal(report.materialPairCount,syntheticTranscript?4:undefined);
+  if(syntheticTranscript){
+    assert.deepEqual(report.materialPairResults?.map(p=>[p.id,p.slots,p.status]),
+      [3000,3001,3020,3021].map(n=>[id(n),8,"PROVED_MATERIAL_RELATION_CONDITIONAL"]));
+  }else assert.equal(report.materialPairResults,undefined);
   const resultAt=(r:typeof report,n:number,key:string)=>r.privateTrace?.cases.find(row=>row.caseId===id(n))?.facts.find(fact=>fact.factId===key)?.status;
   for(const i of [0,1]){
     const n=1000+i*100;
     for(const j of [0,1,2]){
       for(const key of ["cclaim","camount","fclaim","famount"])
-        assert.equal(resultAt(report,n+j,key),i===0?"PROVED":"MISSING");
+        assert.equal(resultAt(report,n+j,key),i===0||syntheticTranscript?"PROVED":"MISSING");
+      for(const key of ["cconnector","fconnector"])assert.equal(resultAt(report,n+j,key),"UNSUPPORTED");
     }
     for(const key of ["namount","aclaim","bclaim","qamount"])assert.equal(resultAt(report,n+3,key),"PROVED");
     for(const key of ["pclaim","pamount"]){
@@ -742,6 +768,42 @@ export async function publicConsolidatedR4Evidence(outputDirectory:string) {
   assert(!literal.ok&&literal.reason==="unproven-material"&&literal.affected[0].terminalUnboundMeasure);
   literal.affected[0].terminalUnboundMeasure.measure.value=999;
   assert.throws(()=>G.compareGenericReferenceR4(seal(forged)),/terminal-literal-proof/);
+  if(syntheticTranscript){
+    const materialStatus=(r:typeof report,n:number)=>r.materialPairResults?.find(p=>p.id===id(n))?.status;
+    assert.equal(materialStatus(crossedReport,3000),"NOT_MEASURED");
+    assert.equal(materialStatus(G.compareGenericReferenceR4(seal(erased)),3001),"NOT_MEASURED");
+    const extra=structuredClone(rows),member=extra.find(row=>row.id===id(1000))!;
+    assert(member.result.ok);
+    member.result={ok:false,reason:"unproven-material",observations:member.result.observations,
+      affected:[{observationId:member.result.observations[0].observationId+"-extra",surfaceSpan:member.result.observations[0].surfaceSpan}]};
+    assert.throws(()=>G.compareGenericReferenceR4(seal(extra)),/r4-source-partition/);
+    // Local mutations rebind only their own synthetic test packet. The
+    // original captured bytes and original full/integral labels stay sealed.
+    const rebind=(newLabels:Uint8Array,selected:unknown)=>{
+      const draft=JSON.parse(manifest.toString()) as Record<string,unknown>;
+      if(selected===undefined)delete draft.syntheticTranscriptIds;else draft.syntheticTranscriptIds=selected;
+      draft.labelsSha256=hash(newLabels);
+      const nextManifest=json(draft),receipt=json({profile,schemaVersion:1,studyId,runId,parserSha:head,
+        manifestSha256:hash(nextManifest),outputsSha256:hash(sealed.outputs),lexicalAtUtc:clock});
+      return {...sealed,manifest:nextManifest,pinnedManifestSha256:hash(nextManifest),receipt,
+        pinnedReceiptSha256:hash(receipt),labels:newLabels,readLabels:()=>newLabels};
+    };
+    const omitted=structuredClone(pairs);omitted[0].materialRelation!.slots=omitted[0].materialRelation!.slots.filter(slot=>slot!==2);
+    const omittedLabels=json({nonce:"4".repeat(64),rows:cases.map(row=>row.label),pairs:omitted});
+    assert.throws(()=>G.preflightGenericReferenceR4(rebind(omittedLabels,syntheticTranscriptIds)),/material-pair-incomplete-slots/);
+    const wrongSlots=structuredClone(pairs);wrongSlots[1].materialRelation!.changed=[0];
+    const wrongLabels=json({nonce:"4".repeat(64),rows:cases.map(row=>row.label),pairs:wrongSlots});
+    assert.throws(()=>G.preflightGenericReferenceR4(rebind(wrongLabels,syntheticTranscriptIds)),/material-pair-declared-change/);
+    const misaligned=structuredClone(pairs);misaligned[0].aligned.pop();
+    assert.throws(()=>G.preflightGenericReferenceR4(rebind(json({nonce:"4".repeat(64),rows:cases.map(row=>row.label),pairs:misaligned}),
+      syntheticTranscriptIds)),/pair-alignment/);
+    for(const ids of [[id(1000)],[id(1999)],[id(1100),id(1100)]])
+      assert.throws(()=>G.preflightGenericReferenceR4(rebind(labels,ids)),/synthetic-transcript-selection/);
+    const unapproved=G.compareGenericReferenceR4(rebind(labels,undefined));
+    assert.equal(resultAt(unapproved,1100,"camount"),"MISMATCH");
+    assert.equal(materialStatus(unapproved,3020),"NOT_MEASURED");
+    assert.equal(unapproved.materialPairCount,4);
+  }
   save("inventory.json",json(inventory));
   assert.equal(git("rev-parse","HEAD"),head);assert.equal(git("rev-parse","HEAD^{tree}"),tree);
 }
@@ -752,5 +814,14 @@ it("compares one canonical inactive R4 composition against authored public facts
   const out=parent?path.join(parent,"c1b-1341-public-consolidated-r4"):
     path.join(fs.mkdtempSync(path.join(os.tmpdir(),"c1b-public-consolidated-r4-")),"evidence");
   try{await publicConsolidatedR4Evidence(out);}
+  finally{if(!parent)fs.rmSync(path.dirname(out),{recursive:true,force:true});}
+},120_000);
+
+it("proves explicit synthetic transcript material relations without changing integral or legacy reports", async ()=>{
+  const parent=process.env.C3_EVIDENCE_OUTPUT_DIR;
+  if(parent)fs.mkdirSync(parent,{recursive:true});
+  const out=parent?path.join(parent,"c1b-1341-public-consolidated-r4-synthetic-transcript"):
+    path.join(fs.mkdtempSync(path.join(os.tmpdir(),"c1b-r4-synthetic-transcript-")),"evidence");
+  try{await publicConsolidatedR4Evidence(out,true);}
   finally{if(!parent)fs.rmSync(path.dirname(out),{recursive:true,force:true});}
 },120_000);
