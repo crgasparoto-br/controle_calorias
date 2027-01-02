@@ -3,7 +3,7 @@
 import type { NativeWebDraftGrant } from "../meals/processDraftHandler";
 import { FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION } from "./contracts";
 import type { FoodOperationEnvelope } from "./schemas";
-import { type LinguisticLexiconStore, NEUTRAL_LITERAL_METRIC_TEXT } from "./linguisticComprehension";
+import { type LinguisticLexiconStore, NEUTRAL_LITERAL_METRIC_TEXT, GOVERNED_TERMINAL_METRIC_TEXT_V2 } from "./linguisticComprehension";
 import type { FoodKnowledgeStore } from "./knowledgeRead";
 import type { MaterialContextReader } from "./materialAcquisitionContext";
 import { createInactiveNativeWebR6TextPreparation, type InactiveNativeWebClarificationSelection } from "./materialAcquisitionWeb";
@@ -17,10 +17,15 @@ type OrdinaryNativeWebR6Consumer = {
   lexicon: LinguisticLexiconStore; knowledge: FoodKnowledgeStore;
   clarificationSelection?: InactiveNativeWebClarificationSelection;
   neutralLiteralMetric?: never;
+  governedTerminalMetricTextV2?: never;
   syntheticTransportForSource: (source: Readonly<{ sourceRef: string; rawText: string }>) => MaterialSyntheticTransport;
 };
 type NeutralNativeWebR6Consumer = Omit<OrdinaryNativeWebR6Consumer, "clarificationSelection" | "neutralLiteralMetric"> & {
   neutralLiteralMetric: typeof NEUTRAL_LITERAL_METRIC_TEXT;
+  clarificationSelection?: never;
+};
+type GovernedTerminalV2NativeWebR6Consumer = Omit<OrdinaryNativeWebR6Consumer, "clarificationSelection" | "governedTerminalMetricTextV2"> & {
+  governedTerminalMetricTextV2: typeof GOVERNED_TERMINAL_METRIC_TEXT_V2;
   clarificationSelection?: never;
 };
 
@@ -29,18 +34,24 @@ type NeutralNativeWebR6Consumer = Omit<OrdinaryNativeWebR6Consumer, "clarificati
  * remains the existing module-owned synthetic handle. */
 export function createInactiveNativeWebR6TextConsumer(deps: NeutralNativeWebR6Consumer):
   (grant: NativeWebDraftGrant) => Promise<MaterialAcquisitionResult | NativeNeutralLiteralMetricResult>;
-export function createInactiveNativeWebR6TextConsumer(deps: OrdinaryNativeWebR6Consumer):
+export function createInactiveNativeWebR6TextConsumer(deps: OrdinaryNativeWebR6Consumer | GovernedTerminalV2NativeWebR6Consumer):
   (grant: NativeWebDraftGrant) => Promise<MaterialAcquisitionResult | LexicalMaterialAcquisitionResult>;
-export function createInactiveNativeWebR6TextConsumer(deps: OrdinaryNativeWebR6Consumer | NeutralNativeWebR6Consumer) {
+export function createInactiveNativeWebR6TextConsumer(deps: OrdinaryNativeWebR6Consumer | NeutralNativeWebR6Consumer | GovernedTerminalV2NativeWebR6Consumer) {
   const lexicon = deps.lexicon;
   const knowledge = deps.knowledge;
   const selector = deps.neutralLiteralMetric;
   if (selector !== undefined && (selector !== NEUTRAL_LITERAL_METRIC_TEXT || deps.clarificationSelection !== undefined))
     throw new TypeError("Native Web neutral literal composition conflict");
+  const governedSelector = deps.governedTerminalMetricTextV2;
+  if (governedSelector !== undefined && (governedSelector !== GOVERNED_TERMINAL_METRIC_TEXT_V2 ||
+      selector !== undefined || deps.clarificationSelection !== undefined))
+    throw new TypeError("Native Web governed terminal v2 composition conflict");
   const common = { revisions: deps.revisions, contextReader: deps.contextReader, lexicon };
   const prepare = createInactiveNativeWebR6TextPreparation(selector === NEUTRAL_LITERAL_METRIC_TEXT
     ? { ...common, neutralLiteralMetric: selector }
-    : { ...common, clarificationSelection: deps.clarificationSelection });
+    : governedSelector === GOVERNED_TERMINAL_METRIC_TEXT_V2
+      ? { ...common, governedTerminalMetricTextV2: governedSelector }
+      : { ...common, clarificationSelection: deps.clarificationSelection });
   const transport = deps.syntheticTransportForSource.bind(deps);
   return async (grant: NativeWebDraftGrant) => {
     const admitted = prepare(grant);
@@ -54,6 +65,9 @@ export function createInactiveNativeWebR6TextConsumer(deps: OrdinaryNativeWebR6C
     } as const;
     return selector === NEUTRAL_LITERAL_METRIC_TEXT
       ? acquireMaterialTurn(admitted.original, admitted.authenticatedOwnerUserId, { ...bound, neutralLiteralMetric: selector })
-      : acquireMaterialTurn(admitted.original, admitted.authenticatedOwnerUserId, bound);
+      : governedSelector === GOVERNED_TERMINAL_METRIC_TEXT_V2
+        ? acquireMaterialTurn(admitted.original, admitted.authenticatedOwnerUserId, { ...bound,
+          governedTerminalMetricTextV2: governedSelector })
+        : acquireMaterialTurn(admitted.original, admitted.authenticatedOwnerUserId, bound);
   };
 }
