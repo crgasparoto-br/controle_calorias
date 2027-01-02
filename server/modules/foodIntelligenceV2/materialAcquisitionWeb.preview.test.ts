@@ -1986,6 +1986,87 @@ describe("inactive R6 opt-in through the existing authenticated native Web text 
     }
   );
 
+  it.each(["owned", "missing", "foreign", "revoked", "expired", "competing"] as const)(
+    "retains an unmeasured literal alias as a hypothesis only when governed (%s)", async mode => {
+      const raw = "meu arroz";
+      const account = await syntheticUser("lexical-unmeasured-" + mode), state = fixture();
+      await withNativeRoute(async grant => {
+        const admitted = state.prepare(grant);
+        const personal = nativeLexicalEntry(admitted, { targetType: "food_variant", targetRef: "202" });
+        const entries: GovernedLexiconEntry[] = mode === "missing" ? [] :
+          mode === "foreign" ? [{ ...personal, userId: account.user.id + 1000 }] :
+          mode === "revoked" ? [{ ...personal, status: "revoked" }] :
+          mode === "expired" ? [{ ...personal, validTo: new Date(admitted.now.getTime() - 1) }] :
+          mode === "competing" ? [personal, { ...personal, id: personal.id + 1, targetRef: "999" }] :
+          [personal];
+        const expectedIds = mode === "owned" ? [301] : mode === "competing" ? [301, 302] : [];
+        const prepared = lexicalDependencies(admitted, state, entries);
+        const result = await acquireMaterialTurn(admitted.original, account.user.id, prepared.deps);
+        expect(result.status).toBe("prepared");
+        expect(result.acquisition).toEqual({ capability: "MEAL_TEXT", attempted: true });
+        expect(result.envelope.ownerUserId).toBe(account.user.id);
+        expect(result.envelope.traceId).toBe(admitted.original.operation.traceId);
+        expect(result.sourceContext.sources).toHaveLength(1);
+        const [source] = result.sourceContext.sources;
+        expect(source).toMatchObject({ origin: "text", rawText: raw, status: "available" });
+        expect(result.observations).toHaveLength(1);
+        expect(result.decisions).toHaveLength(1);
+        const [row] = result.observations, [decision] = result.decisions;
+        if (row.schemaVersion !== 6 || decision.schemaVersion !== 4) throw Error("R6/d4 required");
+        expect(parseFoodLexicalMaterialObservationBatch(result.observations, result.sourceContext).ok).toBe(true);
+        const anchor = { sourceRef: source.sourceRef, span: { start: 0, end: 9 }, region: null };
+        expect(row).toMatchObject({ rawInput: raw, modality: "text", surfaceSpan: anchor,
+          identityHints: { foodName: raw, variant: null }, quantityHints: {
+            value: null, unit: null, servingText: null, visiblePackageQuantity: null, visiblePackageUnit: null,
+          } });
+        const literals = row.evidence.filter(item => item.origin === "text" && item.field === "identity.foodName");
+        expect(literals).toHaveLength(1);
+        const [literal] = literals;
+        expect(literal).toMatchObject({ value: raw, anchor, verified: false, unit: null, sourceId: null, confidence: null });
+        expect(row.evidence.some(item => item.field === "quantity.value")).toBe(false);
+        expect(row.normalizationPath.filter(step => step.stage === "S2").map(step => step.lexiconEntryId)).toEqual(expectedIds);
+        expect(row.lexicalLinks.map(link => link.lexiconEntryId)).toEqual(expectedIds);
+        expect(row.alternatives.map(item => item.hypothesisId)).toEqual(expectedIds.map(id => "lex-" + id));
+        const catalog = row.evidence.filter(item => item.origin === "catalog");
+        expect(catalog).toHaveLength(mode === "owned" ? 1 : 0);
+        for (const link of row.lexicalLinks) {
+          expect(link.sourceEvidenceId).toBe(literal.evidenceId);
+          expect(link.catalogEvidenceId).toBe(mode === "owned" ? catalog[0].evidenceId : null);
+          const hypothesis = row.alternatives.find(item => item.hypothesisId === "lex-" + link.lexiconEntryId)!;
+          expect(hypothesis.evidenceIds).toEqual(mode === "owned"
+            ? [literal.evidenceId, catalog[0].evidenceId] : [literal.evidenceId]);
+          expect(hypothesis.quantityHints).toEqual(row.quantityHints);
+        }
+        if (mode === "owned") {
+          expect(catalog[0]).toMatchObject({ value: raw, anchor, verified: false, unit: null, sourceId: null });
+          expect(row.alternatives[0].identityHints.variant).toBe("202");
+        } else if (mode === "competing") {
+          expect(row.alternatives.map(item => item.identityHints.variant)).toEqual([null, null]);
+        }
+        expect(row.unresolvedReason).toBe("unknown_surface");
+        expect(decision.materialObservation).toEqual(row);
+        expect(decision.observationIds).toEqual([row.observationId]);
+        expect(decision.scalarProof).toEqual({
+          profile: "r6-lexical-source-exact", lexicalAtUtc: admitted.now.toISOString(),
+          lexiconSnapshotDigest: createHash("sha256").update(JSON.stringify(entries)).digest("hex"),
+        });
+        expect(prepared.lexicon.load).toHaveBeenCalledTimes(1);
+        expect(prepared.lexicon.load).toHaveBeenCalledWith({
+          locale: "pt-BR", ownerUserId: account.user.id, revision: revisions.lexicon, now: admitted.now,
+        });
+        expectLexicalHeld(decision);
+        expect(prepared.transport.observedRequests()).toHaveLength(1);
+        expect(prepared.transport.observedProvisionalCalls()).toBe(0);
+        expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+        expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+        expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+        return { status: result.status };
+      }, async request => {
+        expect((await request({ text: raw }, account.token)).body.result.data.json.status).toBe("prepared");
+      });
+    }
+  );
+
   it.each(["empty", "wrong", "malformed", "wrong_target", "unavailable", "bare_spoon"] as const)(
     "keeps %s failure distinct and never fabricates a lexical proposal", async mode => {
       const account = await syntheticUser("lexical-" + mode), state = fixture();
