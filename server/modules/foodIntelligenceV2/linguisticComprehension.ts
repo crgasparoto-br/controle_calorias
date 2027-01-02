@@ -4,6 +4,8 @@
  * Fonte: ADR Food Intelligence Resolver V2 §4.1–4.2 e §7.1.1.
  */
 import { z } from "zod";
+import { createHash } from "node:crypto";
+import { types } from "node:util";
 import { DEFAULT_FOOD_LOCALE, FOOD_CONTRACT_LIMITS, FOOD_INPUT_TYPES, FOOD_MATERIAL_CLARIFICATION_OBSERVATION_SCHEMA_VERSION, FOOD_MATERIAL_OBSERVATION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION } from "./contracts";
 import { foodQualifierSchema } from "./schemaShared";
 import { foldFoodSurface, readQuantity, recognizedUnit, splitFoodSurface, trimSpan, readTerminalMetricSlots, readNeutralTerminalMetricSlots, readTerminalUnboundMetricSlots, isCompleteHardSemicolonPartition, TERMINAL_CONSTITUENT_METRIC } from "./linguisticSurface";
@@ -45,6 +47,11 @@ export interface LinguisticLexiconStore {
   load(input: { locale: "pt-BR"; ownerUserId: number | null; revision: string; now: Date }): Promise<readonly GovernedLexiconEntry[]>;
 }
 
+// The existing reader factory binds its cloned snapshot to this instance.
+// Nothing on the reader exposes or can replace the private verifier.
+const pinnedSnapshotReaders = new WeakMap<LinguisticLexiconStore,
+  (context: SyntheticR4TranscriptContext) => LinguisticLexiconStore | null>();
+
 /** One immutable caller-authorized lexical snapshot. This is a read view of
  * actual governed entries, not a second dictionary or provider lookup. */
 export function createPinnedLinguisticReader(entries: readonly GovernedLexiconEntry[], authority: {
@@ -52,12 +59,24 @@ export function createPinnedLinguisticReader(entries: readonly GovernedLexiconEn
 }): LinguisticLexiconStore {
   const snapshot = structuredClone(entries);
   const { ownerUserId, revision, lexicalAtUtc } = authority;
-  return { async load(request) {
+  const reader: LinguisticLexiconStore = { async load(request) {
     if (request.ownerUserId !== ownerUserId || request.revision !== revision ||
         request.now.toISOString() !== lexicalAtUtc || request.locale !== DEFAULT_FOOD_LOCALE)
       throw new TypeError("Material lexical snapshot authority");
     return structuredClone(snapshot);
   } };
+  const load = reader.load;
+  pinnedSnapshotReaders.set(reader, (context) => {
+    const descriptor = Object.getOwnPropertyDescriptor(reader, "load");
+    if (!descriptor || !("value" in descriptor) || descriptor.value !== load || context.ownerUserId !== ownerUserId ||
+        context.lexiconRevision !== revision || context.lexicalAtUtc !== lexicalAtUtc ||
+        typeof context.lexiconSnapshotDigest !== "string") return null;
+    try {
+      return context.lexiconSnapshotDigest === createHash("sha256").update(JSON.stringify(snapshot)).digest("hex")
+        ? Object.freeze({ load }) : null;
+    } catch { return null; }
+  });
+  return reader;
 }
 
 export type LinguisticRequest = {
@@ -80,6 +99,40 @@ export type LinguisticRequest = {
   shouldInterpretResidual?: (observation: Readonly<FoodObservation>) => boolean;
   interpreterVersion?: string;
 };
+
+/** Independently authored synthetic transcript context, diagnostic only.
+ * Equality is not authentication or ASR accuracy. No native caller uses it. */
+export type SyntheticR4TranscriptContext = Readonly<{
+  sourceRef: string; rawText: string; modality: "audio_transcript";
+  ownerUserId: number | null; lexiconRevision: string; lexicalAtUtc: string;
+  transcriptionConfidence: number | null | undefined; reader: LinguisticLexiconStore; lexiconSnapshotDigest: string;
+}>;
+function snapshotSyntheticR4Context(context: SyntheticR4TranscriptContext): SyntheticR4TranscriptContext | null {
+  if (context === null || typeof context !== "object" || types.isProxy(context)) return null;
+  const prototype = Object.getPrototypeOf(context);
+  if (prototype !== Object.prototype && prototype !== null) return null;
+  const keys = ["sourceRef", "rawText", "modality", "ownerUserId", "lexiconRevision", "lexicalAtUtc",
+    "transcriptionConfidence", "reader", "lexiconSnapshotDigest"] as const;
+  const descriptors = Object.getOwnPropertyDescriptors(context);
+  if (Reflect.ownKeys(descriptors).length !== keys.length ||
+      keys.some(key => !descriptors[key] || !("value" in descriptors[key]))) return null;
+  // Only own data values cross this boundary. Exact scalar/reader equality
+  // and the owned snapshot digest below validate the copied shape.
+  return Object.freeze(Object.fromEntries(keys.map(key => [key, descriptors[key].value]))) as SyntheticR4TranscriptContext;
+}
+
+function syntheticR4TranscriptReader(request: LinguisticRequest, reader: LinguisticLexiconStore,
+  offered: SyntheticR4TranscriptContext): LinguisticLexiconStore | null {
+  const context = snapshotSyntheticR4Context(offered);
+  const [, transcriptModality] = FOOD_INPUT_TYPES;
+  if (!context || context.reader !== reader || context.modality !== transcriptModality ||
+      request.modality !== context.modality || context.sourceRef !== request.sourceRef ||
+      context.rawText !== request.rawText || Buffer.from(request.rawText, "utf8").toString("utf8") !== request.rawText ||
+      context.transcriptionConfidence !== request.transcriptionConfidence ||
+      context.ownerUserId !== request.ownerUserId || context.lexiconRevision !== request.lexiconRevision ||
+      context.lexicalAtUtc !== request.now?.toISOString()) return null;
+  return pinnedSnapshotReaders.get(reader)?.(context) ?? null;
+}
 
 const residualPayload = z.strictObject({
   alternatives: z.array(z.strictObject({
@@ -292,7 +345,7 @@ type MaterialProjection = {
   neutralLiteralMetricText?: typeof NEUTRAL_LITERAL_METRIC_TEXT;
   neutralWritten?: Map<string, NeutralWrittenAffectedMeasure>;
   terminalUnbound?: Map<string, TerminalUnboundMeasure>;
-  terminalClauseBatch?: { scopes: Span[]; compose?: true };
+  terminalClauseBatch?: { scopes: Span[]; compose?: true; syntheticTranscript?: true };
   facts: Map<string, ExplicitIngredientMeasure | ExplicitIngredientNegation | ExplicitIngredientAffirmation | null>;
   proveUnmeasuredAffirmation?: true;
   withheld: Map<number, AffectedMaterial>;
@@ -949,7 +1002,8 @@ export async function comprehendFoodLanguage(
         const conflict = (entry: GovernedLexiconEntry) =>
           slots.has(foldFoodSurface(entry.normalizedTerm)) || slots.has(foldFoodSurface(entry.term));
         const qualifiers = observation.identityHints.qualifiers;
-        const ownerRole = material.terminalClauseBatch?.compose && request.modality === textModality
+        const ownerRole = material.terminalClauseBatch?.compose &&
+          (request.modality === textModality || material.terminalClauseBatch.syntheticTranscript === true)
           ? exactConstituentRole(entries, owner.text, request.ownerUserId, now) : null;
         const ingredientRole = ownerRole
           ? exactConstituentRole(entries, constituent.text, request.ownerUserId, now) : null;
@@ -1268,6 +1322,12 @@ export function diagnoseFoodMaterialClarificationEvidence(
 ): Promise<TerminalUnboundLanguageResult>;
 export function diagnoseFoodMaterialClarificationEvidence(
   request: LinguisticRequest, lexicon: LinguisticLexiconStore,
+  governedTerminalMetricText: undefined, boundUnmeasuredAffirmation: undefined,
+  terminalProfile: typeof TERMINAL_MATERIAL_CLAUSE_COMPOSITION,
+  syntheticTranscript: SyntheticR4TranscriptContext,
+): Promise<TerminalUnboundLanguageResult>;
+export function diagnoseFoodMaterialClarificationEvidence(
+  request: LinguisticRequest, lexicon: LinguisticLexiconStore,
   governedTerminalMetricText?: GovernedTerminalMetricSelector,
   boundUnmeasuredAffirmation?: typeof BOUND_UNMEASURED_AFFIRMATION,
 ): Promise<FoodMaterialClarificationLanguageResult>;
@@ -1276,6 +1336,7 @@ export async function diagnoseFoodMaterialClarificationEvidence(
   governedTerminalMetricText?: GovernedTerminalMetricSelector,
   boundUnmeasuredAffirmation?: typeof BOUND_UNMEASURED_AFFIRMATION,
   terminalProfile?: typeof NEUTRAL_LITERAL_METRIC_TEXT | typeof TERMINAL_UNBOUND_METRIC | typeof TERMINAL_METRIC_CLAUSE_BATCH | typeof TERMINAL_CONSTITUENT_METRIC | typeof TERMINAL_MATERIAL_CLAUSE_COMPOSITION,
+  syntheticTranscript?: SyntheticR4TranscriptContext,
 ): Promise<FoodMaterialClarificationLanguageResult | NeutralFoodMaterialClarificationLanguageResult | TerminalUnboundLanguageResult> {
   if (!(request.now instanceof Date) || !Number.isFinite(request.now.getTime()) ||
       terminalProfile !== undefined && (terminalProfile !== NEUTRAL_LITERAL_METRIC_TEXT &&
@@ -1286,8 +1347,13 @@ export async function diagnoseFoodMaterialClarificationEvidence(
   }
   const snapshot = { ...request, now: new Date(request.now.getTime()) };
   const compose = terminalProfile === TERMINAL_MATERIAL_CLAUSE_COMPOSITION;
+  const admittedTranscriptReader = syntheticTranscript !== undefined && compose
+    ? syntheticR4TranscriptReader(snapshot, lexicon, syntheticTranscript) : null;
+  if (syntheticTranscript !== undefined && !admittedTranscriptReader)
+    return { ok: false, reason: "unsupported-input" };
   const terminalClauseBatch = terminalProfile === TERMINAL_METRIC_CLAUSE_BATCH || compose
-    ? { scopes: [] as Span[], ...(compose ? { compose: true } as const : {}) } : undefined;
+    ? { scopes: [] as Span[], ...(compose ? { compose: true } as const : {}),
+      ...(syntheticTranscript !== undefined ? { syntheticTranscript: true } as const : {}) } : undefined;
   const governedTerminalV2Matches = governedTerminalMetricText === GOVERNED_TERMINAL_METRIC_TEXT_V2 || terminalClauseBatch
     ? new Set<string>() : undefined;
   if (governedTerminalV2Matches && boundUnmeasuredAffirmation !== undefined)
@@ -1300,7 +1366,7 @@ export async function diagnoseFoodMaterialClarificationEvidence(
     ? new Map<string, NeutralWrittenAffectedMeasure>() : undefined;
   const terminalUnbound = terminalProfile === TERMINAL_UNBOUND_METRIC || terminalClauseBatch || terminalProfile === TERMINAL_CONSTITUENT_METRIC
     ? new Map<string, TerminalUnboundMeasure>() : undefined;
-  const result = await collectFoodMaterialLanguage(snapshot, lexicon, {
+  const result = await collectFoodMaterialLanguage(snapshot, admittedTranscriptReader ?? lexicon, {
     pending, written, affectedWritten, governedTerminalMetricText, governedTerminalV2Matches,
     neutralLiteralMetricText, neutralWritten, terminalUnbound, terminalClauseBatch,
     proveUnmeasuredAffirmation: compose || boundUnmeasuredAffirmation === BOUND_UNMEASURED_AFFIRMATION ? true : undefined,
@@ -1500,7 +1566,7 @@ async function collectFoodMaterialLanguage(
     neutralLiteralMetricText?: typeof NEUTRAL_LITERAL_METRIC_TEXT;
     neutralWritten?: Map<string, NeutralWrittenAffectedMeasure>;
     terminalUnbound?: Map<string, TerminalUnboundMeasure>;
-    terminalClauseBatch?: { scopes: Span[]; compose?: true };
+    terminalClauseBatch?: { scopes: Span[]; compose?: true; syntheticTranscript?: true };
   } = {},
 ): Promise<FoodMaterialLanguageResult> {
   const [textModality, transcriptModality] = FOOD_INPUT_TYPES;

@@ -63,8 +63,13 @@ export const CANONICAL_ADR_PATH =
 // unnumbered §4 subsection records only the authorized inactive diagnostic.
 // No historical corpus label, declared reference or acceptance changes.
 // Independent reference-source review and CI remain required.
+// #1341/#1298: synthetic transcript/material-relation complement, 2027-01-02.
+// Previous edition: c86ecba2265101d1818e1dd957cdb6f0569996476ab9fe9dec4629648ee4ae58.
+// All 121 numbered headings and full text of 20 sections in the unchanged
+// 172 reference declarations retain exact bytes. Only the forward
+// unnumbered §4 diagnostic subsection extends; no historic corpus credit.
 export const CANONICAL_ADR_SHA256 =
-  "c86ecba2265101d1818e1dd957cdb6f0569996476ab9fe9dec4629648ee4ae58";
+  "df964a1a7f8b633830eed7e01f896cc63eca6e6c74067e1c6d0516d947d24caa";
 
 export interface CanonicalReference {
   readonly path: string;

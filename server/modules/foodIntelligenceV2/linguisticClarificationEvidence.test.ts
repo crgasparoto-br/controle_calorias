@@ -1,7 +1,10 @@
 import { inspectInactiveOriginalClarificationDisposition } from "./whatsappR4OriginalClarificationDisposition.preview";
 import { describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
 import {
   diagnoseFoodMaterialClarificationEvidence,
+  createPinnedLinguisticReader,
+  type SyntheticR4TranscriptContext,
   diagnoseNeutralLiteralMeasure,
   NEUTRAL_LITERAL_METRIC_TEXT,
   TERMINAL_UNBOUND_METRIC,
@@ -1001,6 +1004,140 @@ describe("one inactive R4 composition of complete independently hard clauses", (
       const result = await select(clause + "; 15 g de Nabo", "text", roles);
       expect("observations" in result && result.observations.some(row => row.materialClaims.some(claim =>
         claim.kind === "ingredient" && claim.amount?.value === 5))).toBe(false);
+    }
+  });
+
+  it("requires an exact independent synthetic transcript context on the same canonical composition", async () => {
+    const raw = "Crepe com açúcar 5 g; Café com açúcar 2,5 g";
+    const input = { ...request(raw), sourceRef: "fixture:authored-transcript-r4", modality: "audio_transcript" as const,
+      ownerUserId: 7, transcriptionConfidence: 0.61 };
+    const makeReader = (entries: GovernedLexiconEntry[] = roles) => createPinnedLinguisticReader(entries,
+      { ownerUserId: input.ownerUserId, revision: input.lexiconRevision, lexicalAtUtc: input.now!.toISOString() });
+    const reader = makeReader();
+    const snapshotDigest = (entries: GovernedLexiconEntry[]) => createHash("sha256").update(JSON.stringify(entries)).digest("hex");
+    const context: SyntheticR4TranscriptContext = Object.freeze({
+      sourceRef: "fixture:authored-transcript-r4", rawText: raw, modality: "audio_transcript",
+      ownerUserId: 7, lexiconRevision: "test-only:written-measure", lexicalAtUtc: "2026-11-27T00:00:00.000Z",
+      transcriptionConfidence: 0.61, reader, lexiconSnapshotDigest: snapshotDigest(roles),
+    });
+    const old = await diagnoseFoodMaterialClarificationEvidence(input, reader,
+      undefined, undefined, TERMINAL_MATERIAL_CLAUSE_COMPOSITION);
+    if (old.ok || old.reason !== "unproven-material") throw Error("old text-only selector must withhold");
+    expect(old.observations).toEqual([]);
+    expect(old.affected).toHaveLength(2);
+    const run = (candidate = context, selectedReader = reader, source = input) =>
+      diagnoseFoodMaterialClarificationEvidence(source, selectedReader,
+        undefined, undefined, TERMINAL_MATERIAL_CLAUSE_COMPOSITION, candidate);
+    const result = await run();
+    if (!result.ok) throw Error("expected exact synthetic transcript association");
+    expect(result.observations).toHaveLength(2);
+    const sourceSpans = [[0, 5, 10, 16, 17, 20, 5], [22, 26, 31, 37, 38, 43, 2.5]] as const;
+    for (const [i, [ownerStart, ownerEnd, ingredientStart, ingredientEnd, amountStart, amountEnd, value]] of sourceSpans.entries()) {
+      const row = result.observations[i];
+      expect(row.rawInput).toBe(raw);
+      expect(row.modality).toBe("audio_transcript");
+      expect(row.materialClaims).toMatchObject([{ kind: "ingredient",
+        binding: { status: "bound", ownerObservationId: row.observationId }, ingredient: { name: "açúcar" },
+        amount: { value, unit: "g" } }]);
+      expect(row.quantityHints.value).toBeNull();
+      for (const [field, start, end, literal] of [
+        ["identity.foodName", ownerStart, ownerEnd, raw.slice(ownerStart, ownerEnd)],
+        ["material.ingredient", ingredientStart, ingredientEnd, "açúcar"],
+        ["material.amount", amountStart, amountEnd, value],
+      ] as const) expect(row.evidence.find(e => e.field === field && e.origin === "transcription")).toMatchObject({
+        value: literal, origin: "transcription", confidence: 0.61, verified: false,
+        anchor: { sourceRef: input.sourceRef, span: { start, end }, region: null },
+      });
+    }
+    expect(parseFoodMaterialClarificationObservationBatch(result.observations).ok).toBe(true);
+    const text = await select(raw, "text", roles);
+    if (!text.ok) throw Error("expected prior explicit text role");
+    const tuple = (row: FoodMaterialClarificationObservation) => {
+      const claim = row.materialClaims[0];if (claim.kind !== "ingredient" || !claim.amount) throw Error("bound measure");
+      return [row.identityHints.foodName, claim.ingredient.name, claim.amount.value, claim.amount.unit];
+    };
+    expect(result.observations.map(tuple)).toEqual(text.observations.map(tuple));
+    for (const wrong of [
+      { ...context, sourceRef: "fixture:other-source" }, { ...context, rawText: raw.replace("5 g", "6 g") },
+      { ...context, ownerUserId: 8 }, { ...context, lexiconRevision: "foreign" },
+      { ...context, lexicalAtUtc: "2026-11-28T00:00:00.000Z" }, { ...context, transcriptionConfidence: null },
+      { ...context, modality: "text" }, { ...context, extra: true }, { ...context, lexiconSnapshotDigest: "0".repeat(64) }, null, {},
+    ]) expect(await run(wrong as SyntheticR4TranscriptContext)).toEqual({ ok: false, reason: "unsupported-input" });
+    expect(await run(context, makeReader())).toEqual({ ok: false, reason: "unsupported-input" });
+    const counterfeit = { load: reader.load };
+    for (const symbol of Object.getOwnPropertySymbols(reader))
+      Object.defineProperty(counterfeit, symbol, Object.getOwnPropertyDescriptor(reader, symbol)!);
+    expect(await run({ ...context, reader: counterfeit }, counterfeit)).toEqual({ ok: false, reason: "unsupported-input" });
+    // A reflected verifier property would permit replacement, not just
+    // copying the genuine closure. None is exposed by the actual reader.
+    const reflectedForgery = { load: async () => roles.filter(row => row.term !== "açúcar") };
+    for (const symbol of Object.getOwnPropertySymbols(reader))
+      Object.defineProperty(reflectedForgery, symbol, { value: () => true });
+    Object.defineProperty(reflectedForgery, Symbol("pinned-linguistic-snapshot-matches"), { value: () => true });
+    expect(await run({ ...context, reader: reflectedForgery }, reflectedForgery))
+      .toEqual({ ok: false, reason: "unsupported-input" });
+    expect(Object.getOwnPropertySymbols(reader)).toEqual([]);
+    expect(Object.keys(reader)).toEqual(["load"]);
+    const originalLoad = reader.load;
+    let contextGetterCalls = 0;
+    const accessor = { ...context };
+    Object.defineProperty(accessor, "lexiconSnapshotDigest", { enumerable: true, get() {
+      contextGetterCalls++;
+      reader.load = async () => roles.filter(row => row.term !== "açúcar");
+      return context.lexiconSnapshotDigest;
+    } });
+    expect(await run(accessor)).toEqual({ ok: false, reason: "unsupported-input" });
+    expect(contextGetterCalls).toBe(0);
+    expect(reader.load).toBe(originalLoad);
+    const accessorReader = makeReader(), accessorLoad = accessorReader.load;
+    let readerGetterCalls = 0;
+    Object.defineProperty(accessorReader, "load", { enumerable: true, get() {
+      readerGetterCalls++;
+      return accessorLoad;
+    } });
+    expect(await run({ ...context, reader: accessorReader }, accessorReader))
+      .toEqual({ ok: false, reason: "unsupported-input" });
+    expect(readerGetterCalls).toBe(0);
+    let proxyTraps = 0;
+    const proxyContext = new Proxy(context, { ownKeys(target) {
+      proxyTraps++;
+      return Reflect.ownKeys(target);
+    } });
+    expect(await run(proxyContext)).toEqual({ ok: false, reason: "unsupported-input" });
+    expect(proxyTraps).toBe(0);
+    const changedReader = makeReader();
+    changedReader.load = async () => { throw Error("changed pinned reader must not run"); };
+    expect(await run({ ...context, reader: changedReader }, changedReader)).toEqual({ ok: false, reason: "unsupported-input" });
+    const { transcriptionConfidence: _missing, ...incomplete } = context;
+    expect(await run(incomplete as SyntheticR4TranscriptContext)).toEqual({ ok: false, reason: "unsupported-input" });
+    expect(await diagnoseFoodMaterialClarificationEvidence({ ...input, modality: "text" }, reader,
+      undefined, undefined, TERMINAL_MATERIAL_CLAUSE_COMPOSITION, context)).toEqual({ ok: false, reason: "unsupported-input" });
+    const foreign = { load: async () => { throw Error("unbound reader must not run"); } };
+    expect(await run({ ...context, reader: foreign }, foreign)).toEqual({ ok: false, reason: "unsupported-input" });
+    const stale = createPinnedLinguisticReader(roles,{ownerUserId:7,revision:input.lexiconRevision,lexicalAtUtc:"2026-11-26T00:00:00.000Z"});
+    expect(await run({ ...context, reader: stale }, stale)).toEqual({ ok: false, reason: "unsupported-input" });
+    for (const source of [
+      { ...input, sourceRef: "fixture:other-source" }, { ...input, rawText: raw.replace("5 g", "6 g") },
+      { ...input, rawText: raw.normalize("NFD") },
+      { ...input, ownerUserId: 8 }, { ...input, lexiconRevision: "foreign" },
+      { ...input, now: new Date("2026-11-28T00:00:00.000Z") }, { ...input, transcriptionConfidence: 0.5 },
+    ]) expect(await run(context, reader, source)).toEqual({ ok: false, reason: "unsupported-input" });
+    const broken = raw + "\uD800";
+    expect(await run({ ...context, rawText: broken }, reader, { ...input, rawText: broken }))
+      .toEqual({ ok: false, reason: "unsupported-input" });
+    for (const entries of [
+      roles.filter(row => row.term !== "açúcar"),
+      roles.map(row => row.term === "açúcar" ? { ...row, current: false } : row),
+      roles.map(row => row.term === "açúcar" ? { ...row, userId: 8 } : row),
+      roles.map(row => row.term === "açúcar" ? { ...row, validTo: new Date("2026-11-26T00:00:00.000Z") } : row),
+      [...roles, { ...roles[2], id: 97, targetRef: "fixture:competing" }],
+    ]) {
+      const pinned = makeReader(entries);
+      expect(await run({ ...context, reader: pinned }, pinned)).toEqual({ ok: false, reason: "unsupported-input" });
+      const held = await run({ ...context, reader: pinned, lexiconSnapshotDigest: snapshotDigest(entries) }, pinned);
+      if (held.ok || held.reason !== "unproven-material") throw Error("unproved ingredient role");
+      expect(held.observations).toEqual([]);
+      expect(held.affected).toHaveLength(2);
     }
   });
 
