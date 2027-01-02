@@ -978,7 +978,7 @@ export type MaterialSegmentSyntax = {
   possibleLateVetoScope?: Span;
   pendingIncrement?: PendingIncrementCue;
   ambiguousCommaWritten?: WrittenClarificationPrefix;
-  terminalConstituentMeasure?: { owner: Segment; constituent: Segment; measure: WrittenClarificationPrefix["measure"]; unitLiteral: string };
+  terminalConstituentMeasure?: { owner: Segment; constituent: Segment; operator: Segment; measure: WrittenClarificationPrefix["measure"]; unitLiteral: string };
 };
 
 /** Segmentação por offsets UTF-16 do ORIGINAL, sem split sobre vírgula decimal.
@@ -1546,7 +1546,9 @@ export function splitFoodSurface(
           simpleName.test(constituent.text) &&
           !nonNominalWord.test(foldFoodSurface(owner.text)) &&
           !nonNominalWord.test(foldFoodSurface(constituent.text))) {
-        terminalConstituentMeasure = { owner, constituent, measure: proof.measure, unitLiteral: proof.unitLiteral };
+        terminalConstituentMeasure = { owner, constituent,
+          operator: { text: op[0], start: op.index, end: op.index + op[0].length },
+          measure: proof.measure, unitLiteral: proof.unitLiteral };
       }
     }
     const remainder = found?.remainder;

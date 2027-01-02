@@ -56,8 +56,15 @@ export const CANONICAL_ADR_PATH =
 // without owner attribution. No historical labels, sections, fixtures,
 // outputs, or criteria are changed. Independent reference-source review and
 // CI are required before integration; this pin is not an acceptance result.
+// #1341/#1298: inactive canonical R4 composition, 2027-01-02.
+// Previous edition: e8750f1dde65219e2bf53558414ef6804a401aeecf0df26b4cc0faf5c47730d6.
+// Rechecked 121 numbered headings and 172 declarations (20 distinct);
+// all headings and complete declared sections unchanged. The forward
+// unnumbered §4 subsection records only the authorized inactive diagnostic.
+// No historical corpus label, declared reference or acceptance changes.
+// Independent reference-source review and CI remain required.
 export const CANONICAL_ADR_SHA256 =
-  "e8750f1dde65219e2bf53558414ef6804a401aeecf0df26b4cc0faf5c47730d6";
+  "c86ecba2265101d1818e1dd957cdb6f0569996476ab9fe9dec4629648ee4ae58";
 
 export interface CanonicalReference {
   readonly path: string;
