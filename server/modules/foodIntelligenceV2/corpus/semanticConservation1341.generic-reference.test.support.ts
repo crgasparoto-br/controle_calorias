@@ -2,7 +2,11 @@
 import { z } from "zod";
 import { FOOD_CONTRACT_LIMITS as limits } from "../contracts";
 import { hasSourceUtf16Boundary } from "./sourceUtf16Boundary";
-import { parseFoodMaterialObservationBatch, type FoodMaterialObservation } from "../schemas";
+import { parseFoodMaterialObservationBatch, parseFoodMaterialClarificationObservationBatch,
+  type FoodMaterialObservation, type FoodMaterialClarificationObservation } from "../schemas";
+import { foodAnchorSchema } from "../schemaShared";
+import { parseTerminalUnboundMeasure, parseWrittenAffectedMeasure, type TerminalUnboundMeasure } from "../materialObservationSchemas";
+import { TERMINAL_CONSTITUENT_METRIC, isCompleteHardSemicolonPartition } from "../linguisticSurface";
 import {
   individualMaterialProofPrimitives as h, type IndividualMaterialInput as Input, type IndividualMaterialSpan as Span,
   type MaterialProofInputs, type MaterialProofReference, type SealedMaterialProof,
@@ -11,7 +15,10 @@ import {
 export const genericReferenceProfile = "a3-generic-reference-v1";
 export const genericReferenceProfileV2 = "a3-generic-reference-v2";
 export const genericReferenceProfileV3 = "a3-generic-reference-v3";
-type Profile=typeof genericReferenceProfile|typeof genericReferenceProfileV2|typeof genericReferenceProfileV3;
+// R4 is a distinct capture wire of the SAME authored reference/comparator.
+export const genericReferenceProfileR4 = "a3-generic-reference-r4-v1";
+type Profile=typeof genericReferenceProfile|typeof genericReferenceProfileV2|typeof genericReferenceProfileV3|typeof genericReferenceProfileR4;
+const hasOwnerAlternatives=(profile:Profile)=>profile===genericReferenceProfileV3||profile===genericReferenceProfileR4;
 const wire = "r3-pending-increment-v2";
 const ownerWire = "r3-pending-owner-alternatives-v1";
 const manifestSchema=h.manifestSchema.extend({profile:z.literal(genericReferenceProfile),lexicalAtUtc:h.lexicalUtc});
@@ -20,8 +27,30 @@ const manifestSchemaV2=h.manifestSchema.extend({profile:z.literal(genericReferen
 const receiptSchemaV2=h.receiptSchema.extend({profile:z.literal(genericReferenceProfileV2),lexicalAtUtc:h.lexicalUtc});
 const manifestSchemaV3=h.manifestSchema.extend({profile:z.literal(genericReferenceProfileV3),lexicalAtUtc:h.lexicalUtc});
 const receiptSchemaV3=h.receiptSchema.extend({profile:z.literal(genericReferenceProfileV3),lexicalAtUtc:h.lexicalUtc});
-type Manifest=z.infer<typeof manifestSchema>|z.infer<typeof manifestSchemaV2>|z.infer<typeof manifestSchemaV3>;
+const manifestSchemaR4=h.manifestSchema.extend({profile:z.literal(genericReferenceProfileR4),lexicalAtUtc:h.lexicalUtc});
+const receiptSchemaR4=h.receiptSchema.extend({profile:z.literal(genericReferenceProfileR4),lexicalAtUtc:h.lexicalUtc});
+type Manifest=z.infer<typeof manifestSchema>|z.infer<typeof manifestSchemaV2>|z.infer<typeof manifestSchemaV3>|z.infer<typeof manifestSchemaR4>;
+const r4Affected=z.strictObject({observationId:z.string().min(1).max(200),surfaceSpan:foodAnchorSchema,
+  pendingObservation:z.unknown().optional(),terminalUnboundMeasure:z.unknown().optional(),writtenMeasureForClarification:z.unknown().optional()});
+const r4Observations=z.array(z.unknown()).max(limits.observations);
+const r4ResultSchema=z.union([
+  z.strictObject({ok:z.literal(true),observations:r4Observations}),
+  z.strictObject({ok:z.literal(false),reason:z.literal("unproven-material"),observations:r4Observations,
+    affected:z.array(r4Affected).min(1).max(limits.observations)}),
+  z.strictObject({ok:z.literal(false),reason:z.enum(["unsupported-input","invalid-material-observations"])}),
+]);
+const r4OutputsSchema=z.array(z.strictObject({id:z.string().regex(/^[0-9a-f]{32}$/u),result:r4ResultSchema})).max(200);
 type LexicalRoles=ReturnType<typeof h.lexicalRolesFor>;
+type R4RoleProof=(literal:string)=>boolean;
+function r4RoleProof(snapshot:Uint8Array,roles:LexicalRoles):R4RoleProof{
+  const rows=h.decode(snapshot,z.array(h.lexicalRow.extend({term:z.string()})).max(5000),"r4-lexicon");
+  return literal=>{
+    const key=h.spelling(literal);
+    const role=h.uniqueNominalRole(key,roles);
+    const matches=rows.filter(row=>h.spelling(row.normalizedTerm)===key||h.spelling(row.term)===key);
+    return !!role&&matches.length===1&&matches[0].id===role.id&&rows.filter(row=>row.id===role.id).length===1;
+  };
+}
 const localId=z.string().min(1).max(100);
 const bounded=z.string().min(1).max(limits.rawText);
 const roles=z.enum(["separator","connector","discourse","unknown","name","ingredient","numeral","unit","portion","qualifier","negation","increment","operation","context","clarification"]);
@@ -63,7 +92,8 @@ type Owner=Extract<Fact,{kind:"owner"}>;
 type Increment=Extract<Fact,{kind:"increment"}>;
 type Kind=Fact["kind"];
 type PreparedRow={input:Input;atoms:Map<string,Atom>;facts:Map<string,Fact>};
-type Actual={id:string;scope:Span;row?:FoodMaterialObservation;pending:boolean};
+type ProofObservation=FoodMaterialObservation|FoodMaterialClarificationObservation;
+type Actual={id:string;scope:Span;row?:ProofObservation;pending:boolean;terminal?:TerminalUnboundMeasure};
 type Status="PROVED"|"PROVED_PENDING"|"MISSING"|"MISMATCH"|"UNSUPPORTED";
 type Finding={status:Status;reason:string};
 type Clock={expectedLexicalAtUtc:string};
@@ -213,13 +243,15 @@ function prepared(config:Pins,profile:Profile){
   h.pin(config.manifest,config.pinnedManifestSha256,"manifest");
   const manifest=profile===genericReferenceProfile?h.decode(config.manifest,manifestSchema,"manifest"):
     profile===genericReferenceProfileV2?h.decode(config.manifest,manifestSchemaV2,"manifest"):
-    h.decode(config.manifest,manifestSchemaV3,"manifest");
+    profile===genericReferenceProfileV3?h.decode(config.manifest,manifestSchemaV3,"manifest"):
+    h.decode(config.manifest,manifestSchemaR4,"manifest");
   if(manifest.lexicalAtUtc!==config.expectedLexicalAtUtc)fail("clock-pin");
   return {manifest,inputs:h.verifyInputBytes(config,manifest)};
 }
 export function prepareGenericReferenceInputs(config:Pins){return prepareGenericReferenceInputsFor(config,genericReferenceProfile);}
 export function prepareGenericReferenceInputsV2(config:Pins){return prepareGenericReferenceInputsFor(config,genericReferenceProfileV2);}
 export function prepareGenericReferenceInputsV3(config:Pins){return prepareGenericReferenceInputsFor(config,genericReferenceProfileV3);}
+export function prepareGenericReferenceInputsR4(config:Pins){return prepareGenericReferenceInputsFor(config,genericReferenceProfileR4);}
 function prepareGenericReferenceInputsFor(config:Pins,profile:Profile){
   const {manifest,inputs}=prepared(config,profile);
   return {lexiconRevision:manifest.lexiconRevision,inputs:[...inputs.values()].map(x=>({id:x.id,rawText:x.text,modality:x.modality,sourceRef:h.sourceRef(x)}))};
@@ -286,6 +318,7 @@ function references(manifest:Manifest,inputs:Map<string,Input>,bytes:Uint8Array)
 export function preflightGenericReference(config:Reference){return preflightGenericReferenceFor(config,genericReferenceProfile);}
 export function preflightGenericReferenceV2(config:Reference){return preflightGenericReferenceFor(config,genericReferenceProfileV2);}
 export function preflightGenericReferenceV3(config:Reference){return preflightGenericReferenceFor(config,genericReferenceProfileV3);}
+export function preflightGenericReferenceR4(config:Reference){return preflightGenericReferenceFor(config,genericReferenceProfileR4);}
 function preflightGenericReferenceFor<P extends Profile>(config:Reference,profile:P){
   const {manifest,inputs}=prepared(config,profile);
   if(manifest.comparatorSha!==config.comparatorCheckoutSha)fail("comparator-checkout");
@@ -309,8 +342,52 @@ export const genericWireCapabilities={
     increment:"OWNER_UNKNOWN_OR_EXACT_OWNER_ALTERNATIVES",qualifier:"UNSUPPORTED",clarification:"UNSUPPORTED",operation:"UNSUPPORTED",
     context:"UNSUPPORTED",unknown:"UNSUPPORTED",discourse:"UNSUPPORTED",connector:"UNSUPPORTED",
   },
+  "r4-canonical-material":{
+    owner:"STRICT_NOMINAL",quantity:"EXACT_BOUND_OR_PENDING_OR_UNASSIGNED_LITERAL",ingredient:"MEASURED_OR_GOVERNED_AFFIRMATION",negation:"LOCAL_BOUND",
+    increment:"OWNER_UNKNOWN_OR_EXACT_OWNER_ALTERNATIVES",qualifier:"UNSUPPORTED",clarification:"UNSUPPORTED",operation:"UNSUPPORTED",
+    context:"UNSUPPORTED",unknown:"UNSUPPORTED",discourse:"UNSUPPORTED",connector:"UNSUPPORTED",
+  },
 } as const;
 type CapturedResult=z.infer<typeof h.outputsSchema>[number]["result"]|z.infer<typeof h.ownerAlternativeOutputsSchema>[number]["result"];
+function capturedR4(input:Input,revision:string,result:z.infer<typeof r4ResultSchema>):Actual[]{
+  if(!("observations" in result))return fail("r4-producer-technical-"+result.reason);
+  const affected="affected" in result?result.affected:[];
+  if(result.observations.length+affected.length>limits.observations)fail("occurrence-budget");
+  const children=affected.flatMap(row=>row.pendingObservation===undefined?[]:[row.pendingObservation]);
+  const parsed=parseFoodMaterialClarificationObservationBatch([...result.observations,...children]);
+  if(!parsed.ok)return fail("invalid-r4-wire");
+  const ordinary=parsed.value.slice(0,result.observations.length),pending=parsed.value.slice(ordinary.length);
+  h.verifyCaptureProvenance(input,revision,parsed.value);
+  const ids=new Set(ordinary.map(row=>row.observationId));
+  if(ids.size!==ordinary.length||ordinary.some(row=>row.materialClaims.some(claim=>claim.binding.status!=="bound")))
+    fail("ordinary-pending");
+  let childIndex=0;
+  const actual:Actual[]=ordinary.map(row=>({id:row.observationId,scope:h.scopeOf(input,row.surfaceSpan),row,pending:false}));
+  for(const a of affected){
+    const scope=h.scopeOf(input,a.surfaceSpan);
+    if(ids.has(a.observationId))fail("affected-duplicate");ids.add(a.observationId);
+    const child=a.pendingObservation===undefined?undefined:pending[childIndex++];
+    if(a.pendingObservation!==undefined&&(!child||child.observationId!==a.observationId||!h.same(child.surfaceSpan.span,scope)||
+      child.materialClaims.some(claim=>claim.binding.status!=="unresolved")))fail("pending-parent");
+    const descriptors=[a.pendingObservation,a.terminalUnboundMeasure,a.writtenMeasureForClarification].filter(value=>value!==undefined);
+    if(descriptors.length>1)fail("affected-evidence-conflict");
+    let terminal:TerminalUnboundMeasure|undefined;
+    if(a.terminalUnboundMeasure!==undefined){
+      const plain=parseTerminalUnboundMeasure(a.terminalUnboundMeasure,input.text,a.surfaceSpan);
+      const constituent=parseTerminalUnboundMeasure(a.terminalUnboundMeasure,input.text,a.surfaceSpan,TERMINAL_CONSTITUENT_METRIC);
+      if(Boolean(plain)===Boolean(constituent))return fail("terminal-literal-proof");
+      terminal=plain??constituent??undefined;
+    }
+    if(a.writtenMeasureForClarification!==undefined&&
+      !parseWrittenAffectedMeasure(a.writtenMeasureForClarification,input.text,a.surfaceSpan))fail("written-affected-proof");
+    actual.push({id:a.observationId,scope,row:child,pending:true,...(terminal?{terminal}:{})});
+  }
+  if(pending.length!==childIndex)fail("pending-parent");
+  const ordered=[...actual].sort((a,b)=>a.scope.start-b.scope.start);
+  if(!isCompleteHardSemicolonPartition(input.text,ordered.map(a=>({...a.scope,text:h.literal(input,a.scope)})))||
+    ordered.some((a,i)=>a.id!==h.sourceRef(input).slice(0,145)+":obs:"+i))fail("r4-source-partition");
+  return actual;
+}
 function captured(input:Input,revision:string,result:CapturedResult,profile:Profile):Actual[]{
   if(result.diagnosticProfile!==(profile===genericReferenceProfileV3?ownerWire:wire)||!("observations" in result))fail("unsupported-wire-or-technical");
   const affected="affected" in result?result.affected:[];
@@ -348,7 +425,7 @@ function ownerCapable(ref:PreparedRow,owner:Owner):owner is Owner&{nameKey:strin
 }
 function explicitOwnerCapability(ref:PreparedRow,f:Increment,profile:Profile){
   const b=f.binding;
-  return profile===genericReferenceProfileV3&&b.status==="unresolved"&&b.reason==="owner_ambiguous"&&
+  return hasOwnerAlternatives(profile)&&b.status==="unresolved"&&b.reason==="owner_ambiguous"&&
     f.operand===null&&b.alternatives.length>=2&&b.alternatives.every(a=>{
       const owner=factFor(ref,a.owner,"owner");
       return a.target===null&&ownerCapable(ref,owner)&&owner.scope.end<=f.scope.start&&
@@ -363,11 +440,13 @@ function incrementCapable(ref:PreparedRow,f:Increment,profile:Profile){
 function proofCapable(ref:PreparedRow,f:Fact,profile:Profile):boolean{
   switch(f.kind){
     case "owner":return ownerCapable(ref,f);
-    case "ingredient":return ownerCapable(ref,factFor(ref,f.owner,"owner"))&&exact(quantityFor(ref,f.id));
+    case "ingredient":return ownerCapable(ref,factFor(ref,f.owner,"owner"))&&(exact(quantityFor(ref,f.id))||
+      profile===genericReferenceProfileR4&&!quantityFor(ref,f.id));
     case "negation":return ownerCapable(ref,factFor(ref,f.owner,"owner"));
     case "increment":return incrementCapable(ref,f,profile);
     case "quantity":
-      if(f.target.id===null||!exact(f))return false;
+      if(!exact(f))return false;
+      if(f.target.id===null)return profile===genericReferenceProfileR4&&f.target.kind==="unassigned";
       if(f.target.kind==="owner")return ownerCapable(ref,factFor(ref,f.target.id,"owner"));
       if(f.target.kind==="ingredient")return proofCapable(ref,factFor(ref,f.target.id,"ingredient"),profile);
       if(f.target.kind==="increment")return incrementCapable(ref,factFor(ref,f.target.id,"increment"),profile);
@@ -377,19 +456,38 @@ function proofCapable(ref:PreparedRow,f:Fact,profile:Profile):boolean{
 }
 type RecordFinding=(id:string,status:Status,reason:string)=>void;
 function sameRole(row:PreparedRow,id:string){return row.atoms.get(id)!.span;}
-function scopeContains(scope:Span,row:FoodMaterialObservation){return row.surfaceSpan.span!==null&&h.inside(scope,row.surfaceSpan.span);}
+function scopeContains(scope:Span,row:ProofObservation){return row.surfaceSpan.span!==null&&h.inside(scope,row.surfaceSpan.span);}
 // A same-name S2 variant is a hypothesis/transport decoration, not a
 // nutritional or canonical-identity expectation of this generic reference.
 // Derive the only permissible witness from the pinned snapshot and authored
 // literal. Never take the expected entry ID or variant from the output.
-function pinnedNominalDecoration(ref:PreparedRow,owner:Owner&{nameKey:string},actual:FoodMaterialObservation,roles:LexicalRoles|undefined){
+function pinnedNominalDecoration(ref:PreparedRow,owner:Owner&{nameKey:string},actual:ProofObservation,roles:LexicalRoles|undefined){
   if(!roles||!actual.normalizationPath.some(step=>step.stage==="S2"))return undefined;
   if(h.spelling(ref.atoms.get(owner.name)!.literal)!==owner.nameKey)return undefined;
   const row=h.uniqueNominalRole(owner.nameKey,roles);
   if(!row||row.targetRef===null||actual.normalizationPath.some(step=>step.stage==="S2"&&step.confidence!==row.confidence))return undefined;
   return {entryId:row.id,variant:row.targetRef};
 }
-function proveOwnerGroup(ref:PreparedRow,owner:Owner,actual:FoodMaterialObservation,put:RecordFinding,roles:LexicalRoles|undefined){
+function exactR4ConstituentReference(ref:PreparedRow,owner:Owner,f:Extract<Fact,{kind:"ingredient"}>,
+  amount:Qty|undefined,actual:ProofObservation){
+  const connectors=[...ref.facts.values()].filter((fact):fact is Extract<Fact,{kind:"connector"}>=>
+    fact.kind==="connector"&&fact.relation===f.id);
+  if(connectors.length!==1)return false;
+  const name=sameRole(ref,owner.name),ingredient=sameRole(ref,f.ingredient);
+  const operator=atomFor(ref,connectors[0].atom,"connector").span;
+  const gap=(left:Span,right:Span)=>left.end<right.start&&/^[ \t]+$/u.test(ref.input.text.slice(left.end,right.start));
+  if(h.literal(ref.input,operator).toLowerCase()!=="com"||!gap(name,operator)||!gap(operator,ingredient))return false;
+  if(!amount)return true;
+  if(!exact(amount)||!gap(ingredient,amount.measure))return false;
+  // Reference atoms supply the relation; the native R4 source validator
+  // independently checks that its expected occurrence is a legal witness.
+  return !!parseTerminalUnboundMeasure({profile:"terminal_unbound_metric_v1",writtenNominal:null,
+    binding:{status:"unresolved",reason:"owner_unknown"},
+    measure:{literal:h.literal(ref.input,amount.measure),value:amount.value,unit:amount.unitCode,
+      anchor:{sourceRef:h.sourceRef(ref.input),region:null,span:amount.measure}}},
+    ref.input.text,actual.surfaceSpan,TERMINAL_CONSTITUENT_METRIC);
+}
+function proveOwnerGroup(ref:PreparedRow,owner:Owner,actual:ProofObservation,put:RecordFinding,roles:LexicalRoles|undefined,profile:Profile,roleProof:R4RoleProof|undefined){
   const {input}=ref,q=quantityFor(ref,owner.id);
   const local=[...ref.facts.values()].filter((f):f is Extract<Fact,{kind:"ingredient"|"negation"}>=>(f.kind==="ingredient"||f.kind==="negation")&&f.owner===owner.id);
   const linked=[owner,...(q?[q]:[]),...local,...local.flatMap(f=>{const amount=quantityFor(ref,f.id);return amount?[amount]:[];})];
@@ -408,16 +506,38 @@ function proveOwnerGroup(ref:PreparedRow,owner:Owner,actual:FoodMaterialObservat
   if(q)put(q.id,"PROVED","anchored-whole");
   for(const f of local){
     const amount=quantityFor(ref,f.id);
-    if(f.kind==="ingredient"&&!exact(amount)){
+    const unmeasured=profile===genericReferenceProfileR4&&f.kind==="ingredient"&&!amount;
+    if(f.kind==="ingredient"&&!exact(amount)&&!unmeasured){
       put(f.id,"UNSUPPORTED","unmeasured-ingredient");
       if(amount)put(amount.id,"UNSUPPORTED","unmeasured-ingredient-quantity");
       continue;
     }
+    // The measured postfix and unmeasured affirmation require the two
+    // authored nominal spans to have distinct, admissible lexical witnesses.
+    if(profile===genericReferenceProfileR4&&f.kind==="ingredient"&&(unmeasured||
+      exact(amount)&&sameRole(ref,f.ingredient).end<=amount.measure.start)){
+      const ownerRole=roleProof?.(ref.atoms.get(owner.name)!.literal);
+      const ingredientRole=roleProof?.(ref.atoms.get(f.ingredient)!.literal);
+      if(!ownerRole||!ingredientRole||(!unmeasured&&input.modality!=="text")||
+        !exactR4ConstituentReference(ref,owner,f,amount,actual)){
+        put(f.id,"MISMATCH","constituent-role-or-modality");
+        if(amount)put(amount.id,"MISMATCH","constituent-role-or-modality");
+        continue;
+      }
+    }
     const goldFact=f.kind==="ingredient"&&exact(amount)?{kind:"ingredient-measured" as const,scope:f.scope,owner:gold,
       ingredient:sameRole(ref,f.ingredient),amount:{value:amount.value,unit:amount.unitCode,measure:amount.measure}}:
       f.kind==="negation"?{kind:"negation-local" as const,scope:f.scope,owner:gold,ingredient:sameRole(ref,f.ingredient),operator:sameRole(ref,f.operator)}:null;
-    if(!goldFact)continue;
-    const matches=actual.materialClaims.flatMap((claim,i)=>scopeContains(f.scope,actual)&&h.provesFact(input,{...actual,materialClaims:[claim]},goldFact)?[{claim,i}]:[]);
+    if(!goldFact&&!unmeasured)continue;
+    const matches=actual.materialClaims.flatMap((claim,i)=>{
+      if(!scopeContains(f.scope,actual))return [];
+      const proved=goldFact?h.provesFact(input,{...actual,materialClaims:[claim]},goldFact):
+        claim.kind==="ingredient"&&claim.amount===null&&claim.binding.status==="bound"&&
+        claim.binding.ownerObservationId===actual.observationId&&claim.ingredient.name===ref.atoms.get(f.ingredient)!.literal&&
+        h.proof(input,actual.evidence.find(e=>e.evidenceId===claim.ingredient.evidenceId),
+          "material.ingredient",sameRole(ref,f.ingredient),claim.ingredient.name);
+      return proved?[{claim,i}]:[];
+    });
     if(matches.length!==1||used.has(matches[0].i)){
       put(f.id,"MISMATCH","claim-occurrence");
       if(amount)put(amount.id,"MISMATCH","claim-quantity");continue;
@@ -433,7 +553,7 @@ function proveOwnerGroup(ref:PreparedRow,owner:Owner,actual:FoodMaterialObservat
   if(used.size!==actual.materialClaims.length||actual.evidence.some(e=>e.field.startsWith("material.")?!usedEvidence.has(e.evidenceId):e.field!=="identity.foodName"&&e.field!=="quantity.value"))
     mark("MISMATCH","unreconciled-claim-or-evidence");
 }
-function proveIncrement(ref:PreparedRow,f:Increment,row:FoodMaterialObservation,put:RecordFinding,profile:Profile,
+function proveIncrement(ref:PreparedRow,f:Increment,row:ProofObservation,put:RecordFinding,profile:Profile,
   ownerIds:ReadonlyMap<string,Actual>){
   const q=quantityFor(ref,f.id);
   const mark=(status:Status,reason:string)=>{put(f.id,status,reason);if(q)put(q.id,status,reason);};
@@ -465,7 +585,7 @@ function proveIncrement(ref:PreparedRow,f:Increment,row:FoodMaterialObservation,
   }
   mark("PROVED_PENDING","exact-owner-unknown"); 
 }
-function compareCase(ref:PreparedRow,actual:Actual[],roles:LexicalRoles|undefined,profile:Profile){
+function compareCase(ref:PreparedRow,actual:Actual[],roles:LexicalRoles|undefined,profile:Profile,roleProof?:R4RoleProof){
   const findings=new Map<string,Finding>([...ref.facts.values()].map(f=>[f.id,finding("UNSUPPORTED","not-proven-by-wire-class")]));
   const capable=new Set([...ref.facts.values()].filter(f=>proofCapable(ref,f,profile)).map(f=>f.id));
   const put:RecordFinding=(id,status,reason)=>{findings.set(id,finding(capable.has(id)?status:"UNSUPPORTED",reason));};
@@ -496,11 +616,11 @@ function compareCase(ref:PreparedRow,actual:Actual[],roles:LexicalRoles|undefine
     }
     const i=candidates[0],a=actual[i];used.add(i);
     if(!a.row){mark("MISSING","typed-evidence-absent");return;}
-    if(f.kind==="owner")proveOwnerGroup(ref,f,a.row,put,roles);
+    if(f.kind==="owner")proveOwnerGroup(ref,f,a.row,put,roles,profile,roleProof);
     else proveIncrement(ref,f,a.row,put,profile,ownerIds);
   }
   const facts=[...ref.facts.values()];
-  if(profile===genericReferenceProfileV3){
+  if(hasOwnerAlternatives(profile)){
     const owners=facts.filter((f):f is Owner=>f.kind==="owner");
     owners.forEach(process);
     // An earlier marked owner cannot remain proved if its occurrence was
@@ -524,6 +644,26 @@ function compareCase(ref:PreparedRow,actual:Actual[],roles:LexicalRoles|undefine
   }else{
     for(const f of facts)if(f.kind==="owner"||f.kind==="increment")process(f);
   }
+  if(profile===genericReferenceProfileR4)for(const fact of facts){
+    if(fact.kind!=="quantity"||fact.target.kind!=="unassigned"||!exact(fact))continue;
+    const candidates=actual.flatMap((a,i)=>a.terminal&&h.inside(a.scope,fact.scope)&&
+      h.inside(a.scope,fact.measure)?[i]:[]);
+    considered.set(fact.id,candidates);
+    if(!candidates.length){put(fact.id,"MISSING","unassigned-literal-absent");continue;}
+    if(candidates.length!==1||used.has(candidates[0])){
+      candidates.forEach(i=>{used.add(i);ambiguous.add(i);});
+      put(fact.id,"MISMATCH","duplicate-or-reused-occurrence");continue;
+    }
+    const i=candidates[0],descriptor=actual[i].terminal!;used.add(i);
+    const exactMeasure=h.same(descriptor.measure.anchor.span,fact.measure)&&
+      descriptor.measure.literal===h.literal(ref.input,fact.measure)&&descriptor.measure.value===fact.value&&
+      descriptor.measure.unit===fact.unitCode;
+    put(fact.id,exactMeasure?"PROVED_PENDING":"MISMATCH","unassigned-literal-quantity");
+  }
+  if(profile===genericReferenceProfileR4)for(const fact of facts){
+    if((considered.get(fact.id)??[]).some(i=>ambiguous.has(i)))
+      put(fact.id,"MISMATCH","duplicate-or-reused-occurrence");
+  }
   const extra=actual.length-used.size;
   const proved=(x:Finding)=>x.status==="PROVED"||x.status==="PROVED_PENDING";
   const material=facts.filter(f=>!["operation","context","connector","discourse"].includes(f.kind));
@@ -535,12 +675,12 @@ function compareCase(ref:PreparedRow,actual:Actual[],roles:LexicalRoles|undefine
 // evaluator or source of proof. The considered row may be invalid; only
 // final PROVED/PROVED_PENDING results link an occurrence as proved.
 function privateCaseTrace(ref:PreparedRow,actual:Actual[],result:ReturnType<typeof compareCase>){
-  const evidenceAt=(row:FoodMaterialObservation,field:FoodMaterialObservation["evidence"][number]["field"],
+  const evidenceAt=(row:ProofObservation,field:FoodMaterialObservation["evidence"][number]["field"],
     span:Span,value:string|number,unit:string|null=null)=>
     row.evidence.filter(e=>h.proof(ref.input,e,field,span,value,unit)).map(e=>e.evidenceId);
-  const literalEvidence=(row:FoodMaterialObservation,field:FoodMaterialObservation["evidence"][number]["field"],atomId:string)=>
+  const literalEvidence=(row:ProofObservation,field:FoodMaterialObservation["evidence"][number]["field"],atomId:string)=>
     evidenceAt(row,field,sameRole(ref,atomId),ref.atoms.get(atomId)!.literal);
-  function provedEvidence(f:Fact,row:FoodMaterialObservation){
+  function provedEvidence(f:Fact,row:ProofObservation){
     switch(f.kind){
       case "owner":return literalEvidence(row,"identity.foodName",f.name);
       case "quantity":return exact(f)?evidenceAt(row,f.target.kind==="owner"?"quantity.value":"material.amount",f.measure,f.value,f.unitCode):[];
@@ -567,7 +707,8 @@ function privateCaseTrace(ref:PreparedRow,actual:Actual[],result:ReturnType<type
   const occurrences=actual.map((a,ordinal)=>{
     const claim=a.row?.materialClaims[0];
     return {ordinal,observationId:a.id,anchor:{sourceRef:h.sourceRef(ref.input),span:a.scope},
-      pending:a.pending,typed:a.row!==undefined,disposition:result.ambiguous.has(ordinal)?"duplicate-or-reused":
+      pending:a.pending,typed:a.row!==undefined,
+      ...(a.terminal?{terminalUnboundMeasure:a.terminal}:{}),disposition:result.ambiguous.has(ordinal)?"duplicate-or-reused":
         result.used.has(ordinal)?"matched":"extra",
       candidateObservationIds:claim?.kind==="increment"&&claim.binding.status==="unresolved"?claim.binding.candidateObservationIds:[],
       evidence:a.row?.evidence.map(e=>({evidenceId:e.evidenceId,field:e.field,origin:e.origin,anchor:e.anchor}))??[]};
@@ -581,6 +722,9 @@ export function compareGenericReference(config:Sealed){
 export function compareGenericReferenceV2(config:Sealed){
   const {privateTrace:_private,...report}=compareGenericReferenceFor(config,genericReferenceProfileV2);
   return {...report,wire};
+}
+export function compareGenericReferenceR4(config:Sealed){
+  return compareGenericReferenceFor(config,genericReferenceProfileR4);
 }
 export function compareGenericReferenceV3(config:Sealed){
   const report=compareGenericReferenceFor(config,genericReferenceProfileV3);
@@ -602,15 +746,22 @@ function compareGenericReferenceFor<P extends Profile>(config:Sealed,profile:P){
   if(manifest.comparatorSha!==config.comparatorCheckoutSha)fail("comparator-checkout");
   const receipt=profile===genericReferenceProfile?h.verifyReceiptBytes(config,manifest,receiptSchema):
     profile===genericReferenceProfileV2?h.verifyReceiptBytes(config,manifest,receiptSchemaV2):
-    h.verifyReceiptBytes(config,manifest,receiptSchemaV3);
+    profile===genericReferenceProfileV3?h.verifyReceiptBytes(config,manifest,receiptSchemaV3):
+    h.verifyReceiptBytes(config,manifest,receiptSchemaR4);
   if(receipt.lexicalAtUtc!==manifest.lexicalAtUtc)fail("receipt-clock");
-  const outputRows:{id:string;result:CapturedResult}[]=profile===genericReferenceProfileV3?
-    h.decode(config.outputs,h.ownerAlternativeOutputsSchema,"outputs"):h.decode(config.outputs,h.outputsSchema,"outputs");
-  const outputs=h.index(outputRows,"outputs",inputs);
-  const captures=new Map([...inputs].map(([id,input])=>[id,captured(input,manifest.lexiconRevision,outputs.get(id)!.result,profile)]));
+  const captures=profile===genericReferenceProfileR4?(()=>{
+    const outputs=h.index(h.decode(config.outputs,r4OutputsSchema,"outputs"),"outputs",inputs);
+    return new Map([...inputs].map(([id,input])=>[id,capturedR4(input,manifest.lexiconRevision,outputs.get(id)!.result)]));
+  })():(()=>{
+    const outputRows:{id:string;result:CapturedResult}[]=profile===genericReferenceProfileV3?
+      h.decode(config.outputs,h.ownerAlternativeOutputsSchema,"outputs"):h.decode(config.outputs,h.outputsSchema,"outputs");
+    const outputs=h.index(outputRows,"outputs",inputs);
+    return new Map([...inputs].map(([id,input])=>[id,captured(input,manifest.lexiconRevision,outputs.get(id)!.result,profile)]));
+  })();
   const roles=profile!==genericReferenceProfile?h.lexicalRolesFor(config.lexiconSnapshot):undefined;
   const {rows,pairs,comparable}=references(manifest,inputs,config.readLabels());
-  const results=new Map([...rows].map(([id,row])=>[id,compareCase(row,captures.get(id)!,roles,profile)]));
+  const roleProof=profile===genericReferenceProfileR4&&roles?r4RoleProof(config.lexiconSnapshot,roles):undefined;
+  const results=new Map([...rows].map(([id,row])=>[id,compareCase(row,captures.get(id)!,roles,profile,roleProof)]));
   const totals:Record<Status,number>={PROVED:0,PROVED_PENDING:0,MISSING:0,MISMATCH:0,UNSUPPORTED:0};
   const strata:Record<string,Record<Status,number>>={},reasons:Record<string,number>={};
   let expected=0,foodExpected=0,foodCompleteConditional=0,integralEvidenceCompleteConditional=0,extra=0;
@@ -628,12 +779,12 @@ function compareGenericReferenceFor<P extends Profile>(config:Sealed,profile:P){
   }
   const pairResults=pairs.map(p=>({id:p.id,relation:p.relation,status:
     comparable.has(p.id)&&results.get(p.left)!.integralEvidenceComplete&&results.get(p.right)!.integralEvidenceComplete?"PROVED_WIRE_RELATION_CONDITIONAL":"NOT_MEASURED",scope:"wire-projection-only"}));
-  const privateTrace=profile===genericReferenceProfileV3?{
+  const privateTrace=hasOwnerAlternatives(profile)?{
     scope:"custody-only" as const,
     cases:[...rows].map(([id,row])=>privateCaseTrace(row,captures.get(id)!,results.get(id)!)),
     pairs:pairResults.map((p,i)=>({...p,left:pairs[i].left,right:pairs[i].right})),
   }:undefined;
-  return {profile,wire:profile===genericReferenceProfileV3?ownerWire:wire,authority:"diagnostic-only",semanticClassification:"INDEPENDENT_REVIEW_REQUIRED",conditionalCompletenessBasis:"AUTHORIAL_CLASSIFICATION_NOT_INDEPENDENTLY_VERIFIED",
+  return {profile,wire:profile===genericReferenceProfileR4?"r4-canonical-material":profile===genericReferenceProfileV3?ownerWire:wire,authority:"diagnostic-only",semanticClassification:"INDEPENDENT_REVIEW_REQUIRED",conditionalCompletenessBasis:"AUTHORIAL_CLASSIFICATION_NOT_INDEPENDENTLY_VERIFIED",
     studyId:manifest.studyId,runId:receipt.runId,manifestSha256:config.pinnedManifestSha256,receiptSha256:config.pinnedReceiptSha256,
     inputsSha256:manifest.inputsSha256,labelsSha256:manifest.labelsSha256,outputsSha256:receipt.outputsSha256,
     caseCount:rows.size,expected,foodExpected,totals,strata,reasons,extra,foodCompleteConditional,integralEvidenceCompleteConditional,pairResults,

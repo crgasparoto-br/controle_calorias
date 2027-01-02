@@ -506,3 +506,251 @@ it("replays only the exposed 31/12 public regression, without claiming new prosp
     if (!parent) fs.rmSync(path.dirname(out), { recursive: true, force: true });
   }
 });
+
+/** Consolidated R4 public regression: the authored tokens, roles and facts
+ * below are fixed before the producer runs. This is not a new prospect. */
+type R4PublicClause =
+  | { key:string; kind:"whole"; name:string; nameKey:string; numeral:string; value:number; unit:"g"|"ml" }
+  | { key:string; kind:"measured"; name:string; nameKey:string; ingredient:string; meaning:string; numeral:string; value:number; unit:"g"|"ml" }
+  | { key:string; kind:"affirmation"|"negation"; name:string; nameKey:string; ingredient:string; meaning:string }
+  | { key:string; kind:"pending"; numeral:string; value:number; unit:"g"|"ml"; alternatives?:string[]; destination?:string }
+  | { key:string; kind:"unassigned"; prefix:string; numeral:string; value:number; unit:"g"|"ml" };
+
+function authoredR4Case(id:string,semanticGroup:string,modality:"text"|"audio_transcript",clauses:R4PublicClause[]) {
+  const atoms:{id:string;sourceRef:string;span:{start:number;end:number};literal:string;role:string}[]=[];
+  const facts:Record<string,unknown>[]=[];
+  let text="";
+  const append=(id:string,role:string,literal:string)=>{
+    const start=text.length;text+=literal;const span={start,end:text.length};
+    atoms.push({id,sourceRef:"c1b:"+caseId,span,literal,role});return span;
+  };
+  const caseId=id;
+  for(const [i,clause] of clauses.entries()){
+    const k=clause.key;
+    const space=(suffix:string)=>append(k+suffix,"separator"," ");
+    if(i)append(k+"break","separator","; ");
+    const start=text.length;
+    const measure=()=>{
+      if(!("numeral" in clause))throw Error("author-measure");
+      const start=append(k+"n","numeral",clause.numeral).start;space("ms");
+      const end=append(k+"u","unit",clause.unit).end;return {start,end};
+    };
+    let extent:{start:number;end:number}|null=null,operator:{start:number;end:number}|null=null;
+    if(clause.kind==="whole"){extent=measure();space("owner-gap");append(k+"name","name",clause.name);}
+    else if(clause.kind==="pending"){
+      operator=append(k+"op","increment","mais");space("operation-gap");extent=measure();
+      if(clause.destination){space("destination-gap");const scope=append(k+"destination","context",clause.destination);
+        facts.push({id:k+"context",kind:"context",scope,atom:k+"destination",status:"unknown",reason:"mention-anchors-not-on-wire"});}
+    }else if(clause.kind==="unassigned"){const scope=append(k+"prefix","unknown",clause.prefix);
+      facts.push({id:k+"unknown",kind:"unknown",scope,atom:k+"prefix",reason:"nominal-role-not-authorized"});
+      space("prefix-gap");extent=measure();
+    }else{
+      append(k+"name","name",clause.name);space("operator-gap");
+      operator=append(k+"op",clause.kind==="negation"?"negation":"connector",clause.kind==="negation"?"sem":"com");
+      space("ingredient-gap");append(k+"ingredient","ingredient",clause.ingredient);
+      if(clause.kind==="measured"){space("measure-gap");extent=measure();}
+    }
+    const scope={start,end:text.length};
+    if("name" in clause)facts.push({id:k+"owner",kind:"owner",scope,name:k+"name",nameKey:clause.nameKey});
+    if(clause.kind==="measured"||clause.kind==="affirmation"){
+      facts.push({id:k+"claim",kind:"ingredient",scope,owner:k+"owner",ingredient:k+"ingredient",meaning:clause.meaning});
+      facts.push({id:k+"connector",kind:"connector",scope:operator,atom:k+"op",relation:k+"claim"});
+    }else if(clause.kind==="negation")
+      facts.push({id:k+"claim",kind:"negation",scope,owner:k+"owner",operator:k+"op",ingredient:k+"ingredient",meaning:clause.meaning});
+    else if(clause.kind==="pending")facts.push({id:k+"claim",kind:"increment",scope,operator:k+"op",operand:null,
+      binding:{status:"unresolved",reason:clause.alternatives?"owner_ambiguous":"owner_unknown",
+        alternatives:(clause.alternatives??[]).map(owner=>({owner:owner+"owner",target:null}))}});
+    if(extent&&"numeral" in clause)facts.push({id:k+"amount",kind:"quantity",scope:extent,
+      target:clause.kind==="whole"?{kind:"owner",id:k+"owner"}:clause.kind==="measured"?{kind:"ingredient",id:k+"claim"}:
+        clause.kind==="pending"?{kind:"increment",id:k+"claim"}:{kind:"unassigned",id:null},
+      status:"exact",alternatives:[],numeral:k+"n",unit:k+"u",portion:null,measure:extent,
+      serving:clause.kind==="whole"?extent:null,value:clause.value,unitCode:clause.unit,reason:null});
+  }
+  return {input:{id,text,modality,split:"calibration" as const,semanticGroup},label:{id,atoms,facts}};
+}
+
+export async function publicConsolidatedR4Evidence(outputDirectory:string) {
+  const git=(...args:string[])=>execFileSync("git",args,{encoding:"utf8"}).trim();
+  const checkout=git("rev-parse","--show-toplevel"),head=git("rev-parse","HEAD"),tree=git("rev-parse","HEAD^{tree}");
+  if(process.env.VERIFICATION_HEAD_SHA)assert.equal(process.env.VERIFICATION_HEAD_SHA,head);
+  const id=(n:number)=>n.toString(16).padStart(32,"0");
+  const hash=(b:Uint8Array)=>createHash("sha256").update(b).digest("hex"),json=(x:unknown)=>Buffer.from(JSON.stringify(x));
+  const clock="2026-11-27T00:00:00.000Z",revision="public-consolidated-r4-regression";
+  const whole=(key:string,name:string,nameKey:string,numeral:string,value:number):R4PublicClause=>({key,kind:"whole",name,nameKey,numeral,value,unit:"g"});
+  const sugar=(key:string,name:string,nameKey:string,numeral:string,value:number):R4PublicClause=>
+    ({key,kind:"measured",name,nameKey,ingredient:"açúcar",meaning:"açucar",numeral,value,unit:"g"});
+  const polarity=(key:string,kind:"affirmation"|"negation",name:string,nameKey:string):R4PublicClause=>
+    ({key,kind,name,nameKey,ingredient:"leite",meaning:"leite"});
+  const increment=(key:string):R4PublicClause=>({key,kind:"pending",numeral:"1",value:1,unit:"g"});
+  const cases:ReturnType<typeof authoredR4Case>[]=[];
+  const add=(n:number,group:number,mode:"text"|"audio_transcript",clauses:R4PublicClause[])=>{
+    cases.push(authoredR4Case(id(n),id(group),mode,clauses));return cases.at(-1)!;
+  };
+  const pairs:{id:string;left:string;right:string;relation:"preserve"|"change";aligned:[string,string][];changed:number[]}[]=[];
+  const pair=(n:number,left:ReturnType<typeof add>,right:ReturnType<typeof add>,change:string[])=>{
+    const aligned=left.label.facts.map(f=>[String(f.id),String(f.id)] as [string,string]);
+    pairs.push({id:id(n),left:left.input.id,right:right.input.id,relation:change.length?"change":"preserve",
+      aligned,changed:aligned.flatMap(([key],i)=>change.includes(key)?[i]:[])});
+  };
+  const roles=["Crepe","Café","açúcar","leite"].map((term,i)=>({
+    id:80+i,term,normalizedTerm:["crepe","cafe","acucar","leite"][i],kind:"alias_surface" as const,
+    targetType:"food_variant" as const,targetRef:"fixture:public-role-"+i,locale:"pt-BR" as const,
+    scope:"global" as const,userId:null,source:"imported" as const,status:"verified" as const,
+    confidence:1,requiresClarification:false,current:true,validFrom:null,validTo:null,
+  }));
+  const assertPair=(report:ReturnType<typeof G.compareGenericReferenceR4>,n:number,status:string)=>
+    assert.equal(report.pairResults.find(row=>row.id===id(n))?.status,status);
+  for(const [i,mode] of (["text","audio_transcript"] as const).entries()){
+    const n=1000+i*100;
+    const a=add(n,2000,mode,[sugar("c","Crepe","crepe","5",5),sugar("f","Café","cafe","2,5",2.5)]);
+    const b=add(n+1,2000,mode,[sugar("f","Café","cafe","dois e meio",2.5),sugar("c","Crepe","crepe","5",5)]);
+    const c=add(n+2,2000,mode,[sugar("c","Crepe","crepe","6",6),sugar("f","Café","cafe","2,5",2.5)]);
+    pair(3000+i*20,a,b,[]);pair(3001+i*20,a,c,["camount"]);
+    add(n+3,2001,mode,[whole("n","Nabo","nabo","15",15),polarity("a","affirmation","Café","cafe"),
+      polarity("b","negation","Crepe","crepe"),increment("p"),whole("q","Pequi","pequi","12",12)]);
+    add(n+4,2002,mode,[whole("n","nabo","nabo","2",2),whole("q","quiabo","quiabo","3",3),
+      {key:"p",kind:"pending",numeral:"1",value:1,unit:"g",alternatives:["n","q"],destination:"para nabo ou para quiabo"},
+      whole("b","beterraba","beterraba","4",4)]);
+    const d=add(n+5,2003,mode,[whole("n","Nabo","nabo","12",12),whole("q","Quiabo","quiabo","3",3)]);
+    const e=add(n+6,2003,mode,[whole("q","Quiabo","quiabo","3",3),whole("n","Nabo","nabo","12",12)]);
+    const f=add(n+7,2003,mode,[whole("n","Nabo","nabo","13",13),whole("q","Quiabo","quiabo","3",3)]);
+    pair(3002+i*20,d,e,[]);pair(3003+i*20,d,f,["namount"]);
+    add(n+8,2004,mode,[{key:"u",kind:"unassigned",prefix:"Nabo",numeral:"25,5",value:25.5,unit:"g"},
+      {key:"v",kind:"unassigned",prefix:"Manga com mel",numeral:"3",value:3,unit:"g"}]);
+  }
+  const inputs=json(cases.map(row=>row.input)),labels=json({nonce:"4".repeat(64),rows:cases.map(row=>row.label),pairs});
+  const lexiconSnapshot=json(roles),profile=G.genericReferenceProfileR4;
+  const adrSha256=hash(fs.readFileSync(path.join(checkout,"docs/design-docs/adr-food-intelligence-resolver-v2.md")));
+  const lockfileSha256=hash(fs.readFileSync(path.join(checkout,"pnpm-lock.yaml")));
+  const manifest=json({profile,schemaVersion:1,studyId:id(4000),parserSha:head,comparatorSha:head,adrSha256,lockfileSha256,
+    lexiconRevision:revision,lexiconSha256:hash(lexiconSnapshot),inputsSha256:hash(inputs),labelsSha256:hash(labels),
+    caseCount:cases.length,lexicalAtUtc:clock});
+  const pins={manifest,inputs,lexiconSnapshot,pinnedManifestSha256:hash(manifest),parserCheckoutSha:head,
+    comparatorCheckoutSha:head,adrSha256,lockfileSha256,expectedLexicalAtUtc:clock};
+  fs.mkdirSync(outputDirectory);
+  const inventory:{name:string;bytes:number;sha256:string}[]=[];
+  const save=(name:string,bytes:Uint8Array)=>{
+    const file=path.join(outputDirectory,name);fs.writeFileSync(file,bytes,{flag:"wx"});
+    assert.equal(hash(fs.readFileSync(file)),hash(bytes));inventory.push({name,bytes:bytes.byteLength,sha256:hash(bytes)});
+  };
+  for(const [name,bytes] of [["inputs",inputs],["labels",labels],["lexicon",lexiconSnapshot],["manifest",manifest]] as const)
+    save(name+".json",bytes);
+  const projection=G.prepareGenericReferenceInputsR4(pins),preflight=G.preflightGenericReferenceR4({...pins,labels});
+  assert.equal(preflight.caseCount,18);assert.equal(preflight.pairCount,8);
+  save("preflight.json",json(preflight));save("projection.json",json(projection));
+  const captureIdentity={head,tree,githubRunId:process.env.GITHUB_RUN_ID??null,
+    githubRunAttempt:process.env.GITHUB_RUN_ATTEMPT??null,githubJob:process.env.GITHUB_JOB??null,
+    verifiedHead:process.env.VERIFICATION_HEAD_SHA??null};
+  const runId=hash(json(captureIdentity)).slice(0,32);
+  if(process.env.C3_EVIDENCE_OUTPUT_DIR){
+    assert(captureIdentity.githubRunId&&captureIdentity.githubRunAttempt&&captureIdentity.githubJob);
+    assert.equal(captureIdentity.verifiedHead,head);
+  }
+  const capture=async ({id,...input}:typeof projection.inputs[number])=>{
+    const result=await producer.diagnoseFoodMaterialClarificationEvidence({...input,ownerUserId:null,
+      locale:"pt-BR",lexiconRevision:revision,now:new Date(clock)}, {load:async()=>roles},
+      undefined,undefined,producer.TERMINAL_MATERIAL_CLAUSE_COMPOSITION);
+    return {id,result};
+  };
+  const rows:Awaited<ReturnType<typeof capture>>[]=[];
+  for(const input of projection.inputs)rows.push(await capture(input));
+  const seal=(captured:unknown)=>{
+    const outputs=json(captured),receipt=json({profile,schemaVersion:1,studyId:id(4000),runId,parserSha:head,
+      manifestSha256:hash(manifest),outputsSha256:hash(outputs),lexicalAtUtc:clock});
+    return {...pins,outputs,receipt,pinnedReceiptSha256:hash(receipt),expectedRunId:runId,readLabels:()=>labels};
+  };
+  const sealed=seal(rows);
+  save("outputs.json",sealed.outputs);save("receipt.json",sealed.receipt);
+  save("capture-completion.json",json({purpose:"EXPOSED_PUBLIC_CONSOLIDATED_REGRESSION",captureIdentity,runId,
+    count:rows.length,outputsSha256:hash(sealed.outputs),receiptSha256:hash(sealed.receipt)}));
+  const report=G.compareGenericReferenceR4(sealed);
+  save("report.json",json(report));
+  assert.equal(report.caseCount,18);assert.equal(report.pairResults.length,8);
+  assert.equal(report.expected,cases.reduce((count,row)=>count+row.label.facts.length,0));
+  assert.equal(report.expected,120);
+  // Six unsupported auxiliary facts per modality in the sugar group, plus
+  // connector/context/unknown facts elsewhere. Transcript postposed owner
+  // claims are missing by explicit authority restriction, never credited.
+  assert.deepEqual(report.totals,{PROVED:70,PROVED_PENDING:12,MISSING:18,MISMATCH:0,UNSUPPORTED:20});
+  assert.equal(report.extra,6);
+  const resultAt=(r:typeof report,n:number,key:string)=>r.privateTrace?.cases.find(row=>row.caseId===id(n))?.facts.find(fact=>fact.factId===key)?.status;
+  for(const i of [0,1]){
+    const n=1000+i*100;
+    for(const j of [0,1,2]){
+      for(const key of ["cclaim","camount","fclaim","famount"])
+        assert.equal(resultAt(report,n+j,key),i===0?"PROVED":"MISSING");
+    }
+    for(const key of ["namount","aclaim","bclaim","qamount"])assert.equal(resultAt(report,n+3,key),"PROVED");
+    for(const key of ["pclaim","pamount"]){
+      assert.equal(resultAt(report,n+3,key),"PROVED_PENDING");
+      assert.equal(resultAt(report,n+4,key),"PROVED_PENDING");
+    }
+    for(const key of ["uamount","vamount"])assert.equal(resultAt(report,n+8,key),"PROVED_PENDING");
+    for(const key of ["uunknown","vunknown"])assert.equal(resultAt(report,n+8,key),"UNSUPPORTED");
+    assertPair(report,3000+i*20,"NOT_MEASURED");assertPair(report,3001+i*20,"NOT_MEASURED");
+    assertPair(report,3002+i*20,"PROVED_WIRE_RELATION_CONDITIONAL");assertPair(report,3003+i*20,"PROVED_WIRE_RELATION_CONDITIONAL");
+  }
+  // Re-sealing local synthetic mutated outputs is a comparator refutation,
+  // never a replacement for originals or an independent acquisition.
+  const rowAt=(captured:typeof rows,n:number)=>{
+    const row=captured.find(row=>row.id===id(n))!;assert("observations" in row.result);return row.result;
+  };
+  const transplanted=structuredClone(rows);
+  const recipient=rowAt(transplanted,1005).observations.find(row=>row.quantityHints.value===12)!;
+  const donor=rowAt(transplanted,1006).observations.find(row=>row.quantityHints.value===12)!;
+  const recipientAmount=recipient.evidence.find(e=>e.field==="quantity.value")!;
+  const donorAmount=donor.evidence.find(e=>e.field==="quantity.value")!;
+  assert.equal(recipientAmount.value,12);assert.equal(donorAmount.value,12);
+  assert.equal(recipientAmount.unit,"g");assert.equal(donorAmount.unit,"g");
+  assert(recipientAmount.anchor.span&&donorAmount.anchor.span&&recipient.rawInput&&donor.rawInput);
+  assert.equal(recipient.rawInput.slice(recipientAmount.anchor.span.start,recipientAmount.anchor.span.end),"12 g");
+  assert.equal(donor.rawInput.slice(donorAmount.anchor.span.start,donorAmount.anchor.span.end),"12 g");
+  assert.notEqual(recipientAmount.anchor.sourceRef,donorAmount.anchor.sourceRef);
+  assert.notDeepEqual(recipientAmount.anchor.span,donorAmount.anchor.span);
+  // A valid equal-valued anchor from another source/occurrence is not a
+  // witness for this item, even with identical count, value and unit.
+  recipientAmount.anchor=structuredClone(donorAmount.anchor);
+  assert.throws(()=>G.compareGenericReferenceR4(seal(transplanted)),/invalid-r4-wire|source-provenance|owner-provenance/);
+  const wrong=structuredClone(rows),first=rowAt(wrong,1000).observations[0];
+  const claim=first.materialClaims[0];assert(claim.kind==="ingredient"&&claim.amount);
+  first.evidence.find(e=>e.evidenceId===claim.amount!.evidenceId)!.value=7;claim.amount.value=7;
+  assert.equal(resultAt(G.compareGenericReferenceR4(seal(wrong)),1000,"camount"),"MISMATCH");
+  const crossed=structuredClone(rows),owners=rowAt(crossed,1000).observations;
+  // Keep each schema-valid source anchor and ID, but attach the other
+  // owner's numeric amount. The material comparator must reject both.
+  for(const [i,value] of [2.5,5].entries()){
+    const owner=owners[i],claim=owner.materialClaims[0];assert(claim.kind==="ingredient"&&claim.amount);
+    owner.evidence.find(e=>e.evidenceId===claim.amount!.evidenceId)!.value=value;claim.amount.value=value;
+  }
+  const crossedReport=G.compareGenericReferenceR4(seal(crossed));
+  assert.equal(resultAt(crossedReport,1000,"camount"),"MISMATCH");
+  assert.equal(resultAt(crossedReport,1000,"famount"),"MISMATCH");
+  const polarityChanged=structuredClone(rows),negated=rowAt(polarityChanged,1003).observations
+    .find(row=>row.materialClaims.some(claim=>claim.kind==="negation"))!;
+  const negative=negated.materialClaims[0];assert(negative.kind==="negation");
+  negated.materialClaims=[{kind:"ingredient",claimId:negative.claimId,binding:negative.binding,
+    ingredient:negative.ingredient,amount:null}];
+  negated.evidence=negated.evidence.filter(e=>e.evidenceId!==negative.operatorEvidenceId);
+  assert.equal(resultAt(G.compareGenericReferenceR4(seal(polarityChanged)),1003,"bclaim"),"MISMATCH");
+  const erased=structuredClone(rows),second=rowAt(erased,1000).observations[1];
+  second.materialClaims=[];second.evidence=second.evidence.filter(e=>!e.field.startsWith("material."));
+  assert.equal(resultAt(G.compareGenericReferenceR4(seal(erased)),1000,"famount"),"MISMATCH");
+  const lost=structuredClone(rows),pending=rowAt(lost,1003);
+  assert(!pending.ok&&pending.reason==="unproven-material");delete pending.affected[0].pendingObservation;
+  assert.equal(resultAt(G.compareGenericReferenceR4(seal(lost)),1003,"pamount"),"MISSING");
+  const forged=structuredClone(rows),literal=rowAt(forged,1008);
+  assert(!literal.ok&&literal.reason==="unproven-material"&&literal.affected[0].terminalUnboundMeasure);
+  literal.affected[0].terminalUnboundMeasure.measure.value=999;
+  assert.throws(()=>G.compareGenericReferenceR4(seal(forged)),/terminal-literal-proof/);
+  save("inventory.json",json(inventory));
+  assert.equal(git("rev-parse","HEAD"),head);assert.equal(git("rev-parse","HEAD^{tree}"),tree);
+}
+
+it("compares one canonical inactive R4 composition against authored public facts and distinct mutations", async ()=>{
+  const parent=process.env.C3_EVIDENCE_OUTPUT_DIR;
+  if(parent)fs.mkdirSync(parent,{recursive:true});
+  const out=parent?path.join(parent,"c1b-1341-public-consolidated-r4"):
+    path.join(fs.mkdtempSync(path.join(os.tmpdir(),"c1b-public-consolidated-r4-")),"evidence");
+  try{await publicConsolidatedR4Evidence(out);}
+  finally{if(!parent)fs.rmSync(path.dirname(out),{recursive:true,force:true});}
+},120_000);

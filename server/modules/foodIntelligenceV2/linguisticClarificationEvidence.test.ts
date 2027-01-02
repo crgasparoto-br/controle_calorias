@@ -8,6 +8,7 @@ import {
   TERMINAL_CONSTITUENT_METRIC,
   TERMINAL_METRIC_CLAUSE_BATCH,
   TERMINAL_MATERIAL_CLAUSE_COMPOSITION,
+  BOUND_UNMEASURED_AFFIRMATION,
   GOVERNED_TERMINAL_METRIC_TEXT_V2,
   diagnoseFoodMaterialUnquantifiedIncrements,
   type GovernedLexiconEntry,
@@ -852,7 +853,7 @@ describe("one inactive R4 composition of complete independently hard clauses", (
       .toEqual([3, 4]);
   });
 
-  it("refuses to erase an ordinary prior ambiguous lexical observation", async () => {
+  it("preserves an ordinary prior ambiguous lexical observation", async () => {
     const raw = "Pera; Manga com mel 3 g";
     const entries = [role, { ...role, id: 72, targetRef: "fixture:other" }];
     const prior = await diagnoseFoodMaterialClarificationEvidence(
@@ -863,10 +864,14 @@ describe("one inactive R4 composition of complete independently hard clauses", (
     expect(competing.alternatives.map(item => item.hypothesisId)).toEqual(["lex-71", "lex-72"]);
     expect(competing.normalizationPath.filter(item => item.stage === "S2").map(item => item.lexiconEntryId))
       .toEqual([71, 72]);
-    expect(await select(raw, "text", entries)).toEqual({ ok: false, reason: "unsupported-input" });
+    const result = await select(raw, "text", entries);
+    if (result.ok || result.reason !== "unproven-material") throw Error("expected retained ambiguity");
+    expect(result.observations).toEqual([competing]);
+    expect(result.affected).toHaveLength(1);
+    expect(result.affected[0].terminalUnboundMeasure?.measure.value).toBe(3);
   });
 
-  it("refuses to discard an actual previously typed pending increment", async () => {
+  it("refuses a soft partition containing an actual previously typed pending increment", async () => {
     const raw = "🍊; " + writtenTurn("35 ml de cacau");
     const prior = await diagnoseFoodMaterialClarificationEvidence(request(raw), lexicon());
     if (prior.ok || prior.reason !== "unproven-material") throw Error("expected old typed pending");
@@ -884,8 +889,119 @@ describe("one inactive R4 composition of complete independently hard clauses", (
   });
 
   it.each(["Pera 5 g, Manga com mel 3 g; Goiaba 4 ml", "Pera 5 g;; Manga com mel 3 g",
-    "Pera 5 g. Manga com mel 3 g", "15 g de Nabo; Manga com mel 3 g",
-  ])("refuses unsupported partition or prior measured whole outside this composition: %s", async raw => {
+    "Pera 5 g. Manga com mel 3 g",
+  ])("refuses unsupported partition: %s", async raw => {
     expect(await select(raw)).toEqual({ ok: false, reason: "unsupported-input" });
   });
+  // References fixed from the public literals, not from the producer. The
+  // synthetic roles prove only the two nominal surface slots, never nutrition.
+  const roles = ["Crepe", "Café", "açúcar", "leite"].map((term, i): GovernedLexiconEntry => ({
+    ...role, id: 80 + i, term, normalizedTerm: term.toLowerCase().normalize("NFD").replace(/\p{M}/gu, ""),
+    targetRef: "fixture:role-" + i,
+  }));
+
+  it.each([
+    ["Crepe com açúcar 5 g; Café com açúcar 2,5 g", [[0, 5, 10, 16, 17, 20, 5], [22, 26, 31, 37, 38, 43, 2.5]]],
+    ["Café com açúcar dois e meio g; Crepe com açúcar 5 g", [[0, 4, 9, 15, 16, 29, 2.5], [31, 36, 41, 47, 48, 51, 5]]],
+    ["Crepe com açúcar 6 g; Café com açúcar 2,5 g.", [[0, 5, 10, 16, 17, 20, 6], [22, 26, 31, 37, 38, 43, 2.5]]],
+  ] as const)("binds separate postposed amounts to exact governed local occurrences: %s", async (raw, expected) => {
+    const result = await select(raw, "text", roles);
+    if (!result.ok) throw Error("expected two bound ingredient observations");
+    expect(result.observations).toHaveLength(2);
+    for (const [i, [ownerStart, ownerEnd, ingredientStart, ingredientEnd, amountStart, amountEnd, value]] of expected.entries()) {
+      const row = result.observations[i];
+      expect(row.materialClaims).toHaveLength(1);
+      expect(row.materialClaims[0]).toMatchObject({ kind: "ingredient",
+        binding: { status: "bound", ownerObservationId: row.observationId },
+        ingredient: { name: raw.slice(ingredientStart, ingredientEnd) }, amount: { value, unit: "g" } });
+      expect(row.quantityHints.value).toBeNull();
+      expect(row.identityHints.qualifiers).toEqual([]);
+      expect(row.evidence.find(e => e.origin === "text" && e.field === "identity.foodName")).toMatchObject({
+        value: raw.slice(ownerStart, ownerEnd), anchor: { span: { start: ownerStart, end: ownerEnd } }, verified: false });
+      expect(row.evidence.find(e => e.field === "material.ingredient")).toMatchObject({
+        value: "açúcar", anchor: { span: { start: ingredientStart, end: ingredientEnd } }, verified: false });
+      expect(row.evidence.find(e => e.field === "material.amount")).toMatchObject({
+        value, unit: "g", anchor: { span: { start: amountStart, end: amountEnd } }, verified: false });
+    }
+    expect(new Set(result.observations.map(row => row.observationId)).size).toBe(2);
+    expect(parseFoodMaterialClarificationObservationBatch(result.observations).ok).toBe(true);
+  });
+
+  it("keeps existing whole, affirmation, negation and pending rows alongside the new literal proof", async () => {
+    const raw = "Crepe com açúcar 5 g; Café com leite; Crepe sem leite; 15 g de Nabo; mais 1 g; 12 g de Pequi";
+    for (const modality of ["text", "audio_transcript"] as const) {
+      const input = { ...request(raw), modality, ownerUserId: 7 };
+      const prior = await diagnoseFoodMaterialClarificationEvidence(input, lexicon(roles),
+        undefined, BOUND_UNMEASURED_AFFIRMATION);
+      if (prior.ok || prior.reason !== "unproven-material") throw Error("expected prior pending");
+      const result = await select(raw, modality, roles);
+      if (result.ok || result.reason !== "unproven-material") throw Error("expected composite pending");
+      const startOf = (literal: string) => raw.indexOf(literal);
+      for (const literal of ["Café com leite", "Crepe sem leite", "15 g de Nabo", "12 g de Pequi"]) {
+        const before = prior.observations.find(row => row.surfaceSpan.span?.start === startOf(literal))!;
+        const after = result.observations.find(row => row.surfaceSpan.span?.start === startOf(literal))!;
+        expect(after).toEqual(before);
+        expect(after.surfaceSpan.span).toEqual({ start: startOf(literal), end: startOf(literal) + literal.length });
+      }
+      expect(result.observations.find(row => row.surfaceSpan.span?.start === startOf("Café com leite"))?.materialClaims)
+        .toMatchObject([{ kind: "ingredient", amount: null, ingredient: { name: "leite" } }]);
+      expect(result.observations.find(row => row.surfaceSpan.span?.start === startOf("Crepe sem leite"))?.materialClaims)
+        .toMatchObject([{ kind: "negation", ingredient: { name: "leite" } }]);
+      const held = result.affected.find(row => row.surfaceSpan.span?.start === startOf("mais 1 g"))!;
+      const old = prior.affected.find(row => row.surfaceSpan.span?.start === startOf("mais 1 g"))!;
+      expect(held).toEqual(old);
+      expect(held.pendingObservation?.materialClaims).toMatchObject([{ kind: "increment",
+        binding: { status: "unresolved", reason: "owner_unknown", candidateObservationIds: [] },
+        unresolvedAmount: { value: 1, unit: "g" }, target: null }]);
+      if (modality === "text") expect(result.observations[0].materialClaims)
+        .toMatchObject([{ kind: "ingredient", amount: { value: 5, unit: "g" } }]);
+      else expect(result.affected.find(row => row.surfaceSpan.span?.start === 0)?.pendingObservation).toBeUndefined();
+      expect(result.observations.length + result.affected.length).toBe(6);
+    }
+  });
+
+  it.each(["text", "audio_transcript"] as const)("preserves an actual owner-alternative pending increment (%s)", async modality => {
+    const raw = "2 g de milho; 3 g de abóbora; mais 1 g para milho ou para abóbora; 4 g de aveia";
+    const input = { ...request(raw), modality, ownerUserId: 7 };
+    const prior = await diagnoseFoodMaterialClarificationEvidence(input, lexicon());
+    if (prior.ok || prior.reason !== "unproven-material") throw Error("expected prior pending");
+    const result = await select(raw, modality, []);
+    expect(result).toEqual(prior);
+    if (result.ok || result.reason !== "unproven-material") throw Error("expected held alternatives");
+    expect(result.observations).toHaveLength(3);
+    expect(result.affected[0].pendingObservation?.materialClaims).toMatchObject([{ kind: "increment",
+      binding: { status: "unresolved", reason: "owner_ambiguous",
+        candidateObservationIds: result.observations.slice(0, 2).map(row => row.observationId) },
+      unresolvedAmount: { value: 1, unit: "g" }, target: null }]);
+  });
+
+  it("requires both unambiguous current exact roles and text authority, never a qualifier or whole quantity", async () => {
+    const raw = "Crepe com açúcar 5 g; 15 g de Nabo";
+    for (const entries of [
+      [], [roles[0]], [roles[2]], [roles[0], { ...roles[2], userId: 8 }],
+      [roles[0], { ...roles[2], current: false }],
+      [roles[0], { ...roles[2], status: "revoked" as const }],
+      [roles[0], { ...roles[2], validTo: new Date("2026-11-26T00:00:00Z") }],
+      [roles[0], roles[2], { ...roles[2], id: 97, targetRef: "fixture:other" }],
+      [roles[0], { ...roles[2], id: roles[0].id }],
+    ]) {
+      const result = await select(raw, "text", entries);
+      if (result.ok || result.reason !== "unproven-material") throw Error("expected held role");
+      expect(result.observations).toHaveLength(1);
+      expect(result.observations[0].quantityHints.value).toBe(15);
+      expect(result.affected[0].surfaceSpan.span).toEqual({ start: 0, end: 20 });
+      expect(result.affected[0].pendingObservation).toBeUndefined();
+    }
+    const audio = await select(raw, "audio_transcript", roles);
+    if (audio.ok || audio.reason !== "unproven-material") throw Error("expected held transcript");
+    expect(audio.observations).toHaveLength(1);
+    expect(audio.observations[0].quantityHints.value).toBe(15);
+    expect(audio.affected[0].surfaceSpan.span).toEqual({ start: 0, end: 20 });
+    for (const clause of ["Crepe integral com açúcar 5 g", "Crepe sem açúcar 5 g", "Crepe com açúcar ou mel 5 g"]) {
+      const result = await select(clause + "; 15 g de Nabo", "text", roles);
+      expect("observations" in result && result.observations.some(row => row.materialClaims.some(claim =>
+        claim.kind === "ingredient" && claim.amount?.value === 5))).toBe(false);
+    }
+  });
+
 });

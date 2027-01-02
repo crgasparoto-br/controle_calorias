@@ -13,7 +13,7 @@ import {
   parseFoodMaterialClarificationObservationBatch, parseFoodMaterialObservationBatch, parseFoodObservation,
   type FoodClarificationEvidence, type FoodMaterialClarificationObservation, type FoodMaterialObservation, type FoodObservation,
 } from "./schemas";
-import { materialClarificationObservationSchema, parseWrittenAffectedMeasure, type WrittenAffectedMeasure, parseNeutralWrittenAffectedMeasure, type NeutralWrittenAffectedMeasure, parseTerminalUnboundMeasure, type TerminalUnboundMeasure, ingredientClaimKind, boundStatus } from "./materialObservationSchemas";
+import { materialClarificationObservationSchema, parseWrittenAffectedMeasure, type WrittenAffectedMeasure, parseNeutralWrittenAffectedMeasure, type NeutralWrittenAffectedMeasure, parseTerminalUnboundMeasure, type TerminalUnboundMeasure } from "./materialObservationSchemas";
 import { isLinguisticLexiconEntryValidAt } from "./linguisticLexiconValidity";
 import { lexicalSourceEvidenceField, lexicalCatalogEvidenceField, type FoodLexicalMaterialObservation } from "./materialLexicalSchemas";
 
@@ -204,6 +204,20 @@ function hasGovernedNominalRole(
   return selected !== null && selected.kind === "alias_surface" &&
     selected.targetType === "food_variant" && Boolean(selected.targetRef?.trim()) &&
     !selected.requiresClarification;
+}
+
+/** A constituent association is stricter than a selected hypothesis:
+ * no conflicting spelling, stale, foreign, competing or repeated identity
+ * may supply either nominal role in this diagnostic snapshot. */
+function exactConstituentRole(entries: readonly GovernedLexiconEntry[], literal: string,
+  owner: number | null, now: Date): GovernedLexiconEntry | null {
+  const key = foldFoodSurface(literal);
+  const matches = entries.filter(entry =>
+    foldFoodSurface(entry.normalizedTerm) === key || foldFoodSurface(entry.term) === key);
+  const role = matches.length === 1 ? matches[0] : null;
+  return role && applicable(role, owner, now) &&
+    entries.filter(entry => entry.id === role.id).length === 1 &&
+    hasGovernedNominalRole(matches, literal, owner, now) ? role : null;
 }
 
 /** S2 may govern the *unit slot* as well as the food-name slot.
@@ -922,10 +936,9 @@ export async function comprehendFoodLanguage(
         segmentSyntax?.terminalConstituentMeasure && !segmentSyntax.withheldScope &&
         !segmentSyntax.possibleLateVetoScope && !exactChoice.selected &&
         !exactChoice.competing.length && !observation.alternatives.length &&
-        observation.quantityHints.value === null && observation.quantityHints.unit === null &&
-        observation.identityHints.qualifiers.length === 0) {
+        observation.quantityHints.value === null && observation.quantityHints.unit === null) {
       const food = foodOnlySpan(request.rawText, part);
-      const { owner, constituent, measure, unitLiteral } = segmentSyntax.terminalConstituentMeasure;
+      const { owner, constituent, operator, measure, unitLiteral } = segmentSyntax.terminalConstituentMeasure;
       if (food.start === part.start && food.end === part.end &&
           detectQualifiers(owner.text).length === 0 && detectQualifiers(constituent.text).length === 0) {
         const slots = new Set([owner.text, constituent.text, food.text, measure.text, measure.unit, unitLiteral,
@@ -933,19 +946,39 @@ export async function comprehendFoodLanguage(
           request.rawText.slice(owner.end, measure.start), request.rawText.slice(owner.end, part.end),
           request.rawText.slice(constituent.start, measure.end), request.rawText.slice(constituent.start, part.end)]
           .map(value => foldFoodSurface(value)));
-        const conflict = entries.some(entry =>
-          slots.has(foldFoodSurface(entry.normalizedTerm)) || slots.has(foldFoodSurface(entry.term)));
-        if (!conflict) {
-          const descriptor = parseTerminalUnboundMeasure({
-            profile: "terminal_unbound_metric_v1", writtenNominal: null,
-            binding: { status: "unresolved", reason: "owner_unknown" },
-            measure: { literal: measure.text, value: measure.value, unit: measure.unit,
-              anchor: anchor(request.sourceRef, { start: measure.start, end: measure.end }) },
-          }, request.rawText, observation.surfaceSpan, TERMINAL_CONSTITUENT_METRIC);
-          if (descriptor) {
-            material.facts.set(observation.observationId, null);
-            material.terminalUnbound.set(observation.observationId, descriptor);
+        const conflict = (entry: GovernedLexiconEntry) =>
+          slots.has(foldFoodSurface(entry.normalizedTerm)) || slots.has(foldFoodSurface(entry.term));
+        const qualifiers = observation.identityHints.qualifiers;
+        const ownerRole = material.terminalClauseBatch?.compose && request.modality === textModality
+          ? exactConstituentRole(entries, owner.text, request.ownerUserId, now) : null;
+        const ingredientRole = ownerRole
+          ? exactConstituentRole(entries, constituent.text, request.ownerUserId, now) : null;
+        const localQualifier = request.rawText.slice(operator.start, constituent.end);
+        const descriptor = parseTerminalUnboundMeasure({
+          profile: "terminal_unbound_metric_v1", writtenNominal: null,
+          binding: { status: "unresolved", reason: "owner_unknown" },
+          measure: { literal: measure.text, value: measure.value, unit: measure.unit,
+            anchor: anchor(request.sourceRef, { start: measure.start, end: measure.end }) },
+        }, request.rawText, observation.surfaceSpan, TERMINAL_CONSTITUENT_METRIC);
+        if (descriptor && ownerRole && ingredientRole &&
+            qualifiers.length <= 1 && qualifiers.every(item => item.value === localQualifier) &&
+            !entries.some(entry => entry !== ownerRole && entry !== ingredientRole && conflict(entry))) {
+          const candidate = buildObservation(request, owner, i, units, true, undefined,
+            undefined, undefined, spokenContext);
+          const name = candidate.evidence.find(item => item.field === "identity.foodName");
+          if (name?.anchor.sourceRef === request.sourceRef && name.anchor.region === null &&
+              name.anchor.span?.start === owner.start && name.anchor.span.end === owner.end &&
+              name.value === owner.text && candidate.identityHints.foodName !== null &&
+              candidate.quantityHints.value === null && candidate.quantityHints.unit === null &&
+              candidate.identityHints.qualifiers.length === 0 && !candidate.alternatives.length) {
+            observation = { ...candidate, surfaceSpan: observation.surfaceSpan };
+            exactChoice = { selected: ownerRole, competing: [] };
+            material.facts.set(observation.observationId, { owner, ingredient: constituent,
+              measureSpan: { start: measure.start, end: measure.end }, value: measure.value, unit: measure.unit });
           }
+        } else if (descriptor && !qualifiers.length && !entries.some(conflict)) {
+          material.facts.set(observation.observationId, null);
+          material.terminalUnbound.set(observation.observationId, descriptor);
         }
       }
     }
@@ -953,11 +986,10 @@ export async function comprehendFoodLanguage(
     // is affected-only in this diagnostic. A literal descriptor, if any,
     // was independently validated above. Do not let a later material
     // operator or an ordinary guessed name reinterpret this disposition.
-    // The composite permits only the existing bound prefix ingredient to
-    // survive as an ordinary measured fact. Let other potentially proven
-    // prior shapes reach their original validation; the final scope check
-    // refuses the entire diagnostic if they cannot be conserved here.
-    const retainPrior = material?.terminalClauseBatch?.compose && !material.facts.has(observation.observationId) &&
+    // Let every pre-existing proven ordinary or pending shape reach its
+    // canonical validator; the hard partition still owns every disposition.
+    const retainPrior = material?.terminalClauseBatch?.compose &&
+      material.facts.get(observation.observationId) !== null &&
       (segmentSyntax?.measure || segmentSyntax?.negation || segmentSyntax?.affirmation ||
        segmentSyntax?.pendingIncrement || observation.quantityHints.value !== null || exactChoice.selected ||
        exactChoice.competing.length > 0 || observation.alternatives.length > 0);
@@ -1271,18 +1303,14 @@ export async function diagnoseFoodMaterialClarificationEvidence(
   const result = await collectFoodMaterialLanguage(snapshot, lexicon, {
     pending, written, affectedWritten, governedTerminalMetricText, governedTerminalV2Matches,
     neutralLiteralMetricText, neutralWritten, terminalUnbound, terminalClauseBatch,
-    proveUnmeasuredAffirmation: boundUnmeasuredAffirmation === BOUND_UNMEASURED_AFFIRMATION ? true : undefined,
+    proveUnmeasuredAffirmation: compose || boundUnmeasuredAffirmation === BOUND_UNMEASURED_AFFIRMATION ? true : undefined,
     pendingIncrementMode: { allowUnquantified: true, retainWrittenMeasure: true, allowExplicitOwnerAlternatives: true,
       ...(terminalProfile === TERMINAL_CONSTITUENT_METRIC || compose
         ? { terminalConstituentMetric: TERMINAL_CONSTITUENT_METRIC } as const : {}) },
   });
   if (terminalClauseBatch) {
     if (!("observations" in result) || terminalClauseBatch.scopes.length < 2 ||
-        compose && pending.size !== 0 ||
-        result.observations.some(row => !governedTerminalV2Matches?.has(row.observationId) &&
-          !(compose && row.materialClaims.length === 1 && row.materialClaims.every(claim =>
-            claim.kind === ingredientClaimKind.value && claim.amount !== null &&
-            claim.binding.status === boundStatus.value && claim.binding.ownerObservationId === row.observationId))))
+        !compose && result.observations.some(row => !governedTerminalV2Matches?.has(row.observationId)))
       return { ok: false, reason: "unsupported-input" };
     const partition = [...result.observations, ...("affected" in result ? result.affected : [])];
     if (partition.length !== terminalClauseBatch.scopes.length ||

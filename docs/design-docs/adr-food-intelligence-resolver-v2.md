@@ -292,6 +292,47 @@ sem dono é distinta da prova de quantidade inteira e do vínculo exigidos em
 #1341; não recalcular ou aprovar universos históricos nem dispensar prova
 prospectiva independente.
 
+#### Composição local de conservação R4 (#1341/#1298)
+
+**Decisão do proprietário, 02/01/2027, somente preparo e testes inativos.**
+No seletor diagnóstico de composição existente, uma única partição material
+de cláusulas completas com fronteira dura e o mesmo snapshot lexical
+preservam as observações ordinárias comprovadas, quantidades inteiras,
+ingredientes, afirmação/negação local e pendências de incremento que a
+produção R4 anterior já validava. A pendência permanece exclusivamente em
+`affected` e seus candidatos não viram donos escolhidos. Os identificadores
+e spans da fonte original são disjuntos por escopo; validar em conjunto
+observações e filhos pendentes com o contrato R4 existente. Não suprimir
+informação já comprovada para acomodar uma medida terminal neutra.
+
+Para a medida física terminal pós-posta a um ingrediente explicitamente
+introduzido por `com`, somente em texto neste recorte, pode-se produzir o
+mesmo claim de ingrediente medido R4 quando os dois nomes completos, os
+slots de dono/operador/ingrediente e a medida são inequívocos na mesma
+cláusula e seus spans originais são disjuntos. Revalidar a ocorrência
+terminal na fonte inteira e exigir, para cada nome literal, prova nominal
+lexical única vigente e aplicável ao proprietário/relógio/revisão
+(`alias_surface` de `food_variant` com referência opaca, sem clarificação);
+papel não escolhe identidade ou variante nutricional. Entradas rivais,
+repetição de IDs, proteção, divergência de escopo, outro proprietário,
+revogação, expiração, outro operador ou nome/medida ambíguos vetam a nova
+associação. A interpretação concorrente da própria locução local
+`com <ingrediente>` como qualificador só cede quando coincide exatamente
+com seus spans comprovados e ambos os papéis; qualificadores independentes
+ou ambíguos conservam o veto. Sem essa autoridade, a medida permanece
+neutra quando já admissível, ou o escopo integral fica pendente; nenhuma
+promoção implícita do texto à transcrição. Afirmações e negações locais
+anteriores conservam os próprios predicados e não viram gramagem zero.
+
+O mesmo comparador genérico do corpus recebe a forma R4 validada como wire
+distinto dos relatórios históricos, conserva a classe não representada e
+distingue medida literal sem dono (`PROVED_PENDING` só quando autorada
+como não atribuída) de quantidade/associação comprovada. Pares com fatos
+sem prova continuam não medidos; a regressão pública não é estudo
+prospectivo nem altera a referência exposta de 31/12. Não criar revisão de
+schema, parser, consumidor ou autoridade operacional; R2–R6, leitores
+legados, #1298 histórico, critérios, reservas e V2 OFF permanecem intactos.
+
 ### 4.1. Camada de Compreensão Linguística
 
 A entrada do sistema é linguagem humana: texto digitado, transcrição de áudio, OCR de rótulo, legenda de imagem. A mesma intenção alimentar chega em formas muito diferentes — acento ausente, abreviação, gíria, regionalismo, erro de digitação, erro de transcrição, ordem variável, plural/singular, vírgula ou ponto decimal, numerais escritos, apelido pessoal.
