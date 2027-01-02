@@ -32,7 +32,7 @@ import { foodOperationEnvelopeSchema, parseFoodMultisourceMaterialObservationBat
 import { availableSourceStatus, unavailableSourceStatus, foodMaterialSourceContextSchema } from "./materialMultisourceSchemas";
 import { unresolvedStatus, type WrittenAffectedMeasure, parseNeutralWrittenAffectedMeasure, type NeutralWrittenAffectedMeasure } from "./materialObservationSchemas";
 import { diagnoseFoodMaterialClarificationEvidence, diagnoseNeutralLiteralMeasure, createPinnedLinguisticReader,
-  projectFoodLexicalMaterialObservation, GOVERNED_TERMINAL_METRIC_TEXT, BOUND_UNMEASURED_AFFIRMATION, NEUTRAL_LITERAL_METRIC_TEXT, type LinguisticLexiconStore } from "./linguisticComprehension";
+  projectFoodLexicalMaterialObservation, isLexicalMaterialScalarCandidate, GOVERNED_TERMINAL_METRIC_TEXT, GOVERNED_TERMINAL_METRIC_TEXT_V2, BOUND_UNMEASURED_AFFIRMATION, NEUTRAL_LITERAL_METRIC_TEXT, type LinguisticLexiconStore } from "./linguisticComprehension";
 import { isUnqualifiedSpoonUnit, readWrittenMetricPhrase, readQuantity, type FoodQuantitySourceSpans } from "./linguisticSurface";
 import { resolveFoodObservations } from "./resolver";
 import type { FoodKnowledgeStore } from "./knowledgeRead";
@@ -373,16 +373,19 @@ type MaterialAcquisitionDependencies = {
   skipCommercialNutritionSearch?: boolean;
   materialContractVersion?: typeof FOOD_MULTISOURCE_MATERIAL_OBSERVATION_SCHEMA_VERSION;
   neutralLiteralMetric?: never;
+  governedTerminalMetricTextV2?: never;
 };
 type LexicalMaterialAcquisitionDependencies = Omit<MaterialAcquisitionDependencies,
-  "materialContractVersion" | "skipCommercialNutritionSearch"> & {
+  "materialContractVersion" | "skipCommercialNutritionSearch" | "governedTerminalMetricTextV2"> & {
   /** Trusted internal composition only; never part of sourceTurnSchema. */
   materialContractVersion: typeof FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION;
   skipCommercialNutritionSearch: true;
+  governedTerminalMetricTextV2?: typeof GOVERNED_TERMINAL_METRIC_TEXT_V2;
 };
-type NeutralLexicalMaterialAcquisitionDependencies = Omit<LexicalMaterialAcquisitionDependencies, "neutralLiteralMetric"> & {
+type NeutralLexicalMaterialAcquisitionDependencies = Omit<LexicalMaterialAcquisitionDependencies, "neutralLiteralMetric" | "governedTerminalMetricTextV2"> & {
   /** An explicit request for the internal diagnostic, never source authority. */
   neutralLiteralMetric: typeof NEUTRAL_LITERAL_METRIC_TEXT;
+  governedTerminalMetricTextV2?: never;
 };
 export function acquireMaterialTurn(
   input: unknown, authenticatedOwnerUserId: number, deps: NeutralLexicalMaterialAcquisitionDependencies,
@@ -431,6 +434,14 @@ export async function acquireMaterialTurn(
   if (neutralLiteralMetric && (!lexicalRequested || !webGrant || waClarification || verifiedGrant ||
       !turn.text || turn.audio || turn.image || turn.operation.mealOperation !== null))
     throw new TypeError("Native neutral literal composition mismatch");
+  const offeredGovernedTerminalV2 = deps.governedTerminalMetricTextV2;
+  const governedTerminalV2 = webBinding?.governedTerminalMetricTextV2 === GOVERNED_TERMINAL_METRIC_TEXT_V2;
+  if (offeredGovernedTerminalV2 !== webBinding?.governedTerminalMetricTextV2 ||
+      offeredGovernedTerminalV2 !== undefined && offeredGovernedTerminalV2 !== GOVERNED_TERMINAL_METRIC_TEXT_V2)
+    throw new TypeError("Native governed terminal v2 mode mismatch");
+  if (governedTerminalV2 && (!lexicalRequested || !webGrant || waClarification || verifiedGrant ||
+      neutralLiteralMetric || !turn.text || turn.audio || turn.image || turn.operation.mealOperation !== null))
+    throw new TypeError("Native governed terminal v2 composition mismatch");
   const boundTerminalAdapter = waClarification?.adapter ?? webBinding?.terminalMetricAdapter;
   const loadOwnedTerminalSnapshot = waClarification?.loadSnapshot ?? webBinding?.loadTerminalMetricSnapshot;
   if (boundTerminalAdapter && (!lexicalRequested || deps.lexicon !== boundTerminalAdapter || !loadOwnedTerminalSnapshot))
@@ -536,10 +547,15 @@ export async function acquireMaterialTurn(
   let analysisDataUrl = turn.image?.analysisDataUrl;
   const disposition = (status: AcquisitionStatus, capability: Capability | null, attempted: boolean,
     decisions: FoodMaterialResolutionDecision[] = []): MaterialAcquisitionResult => ({
-    status, envelope, sourceContext, observations: rows, decisions, acquisition: { capability, attempted },
+    status, envelope, sourceContext,
+    // The selected v2 proof may disclose only the final replay-validated
+    // R6 row. Never expose an intermediate R5 projection on refusal.
+    observations: governedTerminalV2 ? [] : rows,
+    decisions: governedTerminalV2 ? [] : decisions,
+    acquisition: { capability, attempted },
     ...(transcription ? { transcription } : {}),
     ...(imagePreparation ? { imagePreparation } : {}),
-    ...(writtenAffectedClarifications.length ? { writtenAffectedClarifications } : {}),
+    ...(!governedTerminalV2 && writtenAffectedClarifications.length ? { writtenAffectedClarifications } : {}),
   });
   const missingImage = () => {
     if (!imageRef) return;
@@ -629,7 +645,8 @@ export async function acquireMaterialTurn(
   const originalTextSource = sources.length === 1 && sources[0].origin === "text" &&
     sources[0].status === availableSourceStatus.value ? sources[0] : null;
   const nativeOriginalText = loadOwnedTerminalSnapshot
-    ? Object.freeze({ reader: admittedReader, originalDigest }) : undefined;
+    ? Object.freeze({ reader: admittedReader, originalDigest,
+      ...(governedTerminalV2 ? { governedTerminalMetricTextV2: GOVERNED_TERMINAL_METRIC_TEXT_V2 } as const : {}) }) : undefined;
   const originalTextProof = nativeOriginalText && originalTextSource ? {
     originalDigest, operation: envelope, sourceRef: originalTextSource.sourceRef,
     rawText: originalTextSource.rawText, lexicalAtUtc,
@@ -648,6 +665,8 @@ export async function acquireMaterialTurn(
   const operationProven = waClarification
     ? expectedLexicalDigest !== null && await waLexicalDigest() === expectedLexicalDigest : webOperationProven();
   const boundAffirmation = operationProven ? BOUND_UNMEASURED_AFFIRMATION : undefined;
+  if (governedTerminalV2 && (!nativeOriginalText || !originalTextProof || expectedLexicalDigest === null ||
+      operationProven || envelope.mealOperation !== null)) throw new TypeError("Native governed terminal v2 source authority");
   assertWeb();
   if (neutralLiteralMetric) {
     // This pre-extraction diagnostic is not an R6 observation or a scalar
@@ -694,13 +713,16 @@ export async function acquireMaterialTurn(
       lexiconRevision: envelope.revisions.lexicon, now: new Date(now.getTime()),
       ...(source.origin === "transcription" && source.transcriptionConfidence !== undefined
         ? { transcriptionConfidence: source.transcriptionConfidence } : {}),
-    }, pinnedLexicon, nativeOriginalText ? GOVERNED_TERMINAL_METRIC_TEXT : undefined, boundAffirmation); } catch {
+    }, pinnedLexicon, governedTerminalV2 ? GOVERNED_TERMINAL_METRIC_TEXT_V2 :
+      nativeOriginalText ? GOVERNED_TERMINAL_METRIC_TEXT : undefined, boundAffirmation); } catch {
       assertWeb();
       textualUnavailable = true;
       rows.push(baseRow(source, textAnchor(source.sourceRef, source.rawText), modality, envelope.revisions.lexicon));
       continue;
     }
     assertWeb();
+    if (governedTerminalV2 && (!produced.ok || webLexicalDigest() !== expectedLexicalDigest))
+      return disposition("source_conflict", null, false);
     const affected = "affected" in produced ? produced.affected : [];
     const proven = produced.ok ? produced.observations : "observations" in produced ?
       [...produced.observations, ...affected.flatMap(item => item.pendingObservation ? [item.pendingObservation] : [])] : [];
@@ -769,9 +791,14 @@ export async function acquireMaterialTurn(
     const checkedLexical = parseFoodLexicalMaterialObservationBatch(lexicalProjection ?? [], sourceContext);
     if (!checkedLexical.ok) return disposition("invalid_acquisition", null, false);
     lexicalRows = checkedLexical.value;
+    // This selection proves a held lexical occurrence only. Any future
+    // accidental C2 eligibility is rejected before synthetic acquisition.
+    if (governedTerminalV2 && (lexicalRows.length !== 1 ||
+        lexicalRows.some(isLexicalMaterialScalarCandidate)))
+      return disposition("source_conflict", null, false);
   }
   const reportDisposition = (status: AcquisitionStatus, capability: Capability, attempted: boolean) =>
-    lexicalRows === null ? disposition(status, capability, attempted) :
+    lexicalRows === null || governedTerminalV2 ? disposition(status, capability, attempted) :
       { ...disposition(status, capability, attempted), observations: lexicalRows, decisions: [] };
   const capability: Capability = turn.image ? "MEAL_VISION" : "MEAL_TEXT";
   const content = [{

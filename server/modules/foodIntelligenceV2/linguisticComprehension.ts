@@ -255,7 +255,8 @@ function detectQualifiers(name: string): FoodObservation["identityHints"]["quali
 const observationIdForPart = (sourceRef: string, index: number) => sourceRef.slice(0, 145) + ":obs:" + index;
 type AffectedMaterial = Pick<FoodObservation, "observationId" | "surfaceSpan">;
 type MaterialProjection = {
-  governedTerminalMetricText?: typeof GOVERNED_TERMINAL_METRIC_TEXT;
+  governedTerminalMetricText?: GovernedTerminalMetricSelector;
+  governedTerminalV2Matches?: Set<string>;
   neutralLiteralMetricText?: typeof NEUTRAL_LITERAL_METRIC_TEXT;
   neutralWritten?: Map<string, NeutralWrittenAffectedMeasure>;
   terminalUnbound?: Map<string, TerminalUnboundMeasure>;
@@ -769,6 +770,47 @@ export async function comprehendFoodLanguage(
         }
       }
     }
+    // A new, explicitly selected native R6 profile can bind the exact
+    // terminal occurrence only to a unique governed nominal role. Its
+    // caller/replay own the independently admitted source and snapshot.
+    if (material?.governedTerminalMetricText === GOVERNED_TERMINAL_METRIC_TEXT_V2 &&
+        material.governedTerminalV2Matches && request.modality === textModality &&
+        parsedParts.length === 1 && segmentSyntax &&
+        !segmentSyntax.materialOperator && !segmentSyntax.continuation &&
+        !segmentSyntax.withheldScope && !segmentSyntax.possibleLateVetoScope &&
+        !segmentSyntax.measure && !segmentSyntax.negation && !segmentSyntax.affirmation &&
+        !segmentSyntax.pendingIncrement && !segmentSyntax.ambiguousCommaWritten &&
+        !exactChoice.selected && !exactChoice.competing.length && !observation.alternatives.length &&
+        observation.quantityHints.value === null && observation.quantityHints.unit === null &&
+        observation.quantityHints.servingText === null && observation.identityHints.qualifiers.length === 0) {
+      const food = foodOnlySpan(request.rawText, part);
+      if (food.start === part.start && food.end === part.end &&
+          part.start === request.rawText.length - request.rawText.trimStart().length &&
+          part.end === request.rawText.trimEnd().length) {
+        const proof = readTerminalUnboundMetricSlots(request.rawText, part, units, protectedTerms)?.literal;
+        if (proof && proof.measure.end === part.end && detectQualifiers(proof.prefix.text).length === 0) {
+          const prefix = foldFoodSurface(proof.prefix.text);
+          const applicableEntries = entries.filter(entry => applicable(entry, request.ownerUserId, now));
+          const roles = applicableEntries.filter(entry =>
+            foldFoodSurface(entry.normalizedTerm) === prefix || foldFoodSurface(entry.term) === prefix);
+          const otherSlots = new Set([food.text, proof.measure.text, proof.unitLiteral, proof.measure.unit]
+            .map(value => foldFoodSurface(value)));
+          const conflict = applicableEntries.some(entry =>
+            otherSlots.has(foldFoodSurface(entry.normalizedTerm)) || otherSlots.has(foldFoodSurface(entry.term)));
+          if (roles.length === 1 && !conflict &&
+              hasGovernedNominalRole(entries, proof.prefix.text, request.ownerUserId, now) &&
+              !units.some(unit => unit.term === prefix)) {
+            const terminal = {
+              name: { start: proof.prefix.start - food.start, end: proof.prefix.end - food.start },
+              measure: { ...proof.measure, start: proof.measure.start - food.start, end: proof.measure.end - food.start },
+            };
+            observation = buildObservation(request, part, i, units, true, undefined, undefined, terminal, spokenContext);
+            exactChoice = selectLexicon(entries, observation.identityHints.foodName ?? "", request.ownerUserId, now);
+            material.governedTerminalV2Matches.add(observation.observationId);
+          }
+        }
+      }
+    }
     // An explicitly selected literal-only diagnostic may conserve the metric
     // without classifying its neighboring token. Existing canonical roles,
     // known conflicting syntax or lexical entries veto this diagnostic.
@@ -1082,6 +1124,10 @@ type TerminalUnboundLanguageResult =
 /** Pure opt-in lexical production selector, not a source grant. Only the
  * native R6 admission and canonical replay may spend its exact evidence. */
 export const GOVERNED_TERMINAL_METRIC_TEXT = Symbol("governed-terminal-metric-text");
+/** Separately selected exact multiword/spelled terminal proof in native R6 Web text. */
+export const GOVERNED_TERMINAL_METRIC_TEXT_V2 = Symbol("governed-terminal-metric-text-v2");
+export type GovernedTerminalMetricSelector =
+  typeof GOVERNED_TERMINAL_METRIC_TEXT | typeof GOVERNED_TERMINAL_METRIC_TEXT_V2;
 /** Pure diagnostic selector, never a grant or a learned role. */
 export const NEUTRAL_LITERAL_METRIC_TEXT = Symbol("neutral-literal-metric-text");
 /** Explicit affected-only terminal occurrence profile; no native grant or
@@ -1104,12 +1150,12 @@ export function diagnoseFoodMaterialClarificationEvidence(
 ): Promise<TerminalUnboundLanguageResult>;
 export function diagnoseFoodMaterialClarificationEvidence(
   request: LinguisticRequest, lexicon: LinguisticLexiconStore,
-  governedTerminalMetricText?: typeof GOVERNED_TERMINAL_METRIC_TEXT,
+  governedTerminalMetricText?: GovernedTerminalMetricSelector,
   boundUnmeasuredAffirmation?: typeof BOUND_UNMEASURED_AFFIRMATION,
 ): Promise<FoodMaterialClarificationLanguageResult>;
 export async function diagnoseFoodMaterialClarificationEvidence(
   request: LinguisticRequest, lexicon: LinguisticLexiconStore,
-  governedTerminalMetricText?: typeof GOVERNED_TERMINAL_METRIC_TEXT,
+  governedTerminalMetricText?: GovernedTerminalMetricSelector,
   boundUnmeasuredAffirmation?: typeof BOUND_UNMEASURED_AFFIRMATION,
   terminalProfile?: typeof NEUTRAL_LITERAL_METRIC_TEXT | typeof TERMINAL_UNBOUND_METRIC,
 ): Promise<FoodMaterialClarificationLanguageResult | NeutralFoodMaterialClarificationLanguageResult | TerminalUnboundLanguageResult> {
@@ -1120,6 +1166,10 @@ export async function diagnoseFoodMaterialClarificationEvidence(
     return { ok: false, reason: "unsupported-input" };
   }
   const snapshot = { ...request, now: new Date(request.now.getTime()) };
+  const governedTerminalV2Matches = governedTerminalMetricText === GOVERNED_TERMINAL_METRIC_TEXT_V2
+    ? new Set<string>() : undefined;
+  if (governedTerminalV2Matches && boundUnmeasuredAffirmation !== undefined)
+    return { ok: false, reason: "unsupported-input" };
   const pending = new Map<string, FoodMaterialObservation>();
   const written = new Map<string, FoodClarificationEvidence>();
   const affectedWritten = new Map<string, WrittenAffectedMeasure>();
@@ -1129,10 +1179,14 @@ export async function diagnoseFoodMaterialClarificationEvidence(
   const terminalUnbound = terminalProfile === TERMINAL_UNBOUND_METRIC
     ? new Map<string, TerminalUnboundMeasure>() : undefined;
   const result = await collectFoodMaterialLanguage(snapshot, lexicon, {
-    pending, written, affectedWritten, governedTerminalMetricText, neutralLiteralMetricText, neutralWritten, terminalUnbound,
+    pending, written, affectedWritten, governedTerminalMetricText, governedTerminalV2Matches,
+    neutralLiteralMetricText, neutralWritten, terminalUnbound,
     proveUnmeasuredAffirmation: boundUnmeasuredAffirmation === BOUND_UNMEASURED_AFFIRMATION ? true : undefined,
     pendingIncrementMode: { allowUnquantified: true, retainWrittenMeasure: true, allowExplicitOwnerAlternatives: true },
   });
+  if (governedTerminalV2Matches && (!result.ok || result.observations.length !== 1 ||
+      governedTerminalV2Matches.size !== 1 || !governedTerminalV2Matches.has(result.observations[0].observationId)))
+    return { ok: false, reason: "unsupported-input" };
   if (!("observations" in result)) return result;
   const revision4 = (row: FoodMaterialObservation): FoodMaterialClarificationObservation => ({
     ...row, schemaVersion: FOOD_MATERIAL_CLARIFICATION_OBSERVATION_SCHEMA_VERSION,
@@ -1298,14 +1352,15 @@ async function collectFoodMaterialLanguage(
   request: LinguisticRequest, lexicon: LinguisticLexiconStore,
   {
     pending, pendingIncrementMode, written, affectedWritten, proveUnmeasuredAffirmation, governedTerminalMetricText,
-    neutralLiteralMetricText, neutralWritten, terminalUnbound,
+    governedTerminalV2Matches, neutralLiteralMetricText, neutralWritten, terminalUnbound,
   }: {
     pending?: Map<string, FoodMaterialObservation>;
     pendingIncrementMode?: PendingIncrementMode;
     written?: Map<string, FoodClarificationEvidence>;
     affectedWritten?: Map<string, WrittenAffectedMeasure>;
     proveUnmeasuredAffirmation?: true;
-    governedTerminalMetricText?: typeof GOVERNED_TERMINAL_METRIC_TEXT;
+    governedTerminalMetricText?: GovernedTerminalMetricSelector;
+    governedTerminalV2Matches?: Set<string>;
     neutralLiteralMetricText?: typeof NEUTRAL_LITERAL_METRIC_TEXT;
     neutralWritten?: Map<string, NeutralWrittenAffectedMeasure>;
     terminalUnbound?: Map<string, TerminalUnboundMeasure>;
@@ -1321,7 +1376,7 @@ async function collectFoodMaterialLanguage(
     facts: new Map(), withheld: new Map(),
     lateVetoes: proveUnmeasuredAffirmation ? new Map() : undefined,
     pendingIncrements: pending ? new Map() : undefined, pendingIncrementMode, affectedWritten,
-    proveUnmeasuredAffirmation, governedTerminalMetricText, neutralLiteralMetricText, neutralWritten, terminalUnbound,
+    proveUnmeasuredAffirmation, governedTerminalMetricText, governedTerminalV2Matches, neutralLiteralMetricText, neutralWritten, terminalUnbound,
   };
   const base = await comprehendFoodLanguage({
     ...request, shouldInterpretResidual: undefined, interpreterVersion: undefined,

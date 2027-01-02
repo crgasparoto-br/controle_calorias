@@ -8,8 +8,8 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { diagnoseFoodMaterialClarificationEvidence, foldFoodSurface, projectFoodLexicalMaterialObservation,
-  isLexicalMaterialScalarCandidate, GOVERNED_TERMINAL_METRIC_TEXT, BOUND_UNMEASURED_AFFIRMATION, type LinguisticLexiconStore } from "./linguisticComprehension";
-import { nativeWebTerminalMetricSnapshotDigest, matchesNativeWebClarificationOperation } from "./materialAcquisitionWeb";
+  isLexicalMaterialScalarCandidate, GOVERNED_TERMINAL_METRIC_TEXT, GOVERNED_TERMINAL_METRIC_TEXT_V2, BOUND_UNMEASURED_AFFIRMATION, type GovernedTerminalMetricSelector, type LinguisticLexiconStore } from "./linguisticComprehension";
+import { nativeWebTerminalMetricSnapshotDigest, matchesNativeWebClarificationOperation, nativeWebBindingForReader } from "./materialAcquisitionWeb";
 import { nativeWhatsAppClarificationBindingForReader } from "./materialAcquisitionWhatsApp";
 import { normalizeFoodName } from "../../../scripts/import-foods/normalize_food_name";
 import { FOOD_CONTRACT_LIMITS, FOOD_QUANTITY_EPSILON, FOOD_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_RESOLUTION_DECISION_SCHEMA_VERSION, normalizeUnitToken } from "./contracts";
@@ -878,7 +878,8 @@ function initialResolutionDecision(
 
 type CanonicalScalarAuthority = {
   now: Date; lexicon: LinguisticLexiconStore;
-  nativeOriginalText?: Readonly<{ reader: object; originalDigest: string }>;
+  nativeOriginalText?: Readonly<{ reader: object; originalDigest: string;
+    governedTerminalMetricTextV2?: typeof GOVERNED_TERMINAL_METRIC_TEXT_V2 }>;
 };
 
 /**
@@ -895,7 +896,7 @@ async function canonicalScalarProof(
   lexiconRevision: string,
   authority: CanonicalScalarAuthority | undefined,
   lexicalProfile: boolean,
-  governedTerminalMetricText?: typeof GOVERNED_TERMINAL_METRIC_TEXT,
+  governedTerminalMetricText?: GovernedTerminalMetricSelector,
   boundUnmeasuredAffirmation?: typeof BOUND_UNMEASURED_AFFIRMATION,
 ): Promise<{
   proof: { profile: "r4-source-exact" | "r6-lexical-source-exact"; lexicalAtUtc: string; lexiconSnapshotDigest: string };
@@ -1057,6 +1058,7 @@ export async function resolveFoodObservations(
     const nativeText = scalarAuthority?.nativeOriginalText;
     const nativeOriginalText = nativeText ? Object.freeze({
       reader: nativeText.reader, originalDigest: nativeText.originalDigest,
+      ...(nativeText.governedTerminalMetricTextV2 !== undefined ? { governedTerminalMetricTextV2: nativeText.governedTerminalMetricTextV2 } : {}),
     }) : undefined;
     const lexicalAuthority = clock instanceof Date && typeof lexicon?.load === "function"
       ? { now: new Date(clock.getTime()), lexicon: { load: lexicon.load.bind(lexicon) } }
@@ -1065,6 +1067,15 @@ export async function resolveFoodObservations(
       sourceContext.data.sources[0].status === availableSourceStatus.value
       ? sourceContext.data.sources[0] : null;
     const waClarification = nativeOriginalText ? nativeWhatsAppClarificationBindingForReader(nativeOriginalText.reader) : null;
+    const webBinding = nativeOriginalText ? nativeWebBindingForReader(nativeOriginalText.reader) : null;
+    const offeredGovernedTerminalV2 = nativeOriginalText?.governedTerminalMetricTextV2;
+    const governedTerminalV2 = webBinding?.governedTerminalMetricTextV2 === GOVERNED_TERMINAL_METRIC_TEXT_V2;
+    if (offeredGovernedTerminalV2 !== webBinding?.governedTerminalMetricTextV2 ||
+        offeredGovernedTerminalV2 !== undefined && offeredGovernedTerminalV2 !== GOVERNED_TERMINAL_METRIC_TEXT_V2)
+      throw new TypeError("Native governed terminal v2 replay mode mismatch");
+    if (governedTerminalV2 && (!lexicalProfile || !skipCommercialNutritionSearch || waClarification || !originalText ||
+        execution.mealOperation !== null))
+      throw new TypeError("Native governed terminal v2 replay authority");
     const originalTextProof = nativeOriginalText && originalText && lexicalAuthority &&
       Number.isFinite(lexicalAuthority.now.getTime()) ? {
         originalDigest: nativeOriginalText.originalDigest, operation: execution,
@@ -1085,7 +1096,7 @@ export async function resolveFoodObservations(
     const boundAffirmation = operationProven ? BOUND_UNMEASURED_AFFIRMATION : undefined;
     // The selected clarification mode requires raw canonical agreement.
     // A padded or otherwise normalized operation/source/row is not exact.
-    if (boundAffirmation && (!isDeepStrictEqual(envelopeInput, execution) ||
+    if ((boundAffirmation || governedTerminalV2) && (!isDeepStrictEqual(envelopeInput, execution) ||
         !isDeepStrictEqual(sourceContextInput, sourceContext.data) ||
         !isDeepStrictEqual(observationsInput, observations)))
       throw new TypeError("Native Web original text canonical evidence mismatch");
@@ -1099,7 +1110,8 @@ export async function resolveFoodObservations(
     const lookup = skipCommercialNutritionSearch ? undefined : externalLookup;
     const canonical = await canonicalScalarProof(
       observations, sourceContext.data, execution.revisions.lexicon, lexicalAuthority, lexicalProfile,
-      nativeOriginalText ? GOVERNED_TERMINAL_METRIC_TEXT : undefined, boundAffirmation);
+      governedTerminalV2 ? GOVERNED_TERMINAL_METRIC_TEXT_V2 :
+        nativeOriginalText ? GOVERNED_TERMINAL_METRIC_TEXT : undefined, boundAffirmation);
     if (nativeOriginalText && ((waClarification ? await waNativeDigest() : webNativeDigest()) !== expectedNativeDigest ||
         canonical && canonical.proof.lexiconSnapshotDigest !== expectedNativeDigest ||
         !!boundAffirmation !== (waClarification ? expectedNativeDigest !== null && await waNativeDigest() === expectedNativeDigest :
@@ -1111,6 +1123,9 @@ export async function resolveFoodObservations(
     if (waClarification && (!canonical || !boundAffirmation || observations.length !== 1 ||
         observations[0].materialClaims.length === 0))
       throw new TypeError("Native WhatsApp clarification material authority");
+    if (governedTerminalV2 && (!canonical || boundAffirmation || canonical.lexicalEligible.size !== 0 ||
+        observations.length !== 1 || observations[0].materialClaims.length !== 0))
+      throw new TypeError("Native governed terminal v2 held lexical authority");
     const scalarProof = canonical?.proof ?? null;
     if (scalarProof) context.now = new Date(scalarProof.lexicalAtUtc);
     // An unresolved owner may affect any non-independent observation. Explicit

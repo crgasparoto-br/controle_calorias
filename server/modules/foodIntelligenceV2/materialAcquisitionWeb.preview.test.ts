@@ -25,9 +25,9 @@ import type { FoodKnowledgeStore } from "./knowledgeRead";
 import { parseFoodMultisourceMaterialObservationBatch, parseFoodLexicalMaterialObservationBatch, foodOperationEnvelopeSchema,
   type FoodMaterialSourceContext,
   type FoodLexicalMaterialResolutionDecision } from "./schemas";
-import { diagnoseFoodMaterialClarificationEvidence, GOVERNED_TERMINAL_METRIC_TEXT, BOUND_UNMEASURED_AFFIRMATION, NEUTRAL_LITERAL_METRIC_TEXT, projectFoodLexicalMaterialObservation, type GovernedLexiconEntry, type LinguisticLexiconStore } from "./linguisticComprehension";
+import { diagnoseFoodMaterialClarificationEvidence, GOVERNED_TERMINAL_METRIC_TEXT, GOVERNED_TERMINAL_METRIC_TEXT_V2, BOUND_UNMEASURED_AFFIRMATION, NEUTRAL_LITERAL_METRIC_TEXT, projectFoodLexicalMaterialObservation, type GovernedLexiconEntry, type LinguisticLexiconStore } from "./linguisticComprehension";
 import { createMaterialContextReader, readMaterialContext, type MaterialContextReader } from "./materialAcquisitionContext";
-import { isUnqualifiedSpoonUnit, readTerminalMetricSlots } from "./linguisticSurface";
+import { isUnqualifiedSpoonUnit, readTerminalMetricSlots, readNeutralTerminalMetricSlots } from "./linguisticSurface";
 import { pairs, roles } from "./linguisticLocalIngredientPolarity.preview.fixture";
 import { normalizeImageForAnalysis } from "../whatsapp/imageAnalysisNormalization";
 import type { WhatsappContextMemoryEntry } from "../whatsapp/contextMemory";
@@ -712,6 +712,352 @@ describe("inactive R6 opt-in through the existing authenticated native Web text 
       return { status: result.status };
     }, async request => {
       expect((await request({ text: raw }, account.token)).body.result.data.json.status).toBe("prepared");
+    });
+  });
+
+
+  describe("explicit governed terminal v2 native Web text only", () => {
+    it.each([
+      { raw: "  Bolo de caneca trinta e cinco g  ", nominal: "Bolo de caneca", metric: "trinta e cinco g",
+        value: 35, unit: "g", nameSpan: { start: 2, end: 16 }, metricSpan: { start: 17, end: 33 } },
+      { raw: "Pera dois vírgula cinco g", nominal: "Pera", metric: "dois vírgula cinco g",
+        value: 2.5, unit: "g", nameSpan: { start: 0, end: 4 }, metricSpan: { start: 5, end: 25 } },
+      { raw: "Pera 3/6 kg", nominal: "Pera", metric: "3/6 kg",
+        value: 0.5, unit: "kg", nameSpan: { start: 0, end: 4 }, metricSpan: { start: 5, end: 11 } },
+    ])("binds an independently governed terminal occurrence without C2: $raw", async fact => {
+      const account = await syntheticUser("terminal-v2"), state = fixture();
+      const entries = [terminalRole(account.user.id, fact.nominal)];
+      const lexicon = { load: vi.fn(async () => structuredClone(entries)) };
+      const transports: ReturnType<typeof terminalTransport>[] = [];
+      const consume = createInactiveNativeWebR6TextConsumer({
+        revisions, contextReader: state.context, lexicon, knowledge: state.knowledge,
+        governedTerminalMetricTextV2: GOVERNED_TERMINAL_METRIC_TEXT_V2,
+        syntheticTransportForSource(source) {
+          const transport = createMaterialSyntheticTransport({
+            selectors: { AI_MEAL_TEXT_PROVIDER: "openai", AI_MEAL_TEXT_MODEL: "gpt-4.1-mini" },
+            reports: [JSON.stringify({ ...empty, textualOccurrences: [{ sourceRef: source.sourceRef,
+              span: { start: fact.nameSpan.start, end: fact.metricSpan.end } }] })],
+          });
+          transports.push(transport);
+          return transport.handle;
+        },
+      });
+      await withNativeRoute(async grant => {
+        const result = await consume(grant);
+        expect(result.status).toBe("prepared");
+        expect(result.envelope.mealOperation).toBeNull();
+        expect(result.sourceContext.sources[0].rawText).toBe(fact.raw);
+        expect(result.observations).toHaveLength(1);
+        expect(result.decisions).toHaveLength(1);
+        const [row] = result.observations, [decision] = result.decisions;
+        if (row.schemaVersion !== 6 || decision.schemaVersion !== 4) throw Error("R6/d4 required");
+        expect(row.rawInput).toBe(fact.raw);
+        expect(row.surfaceSpan.span).toEqual({ start: fact.nameSpan.start, end: fact.metricSpan.end });
+        expect(row.identityHints.foodName).toBe(fact.nominal.toLowerCase());
+        expect(row.identityHints.variant).toBeNull();
+        expect(row.alternatives).toHaveLength(1);
+        expect(row.alternatives[0].identityHints.variant).toBe("202");
+        expect(row.quantityHints).toMatchObject({ value: fact.value, unit: fact.unit });
+        expect(row.materialClaims).toEqual([]);
+        expect(row.evidence.find(item => item.field === "identity.foodName")).toMatchObject({
+          value: fact.nominal, verified: false, anchor: { span: fact.nameSpan },
+        });
+        expect(row.evidence.find(item => item.field === "quantity.value")).toMatchObject({
+          value: fact.value, unit: fact.unit, verified: false, anchor: { span: fact.metricSpan },
+        });
+        expect(fact.raw.slice(fact.metricSpan.start, fact.metricSpan.end)).toBe(fact.metric);
+        expect(decision.materialObservation).toEqual(row);
+        expect(decision.scalarProof).toMatchObject({ profile: "r6-lexical-source-exact",
+          lexiconSnapshotDigest: createHash("sha256").update(JSON.stringify(entries)).digest("hex") });
+        expectLexicalHeld(decision);
+        expect(result).not.toHaveProperty("clarificationProposal");
+        expect(transports[0].observedRequests()).toHaveLength(1);
+        expect(transports[0].observedProvisionalCalls()).toBe(0);
+        return { sentinel: "inactive-checked" };
+      }, async send => {
+        expect((await send({ text: fact.raw }, account.token)).body.result.data.json).toEqual({ sentinel: "inactive-checked" });
+      });
+      expect(lexicon.load).toHaveBeenCalledTimes(1);
+      expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+      expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+      expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { mode: "missing-role", raw: "Bolo de caneca trinta e cinco g" },
+      { mode: "isolated-terms", raw: "Bolo de caneca trinta e cinco g" },
+      { mode: "foreign", raw: "Bolo de caneca trinta e cinco g" },
+      { mode: "expired", raw: "Bolo de caneca trinta e cinco g" },
+      { mode: "revoked", raw: "Bolo de caneca trinta e cinco g" },
+      { mode: "competing", raw: "Bolo de caneca trinta e cinco g" },
+      { mode: "protected", raw: "Bolo de caneca trinta e cinco g" },
+      { mode: "unit-conflict", raw: "Bolo de caneca trinta e cinco g" },
+      { mode: "requires", raw: "Bolo de caneca trinta e cinco g" },
+      { mode: "canonical", raw: "Bolo de caneca trinta e cinco g" },
+      { mode: "empty-target", raw: "Bolo de caneca trinta e cinco g" },
+      { mode: "qualifier", raw: "Pera integral 125 g", nominal: "Pera integral" },
+      { mode: "protected-label", raw: "Marca-X 125 g", nominal: "Marca-X" },
+      { mode: "partial", raw: "adicionar Bolo de caneca trinta e cinco g" },
+      { mode: "multiple", raw: "Bolo de caneca trinta e cinco g; Pera 5 g" },
+      { mode: "period", raw: "Bolo de caneca trinta e cinco g. Pera 5 g" },
+      { mode: "terminal-period", raw: "Bolo de caneca trinta e cinco g." },
+      { mode: "nonrepresentable", raw: "Bolo de caneca 1/3 kg" },
+      { mode: "malformed", raw: "Bolo de caneca 1 / 2 kg" },
+    ] as const)("holds unsupported or unproven selected scope before extraction: $mode", async fact => {
+      const account = await syntheticUser("terminal-v2-negative-" + fact.mode), state = fixture();
+      const nominal = "nominal" in fact ? fact.nominal : "Bolo de caneca";
+      const role = terminalRole(account.user.id, nominal);
+      const entries: GovernedLexiconEntry[] =
+        fact.mode === "missing-role" ? [] :
+        fact.mode === "isolated-terms" ? [terminalRole(account.user.id, "Bolo"),
+          { ...terminalRole(account.user.id, "caneca"), id: role.id + 1 }] :
+        fact.mode === "foreign" ? [{ ...role, userId: account.user.id + 1000 }] :
+        fact.mode === "expired" ? [{ ...role, validTo: new Date(0) }] :
+        fact.mode === "revoked" ? [{ ...role, status: "revoked" }] :
+        fact.mode === "competing" ? [role, { ...role, id: role.id + 1, targetRef: "203" }] :
+        fact.mode === "protected" || fact.mode === "protected-label" ? [role, { ...role, id: role.id + 1,
+          kind: "protected_token", targetType: "none", targetRef: null }] :
+        fact.mode === "unit-conflict" ? [role, { ...role, id: role.id + 1, term: "g", normalizedTerm: "g",
+          kind: "unit_term", targetType: "canonical_term", targetRef: "ml" }] :
+        fact.mode === "requires" ? [{ ...role, requiresClarification: true }] :
+        fact.mode === "canonical" ? [{ ...role, targetType: "canonical_term", targetRef: nominal }] :
+        fact.mode === "empty-target" ? [{ ...role, targetRef: " " }] : [role];
+      const transports: ReturnType<typeof terminalTransport>[] = [];
+      const consume = createInactiveNativeWebR6TextConsumer({
+        revisions, contextReader: state.context, knowledge: state.knowledge,
+        lexicon: { load: async () => structuredClone(entries) },
+        governedTerminalMetricTextV2: GOVERNED_TERMINAL_METRIC_TEXT_V2,
+        syntheticTransportForSource(source) {
+          const transport = terminalTransport(source); transports.push(transport); return transport.handle;
+        },
+      });
+      await withNativeRoute(async grant => {
+        const result = await consume(grant);
+        expect(result.status).toBe("source_conflict");
+        expect(result.observations).toEqual([]);
+        expect(result.decisions).toEqual([]);
+        expect(result.acquisition).toEqual({ capability: null, attempted: false });
+        expect(transports[0].observedRequests()).toHaveLength(0);
+        return { sentinel: "inactive-checked" };
+      }, async send => {
+        expect((await send({ text: fact.raw }, account.token)).body.result.data.json).toEqual({ sentinel: "inactive-checked" });
+      });
+      expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+      expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+      expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+    });
+
+
+    it("refuses an invalid R6 projection without disclosing the intermediate R5 row", async () => {
+      const raw = "Bolo de caneca trinta e cinco g", account = await syntheticUser("terminal-v2-invalid-projection"), state = fixture();
+      const selected = terminalRole(account.user.id, "Bolo de caneca");
+      // A malformed captured adapter repeats the same entry ID for a
+      // different, applicable term. Only one matches this source role,
+      // but the later R6 catalog backlink cannot identify that ID uniquely.
+      const entries = [selected, terminalRole(account.user.id, "Manga")];
+      expect(entries[0].id).toBe(entries[1].id);
+      const adapter = { load: vi.fn(async () => structuredClone(entries)) };
+      const transports: ReturnType<typeof terminalTransport>[] = [];
+      const consume = createInactiveNativeWebR6TextConsumer({
+        revisions, contextReader: state.context, knowledge: state.knowledge, lexicon: adapter,
+        governedTerminalMetricTextV2: GOVERNED_TERMINAL_METRIC_TEXT_V2,
+        syntheticTransportForSource(source) {
+          const transport = terminalTransport(source); transports.push(transport); return transport.handle;
+        },
+      });
+      await withNativeRoute(async grant => {
+        const result = await consume(grant);
+        expect(result.status).toBe("invalid_acquisition");
+        expect(result.observations).toEqual([]);
+        expect(result.decisions).toEqual([]);
+        expect(result.acquisition).toEqual({ capability: null, attempted: false });
+        expect(result).not.toHaveProperty("writtenAffectedClarifications");
+        expect(transports[0].observedRequests()).toHaveLength(0);
+        return { sentinel: "inactive-checked" };
+      }, async send => {
+        expect((await send({ text: raw }, account.token)).body.result.data.json).toEqual({ sentinel: "inactive-checked" });
+      });
+      expect(adapter.load).toHaveBeenCalledTimes(1);
+      expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+      expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+      expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+    });
+
+    it("does not disclose an R6 row before successful occurrence coverage and replay", async () => {
+      const raw = "Bolo de caneca trinta e cinco g", account = await syntheticUser("terminal-v2-report-conflict"), state = fixture();
+      const entries = [terminalRole(account.user.id, "Bolo de caneca")];
+      const transports: ReturnType<typeof terminalTransport>[] = [];
+      const consume = createInactiveNativeWebR6TextConsumer({
+        revisions, contextReader: state.context, knowledge: state.knowledge,
+        lexicon: { load: async () => structuredClone(entries) },
+        governedTerminalMetricTextV2: GOVERNED_TERMINAL_METRIC_TEXT_V2,
+        syntheticTransportForSource(source) {
+          // The test-only occurrence report intentionally erases one UTF-16
+          // character. This is not a failed lexical role or real provider.
+          const transport = createMaterialSyntheticTransport({
+            selectors: { AI_MEAL_TEXT_PROVIDER: "openai", AI_MEAL_TEXT_MODEL: "gpt-4.1-mini" },
+            reports: [JSON.stringify({ ...empty, textualOccurrences: [
+              { sourceRef: source.sourceRef, span: { start: 0, end: source.rawText.length - 1 } },
+            ] })],
+          });
+          transports.push(transport); return transport.handle;
+        },
+      });
+      await withNativeRoute(async grant => {
+        const result = await consume(grant);
+        expect(result.status).toBe("source_conflict");
+        expect(result.observations).toEqual([]);
+        expect(result.decisions).toEqual([]);
+        expect(result.acquisition).toEqual({ capability: "MEAL_TEXT", attempted: true });
+        expect(transports[0].observedRequests()).toHaveLength(1);
+        return { sentinel: "inactive-checked" };
+      }, async send => {
+        expect((await send({ text: raw }, account.token)).body.result.data.json).toEqual({ sentinel: "inactive-checked" });
+      });
+      expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+      expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+      expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
+    });
+
+    it("preserves old pure readers, default text/transcript and old selected syntax", async () => {
+      const raw = "Bolo de caneca trinta e cinco g", request = {
+        rawText: raw, modality: "text" as const, sourceRef: "fixture:p2-old-reader", ownerUserId: 1,
+        lexiconRevision: revisions.lexicon, now: new Date("2026-01-01T12:00:00Z"),
+      };
+      const lexicon = { load: async () => [terminalRole(1, "Bolo de caneca")] };
+      for (const surface of [raw, "Pera integral 125 g", "Marca-X 125 g", "Pera 1/2 g", "Pera 125 g."]) {
+        expect(readTerminalMetricSlots(surface, [])).toBeNull();
+        expect(readNeutralTerminalMetricSlots(surface)).toBeNull();
+      }
+      const old = await diagnoseFoodMaterialClarificationEvidence(request, lexicon, GOVERNED_TERMINAL_METRIC_TEXT);
+      expect(old.ok).toBe(true);
+      if (!old.ok) throw Error("old diagnostic expected");
+      expect(old.observations[0].quantityHints.value).toBeNull();
+      const transcript = await diagnoseFoodMaterialClarificationEvidence(
+        { ...request, modality: "audio_transcript" }, lexicon, GOVERNED_TERMINAL_METRIC_TEXT_V2);
+      expect(transcript.ok).toBe(false);
+    });
+
+    it.each(["old-as-v2", "v2-as-old", "v2-as-unknown"] as const)(
+      "refuses mismatched offered profile before native source or snapshot consumption: %s", async scenario => {
+        const raw = "Pera 125 g", account = await syntheticUser("terminal-v2-mode-" + scenario), state = fixture();
+        const adapter = { load: vi.fn(async () => [terminalRole(account.user.id)]) };
+        expect(() => createInactiveNativeWebR6TextPreparation({ revisions, contextReader: state.context,
+          lexicon: adapter, governedTerminalMetricTextV2: GOVERNED_TERMINAL_METRIC_TEXT as unknown as typeof GOVERNED_TERMINAL_METRIC_TEXT_V2 }))
+          .toThrow("Native Web governed terminal v2 composition conflict");
+        const prepare = createInactiveNativeWebR6TextPreparation(scenario === "old-as-v2"
+          ? { revisions, contextReader: state.context, lexicon: adapter }
+          : { revisions, contextReader: state.context, lexicon: adapter,
+            governedTerminalMetricTextV2: GOVERNED_TERMINAL_METRIC_TEXT_V2 });
+        await withNativeRoute(async grant => {
+          const admitted = prepare(grant);
+          const prepared = lexicalDependencies(admitted, state, []);
+          const marker = scenario === "v2-as-old" ? undefined : scenario === "old-as-v2"
+            ? GOVERNED_TERMINAL_METRIC_TEXT_V2 : Symbol("unknown") as typeof GOVERNED_TERMINAL_METRIC_TEXT_V2;
+          await expect(acquireMaterialTurn(admitted.original, account.user.id, { ...prepared.deps, lexicon: adapter,
+            governedTerminalMetricTextV2: marker })).rejects.toThrow("Native governed terminal v2 mode mismatch");
+          expect(adapter.load).not.toHaveBeenCalled();
+          expect(prepared.transport.observedRequests()).toHaveLength(0);
+          return { sentinel: "inactive-checked" };
+        }, async send => {
+          expect((await send({ text: raw }, account.token)).body.result.data.json).toEqual({ sentinel: "inactive-checked" });
+        });
+      });
+
+
+    it.each(["raw", "owner", "clock", "reader", "adapter", "revision"] as const)(
+      "refuses mismatched v2 source authority before snapshot/extraction: %s", async mode => {
+        const raw = "Bolo de caneca trinta e cinco g", account = await syntheticUser("terminal-v2-forged-" + mode), state = fixture();
+        const adapter = { load: vi.fn(async () => [terminalRole(account.user.id, "Bolo de caneca")]) };
+        const prepare = createInactiveNativeWebR6TextPreparation({ revisions, contextReader: state.context, lexicon: adapter,
+          governedTerminalMetricTextV2: GOVERNED_TERMINAL_METRIC_TEXT_V2 });
+        await withNativeRoute(async grant => {
+          const admitted = prepare(grant), prepared = lexicalDependencies(admitted, state, []);
+          const target = mode === "raw" ? { ...admitted.original, text: raw + " " } :
+            mode === "revision" ? { ...admitted.original, operation: { ...admitted.original.operation,
+              revisions: { ...admitted.original.operation.revisions, lexicon: "foreign-revision" } } } : admitted.original;
+          await expect(acquireMaterialTurn(target, account.user.id + (mode === "owner" ? 1 : 0), {
+            ...prepared.deps, governedTerminalMetricTextV2: GOVERNED_TERMINAL_METRIC_TEXT_V2,
+            lexicon: mode === "adapter" ? prepared.lexicon : adapter,
+            sourceReader: mode === "reader" ? { readOriginalTurn: async () => ({
+              original: target, sha256: digestOriginalMaterialTurn(target),
+            }) } : admitted.sourceReader,
+            now: mode === "clock" ? new Date(admitted.now.getTime() + 1) : admitted.now,
+          })).rejects.toThrow();
+          expect(adapter.load).not.toHaveBeenCalled();
+          expect(prepared.lexicon.load).not.toHaveBeenCalled();
+          expect(prepared.transport.observedRequests()).toHaveLength(0);
+          return { sentinel: "inactive-checked" };
+        }, async send => {
+          expect((await send({ text: raw }, account.token)).body.result.data.json).toEqual({ sentinel: "inactive-checked" });
+        });
+      });
+
+    it.each([false, true])("binds exact replay to the original pre-grant profile: v2=%s", async v2 => {
+      // Same raw text and same kind of lexical snapshot are valid for both
+      // versions. Only the actual native reader's pre-grant selection differs.
+      const raw = "Pera 125 g", account = await syntheticUser("terminal-v2-replay-" + v2), state = fixture();
+      const entries = [terminalRole(account.user.id)];
+      const adapter = { load: vi.fn(async () => structuredClone(entries)) };
+      const prepare = createInactiveNativeWebR6TextPreparation(v2
+        ? { revisions, contextReader: state.context, lexicon: adapter,
+          governedTerminalMetricTextV2: GOVERNED_TERMINAL_METRIC_TEXT_V2 }
+        : { revisions, contextReader: state.context, lexicon: adapter });
+      let after: (() => Promise<unknown>) | undefined;
+      await withNativeRoute(async grant => {
+        const admitted = prepare(grant), originalDigest = digestOriginalMaterialTurn(admitted.original);
+        const op = admitted.original.operation;
+        const scope = { ownerUserId: op.ownerUserId, traceId: op.traceId, conversationRef: op.conversationRef!, turnRef: op.turnRef! };
+        await admitted.sourceReader.readOriginalTurn({ ...scope, admissionAtUtc: admitted.now.toISOString() });
+        const context = await readMaterialContext(admitted.contextReader, scope, admitted.now, admitted.now);
+        const envelope = foodOperationEnvelopeSchema.parse({ ...op, contextSources: context.contextSources });
+        const binding = nativeWebBindingForReader(admitted.sourceReader);
+        if (!binding?.loadTerminalMetricSnapshot) throw Error("actual owned snapshot required");
+        const owned = await binding.loadTerminalMetricSnapshot();
+        const sourceRef = materialSourceRef(admitted.original, "text");
+        const sourceContext: FoodMaterialSourceContext = { ownerUserId: op.ownerUserId, traceId: op.traceId,
+          sources: [{ sourceRef, rawText: raw, origin: "text", status: "available" }], associations: [], independence: [] };
+        const request = { rawText: raw, modality: "text" as const, sourceRef, ownerUserId: op.ownerUserId,
+          lexiconRevision: revisions.lexicon, now: admitted.now };
+        const produced = await diagnoseFoodMaterialClarificationEvidence(request, owned.reader,
+          v2 ? GOVERNED_TERMINAL_METRIC_TEXT_V2 : GOVERNED_TERMINAL_METRIC_TEXT);
+        expect(produced.ok).toBe(true);
+        const sameRowsOtherPureSelector = await diagnoseFoodMaterialClarificationEvidence(request, owned.reader,
+          v2 ? GOVERNED_TERMINAL_METRIC_TEXT : GOVERNED_TERMINAL_METRIC_TEXT_V2);
+        expect(sameRowsOtherPureSelector).toEqual(produced);
+        if (!produced.ok) throw Error("actual canonical row required");
+        const checked = parseFoodLexicalMaterialObservationBatch(produced.observations.map(row =>
+          projectFoodLexicalMaterialObservation(row, owned.entries, op.ownerUserId, admitted.now)), sourceContext);
+        expect(checked.ok).toBe(true);
+        if (!checked.ok) throw Error("actual R6 row required");
+        const authority = { reader: admitted.sourceReader, originalDigest,
+          ...(v2 ? { governedTerminalMetricTextV2: GOVERNED_TERMINAL_METRIC_TEXT_V2 } as const : {}) };
+        const replay = (nativeOriginalText = authority, now = admitted.now,
+          lexicalReader: LinguisticLexiconStore = owned.reader, offeredRows: unknown = checked.value) =>
+          resolveFoodObservations(offeredRows, { sourceContext, envelope, authenticatedOwnerUserId: op.ownerUserId },
+            state.knowledge, { materialContractVersion: 6, skipCommercialNutritionSearch: true,
+              scalarAuthority: { now, lexicon: lexicalReader, nativeOriginalText } });
+        const genuine = await replay();
+        expect(genuine[0]).toMatchObject({ scalarProof: { profile: "r6-lexical-source-exact" }, materialState: "held" });
+        await expect(replay({ ...authority, governedTerminalMetricTextV2: v2 ? undefined : GOVERNED_TERMINAL_METRIC_TEXT_V2 }))
+          .rejects.toThrow("Native governed terminal v2 replay mode mismatch");
+        await expect(replay(authority, new Date(admitted.now.getTime() + 1))).rejects.toThrow();
+        await expect(replay(authority, admitted.now, { load: async () => structuredClone(entries) })).rejects.toThrow();
+        await expect(replay({ ...authority, originalDigest: "0".repeat(64) })).rejects.toThrow();
+        const changed = structuredClone(checked.value);
+        changed[0].rawInput = raw + " ";
+        const altered = await replay(authority, admitted.now, owned.reader, changed).catch(() => null);
+        expect(altered === null || altered[0].scalarProof === null).toBe(true);
+        after = () => replay();
+        return { sentinel: "inactive-checked" };
+      }, async send => {
+        expect((await send({ text: raw }, account.token)).body.result.data.json).toEqual({ sentinel: "inactive-checked" });
+      });
+      await expect(after!()).rejects.toThrow();
+      expect(adapter.load).toHaveBeenCalledTimes(1);
+      expect(state.knowledge.readLocal).not.toHaveBeenCalled();
+      expect(state.knowledge.readPendingEvidence).not.toHaveBeenCalled();
+      expect(state.knowledge.stagePendingEvidence).not.toHaveBeenCalled();
     });
   });
 
