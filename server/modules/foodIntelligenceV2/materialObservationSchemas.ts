@@ -15,7 +15,7 @@ import {
   nonEmptyText,
   opaqueId,
 } from "./schemaShared";
-import { hasWrittenClarificationContext, readWrittenClarificationPrefix, readWrittenMetricPhrase, readNeutralTerminalMetricSlots, readTerminalUnboundMetricSlots, splitFoodSurface, WRITTEN_MEASURE_UNITS } from "./linguisticSurface";
+import { hasWrittenClarificationContext, readWrittenClarificationPrefix, readWrittenMetricPhrase, readNeutralTerminalMetricSlots, readTerminalUnboundMetricSlots, splitFoodSurface, WRITTEN_MEASURE_UNITS, TERMINAL_CONSTITUENT_METRIC } from "./linguisticSurface";
 import type { MaterialSegmentSyntax, Segment } from "./linguisticSurface";
 
 // Schema-owned wire discriminants. Decoding/validation and cross-reference
@@ -687,22 +687,27 @@ export type TerminalUnboundMeasure = z.infer<typeof terminalUnboundMeasureSchema
 
 export function parseTerminalUnboundMeasure(
   input: unknown, rawInput: string, affected: FoodMaterialClarificationObservation["surfaceSpan"],
+  selector?: typeof TERMINAL_CONSTITUENT_METRIC,
 ): TerminalUnboundMeasure | null {
   const parsed = terminalUnboundMeasureSchema.safeParse(input);
   const { span, sourceRef, region } = affected;
-  if (!parsed.success || region !== null || !span) return null;
-  const slots = readTerminalUnboundMetricSlots(rawInput, span)?.literal;
-  if (!slots) return null;
+  if (!parsed.success || region !== null || !span ||
+      selector !== undefined && selector !== TERMINAL_CONSTITUENT_METRIC) return null;
+  const constituentProfile = selector === TERMINAL_CONSTITUENT_METRIC;
+  const previousSlots = constituentProfile ? null : readTerminalUnboundMetricSlots(rawInput, span)?.literal;
+  if (!constituentProfile && !previousSlots) return null;
   const syntax: MaterialSegmentSyntax[] = [];
   const parts = splitFoodSurface(rawInput, [], [], syntax, {
     allowUnquantified: true, retainWrittenMeasure: true, allowExplicitOwnerAlternatives: true,
+    ...(constituentProfile ? { terminalConstituentMetric: TERMINAL_CONSTITUENT_METRIC } as const : {}),
   });
   const index = parts.findIndex(part => part.start === span.start && part.end === span.end);
   const shape = syntax[index];
-  if (!shape || shape.materialOperator || shape.continuation || shape.withheldScope ||
+  if (!shape || shape.materialOperator !== constituentProfile || shape.continuation || shape.withheldScope ||
       shape.possibleLateVetoScope || shape.measure || shape.negation || shape.affirmation ||
       shape.pendingIncrement || shape.ambiguousCommaWritten) return null;
-  if (!sameWrittenSlot(sourceRef, slots.measure, parsed.data.measure) ||
+  const slots = constituentProfile ? shape.terminalConstituentMeasure : previousSlots;
+  if (!slots || !sameWrittenSlot(sourceRef, slots.measure, parsed.data.measure) ||
       slots.measure.value !== parsed.data.measure.value || slots.measure.unit !== parsed.data.measure.unit) return null;
   return parsed.data;
 }
