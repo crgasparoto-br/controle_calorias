@@ -164,6 +164,8 @@ export type SpokenMetricContext = Readonly<{
   protectedTerms: readonly string[];
   /** Diagnostic material projection only; no new separator or role. */
   materialMetricPeriodGuard?: true;
+  /** Inactive composition only: exact governed nominal before a local metric. */
+  naturalNominalRole?: (literal: string) => boolean;
   hasExactWholeRole?: (literal: string) => boolean;
   /** Existing canonical framing projection, used solely to guard soft boundaries. */
   boundarySurface?: (surface: string) => string;
@@ -229,7 +231,9 @@ export function readQuantity(
     const precedingShape = new RegExp("^" + nominalWordPattern + "(?:[ \\t]+" + nominalWordPattern + ")*$", "u");
     for (const boundary of surface.matchAll(/[ \t]+(?=\S)/gu)) {
       const at = boundary.index + boundary[0].length;
-      const prefix = surface.slice(0, boundary.index);
+      const rawPrefix = surface.slice(0, boundary.index);
+      const prefix = spokenContext?.naturalNominalRole
+        ? rawPrefix.replace(/[ \t]*[,—]$/u, "").trimEnd() : rawPrefix;
       const literal = surface.slice(at);
       if (literal.length > FOOD_CONTRACT_LIMITS.shortText) continue;
       const slots: FoodQuantitySourceSpans = { isolatedPhysicalMetric: true };
@@ -244,51 +248,25 @@ export function readQuantity(
           slots.quantity?.start !== 0 || slots.quantity.end !== literal.length) continue;
       const unitTail = new RegExp("(" + unitPattern + ")$", "iu").exec(literal);
       if (!unitTail || recognizedUnit(unitTail[1]) !== unit) continue;
-      // Existing literal decimal rule refuses non-round-trippable numbers.
-      const numeric = quantified.exec(literal)?.[1];
-      if (numeric && /^[0-9]+(?:[,.][0-9]+)?$/u.test(numeric) &&
-          !slots.spokenDecimalMetric && !isLosslessWrittenDecimal(numeric, amount.value)) {
+      if (!isLosslessTerminalLiteral(literal, amount.value, slots.spokenDecimalMetric === true)) {
         sourceSpans.terminalMetricScope = { held: true };
         break;
-      }
-      // The canonical slash parser already bounds both integers. Confirm
-      // that its wire number's decimal rendering equals the exact rational,
-      // not a rounded quotient (e.g. 1/3). Compare reduced ratios with
-      // integer arithmetic, retaining canonical finite decimals such as 1/5.
-      if (numeric?.includes("/")) {
-        const [numerator, denominator] = numeric.split("/").map(Number);
-        const rendered = String(amount.value);
-        if (!Number.isSafeInteger(numerator) || numerator <= 0 ||
-            !Number.isSafeInteger(denominator) || denominator <= 1 ||
-            !/^\d+(?:\.\d+)?$/u.test(rendered)) {
-          sourceSpans.terminalMetricScope = { held: true };
-          break;
-        }
-        const [whole, fractional = ""] = rendered.split(".");
-        let a = BigInt(numerator);
-        let b = BigInt(denominator);
-        while (b !== 0n) [a, b] = [b, a % b];
-        const reducedNumerator = BigInt(numerator) / a;
-        const reducedDenominator = BigInt(denominator) / a;
-        if (BigInt(whole + fractional) * reducedDenominator !==
-            reducedNumerator * 10n ** BigInt(fractional.length)) {
-          sourceSpans.terminalMetricScope = { held: true };
-          break;
-        }
       }
       const words = prefix.split(/[ \t]+/u);
       // A complete suffix is not permission to select it from a scope that
       // also contains another quantity, malformed attachment or operator.
       // Preserve the entire raw clause as affected; emit no measured descriptor.
-      if (!precedingShape.test(prefix) ||
+      const naturalNominal = spokenContext?.naturalNominalRole?.(prefix) === true &&
+        prefix.length > 0 && prefix.length <= FOOD_CONTRACT_LIMITS.nameText;
+      if (spokenContext?.naturalNominalRole ? !naturalNominal : (!precedingShape.test(prefix) ||
           words.some(word => parseNumber(word) !== null || recognizedUnit(word) !== null) ||
           nonNominalWord.test(foldFoodSurface(words[0])) ||
-          nonNominalWord.test(foldFoodSurface(words.at(-1)!))) {
+          nonNominalWord.test(foldFoodSurface(words.at(-1)!)))) {
         sourceSpans.terminalMetricScope = { held: true };
         break;
       }
       sourceSpans.terminalMetricScope = { literal: {
-        prefix: { start: sourceStart, end: sourceStart + boundary.index, text: prefix },
+        prefix: { start: sourceStart, end: sourceStart + prefix.length, text: prefix },
         unitLiteral: unitTail[1], measure: { start: sourceStart + at, end: sourceStart + surface.length,
           text: literal, value: amount.value, unit } } };
       break;
@@ -697,6 +675,27 @@ export const WRITTEN_MEASURE_UNITS = ["ml", "g", "kg"] as const;
 const metricDecimal = new RegExp("^([0-9]+(?:[,.][0-9]+)?)[ \t]+(" +
   WRITTEN_MEASURE_UNITS.join("|") + ")$", "iu");
 
+/** The exact existing isolated metric witness is shared by both placements.
+ * A finite JS number does not by itself prove a written fraction. */
+function isLosslessTerminalLiteral(literal: string, value: number, spokenDecimal: boolean): boolean {
+  const numeric = quantified.exec(literal)?.[1];
+  if (numeric && /^[0-9]+(?:[,.][0-9]+)?$/u.test(numeric) &&
+      !spokenDecimal && !isLosslessWrittenDecimal(numeric, value)) return false;
+  if (!numeric?.includes("/")) return true;
+  const [numerator, denominator] = numeric.split("/").map(Number);
+  const rendered = String(value);
+  if (!Number.isSafeInteger(numerator) || numerator <= 0 ||
+      !Number.isSafeInteger(denominator) || denominator <= 1 ||
+      !/^\d+(?:\.\d+)?$/u.test(rendered)) return false;
+  const [whole, fractional = ""] = rendered.split(".");
+  let a = BigInt(numerator), b = BigInt(denominator);
+  while (b !== 0n) [a, b] = [b, a % b];
+  const reducedNumerator = BigInt(numerator) / a;
+  const reducedDenominator = BigInt(denominator) / a;
+  return BigInt(whole + fractional) * reducedDenominator ===
+    reducedNumerator * 10n ** BigInt(fractional.length);
+}
+
 function isLosslessWrittenDecimal(literal: string, amount: number): boolean {
   const [whole, decimal = ""] = literal.split(/[,.]/u);
   const integral = whole.replace(/^0+(?=\d)/u, "");
@@ -762,6 +761,8 @@ export type PendingIncrementMode = {
   readonly retainWrittenMeasure?: true;
   readonly proveTerminalNominal?: (observedLiteral: string) => boolean;
   readonly terminalConstituentMetric?: typeof TERMINAL_CONSTITUENT_METRIC;
+  readonly proveNaturalNominal?: (literal: string) => boolean;
+  readonly hasNaturalLexicalEntry?: (literal: string) => boolean;
 };
 
 export type WrittenClarificationPrefix = {
@@ -931,6 +932,7 @@ export type PendingIncrementCue = {
   operator: Segment;
   writtenPrefix?: WrittenClarificationPrefix;
   ownerMentions?: readonly Segment[];
+  ingredient?: Segment;
 } & (
   | { measureSpan: Span; value: number; unit: string }
   | { measureSpan: null; value: null; unit: null }
@@ -968,6 +970,23 @@ function readExplicitOwnerAlternatives(suffix: Segment, operator: Segment,
     value: measure.value, unit: measure.unit };
 }
 
+/** Internal slots of the same material splitter. Never an alternate wire. */
+export type NaturalMaterialOwner = {
+  scope: Segment;
+  name: Segment;
+  terminal?: NonNullable<TerminalUnboundMetricScope["literal"]>;
+  amount?: WrittenClarificationPrefix["measure"];
+};
+export type NaturalMaterialConstituent = {
+  operator: Segment;
+  ingredient: Segment;
+  measure?: WrittenClarificationPrefix["measure"];
+  negated: boolean;
+};
+export type NaturalMaterialSlots =
+  | { owner: NaturalMaterialOwner; constituents: NaturalMaterialConstituent[] }
+  | { increment: PendingIncrementCue };
+
 export type MaterialSegmentSyntax = {
   measure: ExplicitIngredientMeasure | null;
   negation: ExplicitIngredientNegation | null;
@@ -978,6 +997,7 @@ export type MaterialSegmentSyntax = {
   possibleLateVetoScope?: Span;
   pendingIncrement?: PendingIncrementCue;
   ambiguousCommaWritten?: WrittenClarificationPrefix;
+  natural?: NaturalMaterialSlots;
   terminalConstituentMeasure?: { owner: Segment; constituent: Segment; operator: Segment; measure: WrittenClarificationPrefix["measure"]; unitLiteral: string };
 };
 
@@ -996,6 +1016,8 @@ export function splitFoodSurface(
   // The caller may carry a wider internal context at runtime than its Pick type.
   const spokenContext: SpokenMetricContext = { protectedTerms,
     hasExactWholeRole: context?.hasExactWholeRole, boundarySurface: context?.boundarySurface };
+  const naturalRole = material && pendingIncrementMode?.proveNaturalNominal && !text.includes(";") &&
+    !/[\r\n]/u.test(text) ? pendingIncrementMode.proveNaturalNominal : undefined;
   const mayHaveSpoken = new RegExp("(?:^|\\s)" + spokenDecimalMarker + spokenDecimalMarkerBoundary, "iu").test(text);
   const readScopedQuantity = (source: string, requireExplicitUnit = false, slots?: FoodQuantitySourceSpans) =>
     readQuantity(source, governedUnits, requireExplicitUnit, slots, spokenContext);
@@ -1010,11 +1032,100 @@ export function splitFoodSurface(
   const operatorsIn = (part: Segment) => rawOperators.filter(match =>
     match.index >= part.start && match.index + match[0].length <= part.end &&
     !protectedConjunctions(part, protectedTerms, foldFoodSurface(match[0])).has(match.index - part.start));
+  // A natural boundary is only a candidate until all neighboring original
+  // scopes have independently complete nominal/metric/operator witnesses.
+  // Reuse the exact quantity production; punctuation never supplies a role.
+  const naturalOwner = (scope: Segment): NaturalMaterialOwner | null => {
+    if (!naturalRole || hasProtectedPhrase(scope.text, protectedTerms)) return null;
+    if (naturalRole(scope.text)) return { scope, name: scope };
+    if (pendingIncrementMode?.hasNaturalLexicalEntry?.(scope.text)) return null;
+    const slots: FoodQuantitySourceSpans = { readTerminalMetricScope: true };
+    readQuantity(scope.text, governedUnits, true, slots, { ...spokenContext, naturalNominalRole: naturalRole });
+    const terminal = slots.terminalMetricScope?.literal;
+    if (terminal && naturalRole(terminal.prefix.text)) {
+      const absolute = <T extends Segment>(part: T): T =>
+        ({ ...part, start: scope.start + part.start, end: scope.start + part.end });
+      return { scope, name: absolute(terminal.prefix), terminal, amount: absolute(terminal.measure) };
+    }
+    // Prefix measure and a complete original nominal, using the same
+    // quantity reader and no reformatting. Only explicit physical units.
+    const prefixSlots: FoodQuantitySourceSpans = {};
+    const amount = readScopedQuantity(scope.text, true, prefixSlots);
+    const { name, quantity } = prefixSlots;
+    const unit = WRITTEN_MEASURE_UNITS.find(item => item === amount.unit);
+    if (!name || !quantity || quantity.start !== 0 || name.end !== scope.text.length ||
+        !unit || amount.value === null || !Number.isFinite(amount.value) || amount.value <= 0 || amount.uncertain || amount.governedAlias ||
+        !naturalRole(scope.text.slice(name.start, name.end)) ||
+        !/^[ \t]+(?:[Dd][Ee][ \t]+)?$/u.test(scope.text.slice(quantity.end, name.start))) return null;
+    const metric = trimSpan(text, scope.start + quantity.start, scope.start + quantity.end);
+    const nominal = trimSpan(text, scope.start + name.start, scope.start + name.end);
+    const witness: FoodQuantitySourceSpans = { isolatedPhysicalMetric: true };
+    const exact = metric && readQuantity(metric.text, governedUnits, true, witness);
+    if (!metric || !nominal || !exact || exact.value !== amount.value || exact.unit !== unit ||
+        exact.uncertain || exact.name || exact.governedAlias || witness.inexactPhysicalMetric ||
+        witness.quantity?.start !== 0 || witness.quantity.end !== metric.text.length ||
+        !isLosslessTerminalLiteral(metric.text, amount.value, witness.spokenDecimalMetric === true)) return null;
+    return { scope, name: nominal, amount: { ...metric, value: amount.value, unit } };
+  };
+  const naturalSlots = (part: Segment): NaturalMaterialSlots | null => {
+    if (!naturalRole || hasProtectedPhrase(part.text, protectedTerms) ||
+        enclosingIndefiniteRanges(text).some(range => range.start < part.end && part.start < range.end)) return null;
+    const ops = operatorsIn(part);
+    if (!ops.length) {
+      const owner = naturalOwner(part);
+      return owner ? { owner, constituents: [] } : null;
+    }
+    if (ops.length !== 1 || pendingIncrementMode?.hasNaturalLexicalEntry?.(part.text)) return null;
+    const op = ops[0], operator = { text: op[0], start: op.index, end: op.index + op[0].length };
+    const suffix = trimSpan(text, operator.end, part.end);
+    if (!suffix || !/^[ \t]+$/u.test(text.slice(operator.end, suffix.start))) return null;
+    if (literalMore.test(operator.text)) {
+      if (operator.start !== part.start || !naturalRole(suffix.text)) return null;
+      return { increment: { operator, ingredient: suffix, measureSpan: null, value: null, unit: null } };
+    }
+    const ownerSurface = trimSpan(text, part.start, operator.start);
+    if (!ownerSurface || !/^[ \t]+$/u.test(text.slice(ownerSurface.end, operator.start))) return null;
+    const owner = naturalOwner(ownerSurface);
+    if (!owner) return null;
+    const negated = /^sem$/iu.test(operator.text);
+    if (!negated && !/^com$/iu.test(operator.text)) return null;
+    const single = naturalOwner(suffix);
+    const separators = [...suffix.text.matchAll(/[ \t]+[Ee][ \t]+/gu)]
+      .filter(match => !protectedConjunctions(suffix, protectedTerms).has(match.index + match[0].search(/\S/u)));
+    const constituents: NaturalMaterialConstituent[] = [];
+    let offset = 0, connector = operator;
+    if (!negated && separators.length) {
+      for (const mark of [...separators, { index: suffix.text.length, 0: "" }]) {
+        const member = trimSpan(text, suffix.start + offset, suffix.start + mark.index);
+        const ingredient = member && naturalOwner(member);
+        if (!ingredient || ingredient.amount) { constituents.length = 0; break; }
+        constituents.push({ operator: connector, ingredient: ingredient.name, negated: false });
+        if (mark[0]) {
+          const start = suffix.start + mark.index + mark[0].search(/\S/u);
+          connector = { text: text.slice(start, start + 1), start, end: start + 1 };
+          offset = mark.index + mark[0].length;
+        }
+      }
+      // A complete whole governed suffix competing with its members is ambiguity.
+      if (constituents.length && (single || pendingIncrementMode?.hasNaturalLexicalEntry?.(suffix.text))) return null;
+    }
+    if (constituents.length) return { owner, constituents };
+    if (!single || (negated && single.amount)) return null;
+    return { owner, constituents: [{ operator, ingredient: single.name, negated,
+      ...(single.amount ? { measure: single.amount } : {}) }] };
+  };
   const incompleteSpokenScope = (part: Segment) => {
     if (!mayHaveSpoken) return false;
     const checked = (surface: string) => {
       const slots: FoodQuantitySourceSpans = {};
-      const parsed = readScopedQuantity(spokenContext.boundarySurface?.(surface) ?? surface, false, slots);
+      const raw = spokenContext.boundarySurface?.(surface) ?? surface;
+      const parsed = readScopedQuantity(raw, false, slots);
+      if (naturalRole && slots.spokenDecimalCandidate === true && parsed.uncertain) {
+        const isolated: FoodQuantitySourceSpans = { isolatedPhysicalMetric: true };
+        const exact = readQuantity(raw, governedUnits, true, isolated, spokenContext);
+        if (exact.value !== null && !exact.uncertain && !exact.name &&
+            isolated.quantity?.start === 0 && isolated.quantity.end === raw.length) return false;
+      }
       return slots.spokenDecimalCandidate === true && parsed.uncertain;
     };
     if (checked(part.text)) return true;
@@ -1054,6 +1165,8 @@ export function splitFoodSurface(
   for (let i = 0; i < text.length; i++) {
     if (groupingDepthDelta[i] > 0) continue;
     const char = text[i];
+    const naturalPeriod = !!naturalRole && char === "." &&
+      (i + 1 === text.length || /[ \t]/u.test(text[i + 1]));
     const hard = char === ";" || char === "\n";
     const soft = softListDelimiterCharacters.includes(char);
     if (hard && material) hardStops.push(i);
@@ -1071,7 +1184,8 @@ export function splitFoodSurface(
     }
     // A slash or plus can continue a material clause, but never cuts a slash
     // fraction or restructures V2. Semicolon/newline end that scope.
-    if (hard || !betweenDigits && soft && (char === "," || materialScope)) {
+    if (hard || naturalPeriod || !betweenDigits && soft && (char === "," || materialScope ||
+        naturalRole !== undefined && char === "/")) {
       cut(i, i + 1);
       if (hard) materialScope = false;
     }
@@ -1105,7 +1219,10 @@ export function splitFoodSurface(
     const followingMealAction = /^(?:comi|consumi)\s+\S/iu.test(segment.text);
     const precedingFood = previous ? readScopedQuantity(previous.text) : null;
     const continuesMaterial = material && previous && operatorsIn(previous).length > 0;
-    if (previous && comma && !continuesMaterial && (
+    const attachment = naturalRole && previous && comma && naturalRole(previous.text)
+      ? trimSpan(text, previous.start, segment.end) : null;
+    const naturalAttachment = attachment !== null && naturalSlots(attachment) !== null;
+    if (previous && comma && !continuesMaterial && (naturalAttachment ||
       // A-019: ", sem açúcar" / ", cozidos" extend the preceding food.
       // This never crosses a semicolon/newline, another actual food, or a bare
       // meal destination; the original comma stays inside the source span.
@@ -1150,6 +1267,7 @@ export function splitFoodSurface(
   }
   const joined: Segment[] = [];
   for (const segment of coalesced) {
+    if (naturalRole && naturalSlots(segment)) { joined.push(segment); continue; }
     // Protected brand/line phrases must be recognized before conjunction splitting.
     // A subsequent conjunction outside that phrase remains a list separator.
     const protectedOffsets = protectedConjunctions(segment, protectedTerms);
@@ -1218,6 +1336,42 @@ export function splitFoodSurface(
   }
   // The same splitter owns raw boundaries, constituents and any withheld tail.
   if (!material) return joined;
+  if (naturalRole) {
+    // Never treat punctuation alone as scope authority. A full partition
+    // must have complete, independently proved members and original gaps.
+    const slots = joined.map(naturalSlots);
+    const edge = joined[0]?.start === text.length - text.trimStart().length &&
+      /^[ \t.]*$/u.test(text.slice(joined.at(-1)?.end ?? 0)) &&
+      text.slice(joined.at(-1)?.end ?? 0).trim().length <= 1;
+    const gaps = joined.every((part, i) => {
+      if (i === 0) return true;
+      const gap = text.slice(joined[i - 1].end, part.start);
+      if (!/^[ \t]*[,/.][ \t]*$/u.test(gap)) return false;
+      const before = slots[i - 1], after = slots[i];
+      if (!before || !after) return false;
+      // A short nominal followed by a period may be an abbreviation; an
+      // unmeasured comma-only pair may be apposition. Neither is authority.
+      if (gap.includes(".") && "owner" in before && !before.owner.amount &&
+          !before.constituents.length && /(?:^|\s)\p{L}{1,3}$/u.test(before.owner.name.text)) return false;
+      if (gap.includes(",") && "owner" in before && "owner" in after &&
+          !before.owner.amount && !after.owner.amount && !before.constituents.length &&
+          !after.constituents.length) return false;
+      return true;
+    });
+    if (joined.length >= 2 && edge && gaps && slots.every(slot => slot !== null)) {
+      material.push(...slots.map(slot => ({ measure: null, negation: null,
+        materialOperator: true, continuation: false, natural: slot! })));
+      return joined;
+    }
+    // An ambiguous partition is retained whole, not reinterpreted as
+    // independent foods or accepted through a historical soft split.
+    if (segments.length < 2) return [];
+    const scope = trimSpan(text, 0, text.length);
+    if (!scope) return [];
+    material.push({ measure: null, negation: null, materialOperator: true,
+      continuation: false, withheldScope: { start: scope.start, end: scope.end } });
+    return [scope];
+  }
 
   // Delimitation remains historical above. Only material evidence may use
   // the new conflict witness; an adjacent bare measure cannot regain an

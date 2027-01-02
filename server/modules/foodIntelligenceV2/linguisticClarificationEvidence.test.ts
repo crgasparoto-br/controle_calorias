@@ -892,9 +892,16 @@ describe("one inactive R4 composition of complete independently hard clauses", (
   });
 
   it.each(["Pera 5 g, Manga com mel 3 g; Goiaba 4 ml", "Pera 5 g;; Manga com mel 3 g",
-    "Pera 5 g. Manga com mel 3 g",
   ])("refuses unsupported partition: %s", async raw => {
     expect(await select(raw)).toEqual({ ok: false, reason: "unsupported-input" });
+  });
+  it("retains the prior rejected natural source as one affected scope when its roles are incomplete", async () => {
+    const raw = "Pera 5 g. Manga com mel 3 g";
+    const result = await select(raw);
+    if (result.ok || result.reason !== "unproven-material") throw Error("expected affected source");
+    expect(result.observations).toEqual([]);
+    expect(result.affected).toEqual([{ observationId: request(raw).sourceRef + ":obs:0",
+      surfaceSpan: { sourceRef: request(raw).sourceRef, region: null, span: { start: 0, end: raw.length } } }]);
   });
   // References fixed from the public literals, not from the producer. The
   // synthetic roles prove only the two nominal surface slots, never nutrition.
@@ -1141,4 +1148,163 @@ describe("one inactive R4 composition of complete independently hard clauses", (
     }
   });
 
+});
+
+
+describe("composição R4 de fronteira natural com prova nominal independente", () => {
+  const terms = ["Couve", "Cenoura", "Nabo", "alho", "coentro", "Bolo de três leites"];
+  const roles = terms.map((term, i): GovernedLexiconEntry => ({
+    id: 400 + i, term, normalizedTerm: term.toLowerCase().normalize("NFD").replace(/\p{M}/gu, ""),
+    kind: "alias_surface", targetType: "food_variant", targetRef: "fixture:natural-role-" + i,
+    locale: "pt-BR", scope: "global", userId: null, source: "imported", status: "verified",
+    confidence: 1, requiresClarification: false, current: true, validFrom: null, validTo: null,
+  }));
+  async function compose(raw: string, modality: "text" | "audio_transcript" = "text",
+    entries: GovernedLexiconEntry[] = roles, authorizeTranscript = true) {
+    const input = { ...request(raw), modality, locale: "pt-BR" as const };
+    const clock = input.now!.toISOString();
+    const reader = createPinnedLinguisticReader(entries, { ownerUserId: null, revision: input.lexiconRevision, lexicalAtUtc: clock });
+    if (modality === "audio_transcript" && authorizeTranscript) {
+      const context: SyntheticR4TranscriptContext = Object.freeze({ sourceRef: input.sourceRef, rawText: raw,
+        modality, ownerUserId: null, lexiconRevision: input.lexiconRevision, lexicalAtUtc: clock,
+        transcriptionConfidence: undefined, reader,
+        lexiconSnapshotDigest: createHash("sha256").update(JSON.stringify(entries)).digest("hex") });
+      return diagnoseFoodMaterialClarificationEvidence(input, reader, undefined, undefined,
+        TERMINAL_MATERIAL_CLAUSE_COMPOSITION, context);
+    }
+    return diagnoseFoodMaterialClarificationEvidence(input, reader, undefined, undefined, TERMINAL_MATERIAL_CLAUSE_COMPOSITION);
+  }
+  function literalAnchor(row: FoodMaterialClarificationObservation, raw: string, field: string, literal: string) {
+    const evidence = row.evidence.filter(item => item.field === field &&
+      item.origin === (row.modality === "text" ? "text" : "transcription"));
+    expect(evidence).toHaveLength(1);
+    expect(evidence[0].anchor).toEqual({ sourceRef: request(raw).sourceRef, region: null,
+      span: { start: raw.indexOf(literal), end: raw.indexOf(literal) + literal.length } });
+    expect(evidence[0].verified).toBe(false);
+  }
+
+  it.each([
+    ["Couve — 12,5 g / Cenoura — 18 g", "text", "12,5 g", 12.5, "18 g", 18],
+    ["Couve, doze vírgula cinco gramas, Cenoura, dezoito gramas.", "audio_transcript",
+      "doze vírgula cinco gramas", 12.5, "dezoito gramas", 18],
+    ["Couve — 1/5 g / Cenoura — 18 g", "text", "1/5 g", 0.2, "18 g", 18],
+  ] as const)("conserva métrica e nome em fronteira natural %s", async (raw, modality, first, value, second, next) => {
+    const result = await compose(raw, modality);
+    if (!result.ok) throw Error("expected exact natural partition");
+    expect(result.observations.map(row => [row.identityHints.foodName, row.quantityHints.value, row.quantityHints.unit]))
+      .toEqual([["couve", value, "g"], ["cenoura", next, "g"]]);
+    for (const [row, name, measure] of [[result.observations[0], "Couve", first],
+      [result.observations[1], "Cenoura", second]] as const) {
+      literalAnchor(row, raw, "identity.foodName", name);
+      literalAnchor(row, raw, "quantity.value", measure);
+      expect(row.materialClaims).toEqual([]);
+    }
+    expect(parseFoodMaterialClarificationObservationBatch(result.observations).ok).toBe(true);
+  });
+
+  it.each([
+    ["Couve — 12 g com alho e coentro / Nabo — 12 g.", "text"],
+    ["Couve, doze gramas com alho e coentro, Nabo, doze gramas.", "audio_transcript"],
+  ] as const)("conserva dois ingredientes distintos do mesmo dono, sem copiar a medida %s", async (raw, modality) => {
+    const result = await compose(raw, modality);
+    if (!result.ok) throw Error("expected bound coordinated ingredients");
+    const [owner, sibling] = result.observations;
+    expect(owner.identityHints.foodName).toBe("couve");expect(owner.quantityHints.value).toBe(12);
+    expect(sibling.identityHints.foodName).toBe("nabo");expect(sibling.quantityHints.value).toBe(12);
+    expect(sibling.materialClaims).toEqual([]);
+    literalAnchor(owner, raw, "identity.foodName", "Couve");
+    literalAnchor(sibling, raw, "identity.foodName", "Nabo");
+    const measure = modality === "text" ? "12 g" : "doze gramas";
+    for (const [row, start] of [[owner, raw.indexOf(measure)], [sibling, raw.lastIndexOf(measure)]] as const) {
+      expect(row.evidence.find(e => e.field === "quantity.value")?.anchor.span)
+        .toEqual({ start, end: start + measure.length });
+    }
+    expect(owner.materialClaims.map(c => c.kind === "ingredient" ? [c.ingredient.name, c.amount, c.binding] : null))
+      .toEqual(["alho", "coentro"].map(name => [name, null,
+        { status: "bound", ownerObservationId: owner.observationId }]));
+    const ingredientEvidence = owner.evidence.filter(e => e.field === "material.ingredient");
+    expect(ingredientEvidence.map(e => [e.value, e.anchor.span])).toEqual(["alho", "coentro"].map(name =>
+      [name, { start: raw.indexOf(name), end: raw.indexOf(name) + name.length }]));
+    expect(new Set(owner.materialClaims.map(c => c.claimId)).size).toBe(2);
+    expect(parseFoodMaterialClarificationObservationBatch(result.observations).ok).toBe(true);
+  });
+
+  it.each([
+    ["Nabo / Couve. mais coentro. Cenoura — 8 g sem alho.", "text"],
+    ["Nabo / Couve. mais coentro. Cenoura, oito gramas sem alho.", "audio_transcript"],
+  ] as const)("preserva literal de incremento pendente sem alvo e irmão negado %s", async (raw, modality) => {
+    const result = await compose(raw, modality);
+    if (result.ok || result.reason !== "unproven-material") throw Error("expected typed pending increment");
+    expect(result.observations.map(row => row.identityHints.foodName)).toEqual(["nabo", "couve", "cenoura"]);
+    const last = result.observations[2];
+    expect(last.quantityHints.value).toBe(8);
+    expect(last.materialClaims).toMatchObject([{ kind: "negation", ingredient: { name: "alho" },
+      binding: { status: "bound", ownerObservationId: last.observationId } }]);
+    expect(result.affected).toHaveLength(1);
+    const pending = result.affected[0].pendingObservation!;
+    expect(pending.materialClaims).toMatchObject([{ kind: "increment", ingredient: { name: "coentro" },
+      target: null, unresolvedAmount: null, binding: { status: "unresolved", reason: "owner_unknown", candidateObservationIds: [] } }]);
+    expect(pending.identityHints.foodName).toBeNull();expect(pending.quantityHints.value).toBeNull();
+    literalAnchor(pending, raw, "material.increment", "mais");
+    literalAnchor(pending, raw, "material.ingredient", "coentro");
+    expect(parseFoodMaterialClarificationObservationBatch([...result.observations, pending]).ok).toBe(true);
+  });
+
+  it("não corta numeral/lexema interno, nem usa transcrição sem a autoridade explícita", async () => {
+    const raw = "Bolo de três leites — 12 g / Cenoura — 18 g";
+    const text = await compose(raw);
+    if (!text.ok) throw Error("expected complete governed nominal");
+    literalAnchor(text.observations[0], raw, "identity.foodName", "Bolo de três leites");
+    expect(await compose(raw, "audio_transcript", roles, false)).toEqual({ ok: false, reason: "unsupported-input" });
+  });
+
+  it.each([
+    roles.filter(row => row.term !== "coentro"),
+    roles.map(row => row.term === "coentro" ? { ...row, current: false } : row),
+    roles.map(row => row.term === "coentro" ? { ...row, scope: "user" as const, userId: 8 } : row),
+    [...roles, { ...roles[4], id: 900, targetRef: "fixture:conflict" }],
+  ].map(entries => ({ entries })))("retém fonte integral quando papéis de constituinte não são provados (%#)", async ({ entries }) => {
+    const raw = "Couve — 12 g com alho e coentro / Nabo — 15 g.";
+    const result = await compose(raw, "text", entries);
+    if (result.ok || result.reason !== "unproven-material") throw Error("expected held original");
+    expect(result.observations).toEqual([]);
+    expect(result.affected).toHaveLength(1);
+    expect(result.affected[0].surfaceSpan.span).toEqual({ start: 0, end: raw.length });
+    expect(result.affected[0].pendingObservation).toBeUndefined();
+  });
+
+  it("retém candidatos de locução inteira, proteção e conflito cruzado em vez de escolher por pontuação", async () => {
+    const raw = "Couve — 12 g com alho e coentro / Nabo — 15 g.";
+    for (const [term, kind] of [["alho e coentro", "alias_surface"],
+      ["alho e coentro", "protected_token"],
+      ["Couve — 12 g com alho e coentro / Nabo — 15 g", "alias_surface"]] as const) {
+      const entries = [...roles, { ...roles[0], id: 901, term, normalizedTerm: term.toLowerCase(),
+        kind, targetRef: "fixture:whole-role" }];
+      const result = await compose(raw, "text", entries);
+      if (result.ok || result.reason !== "unproven-material") throw Error("expected held original");
+      expect(result.observations).toEqual([]);
+      expect(result.affected).toHaveLength(1);
+      expect(result.affected[0].surfaceSpan.span).toEqual({ start: 0, end: raw.length });
+      expect(result.affected[0].pendingObservation).toBeUndefined();
+    }
+  });
+
+  it("não transforma ponto de abreviação em autoridade, nem aceita fração prefixa inexata", async () => {
+    const entries = [...roles, ...["Dr", "Oetker"].map((term, i) => ({ ...roles[0], id: 920 + i,
+      term, normalizedTerm: term.toLowerCase(), targetRef: "fixture:abbr-"+i }))];
+    for (const raw of ["Dr. Oetker", "1/3 g de Couve / 18 g de Nabo"]) {
+      const result = await compose(raw, "text", entries);
+      if (result.ok || result.reason !== "unproven-material") throw Error("expected held original");
+      expect(result.observations).toEqual([]);
+      expect(result.affected[0].surfaceSpan.span).toEqual({ start: 0, end: raw.length });
+    }
+  });
+
+  it.each(["Couve, Cenoura", "Couve — 1/3 g / Nabo — 18 g", "Couve — 12 g / (Nabo — 18 g)",
+    "Couve — 12 g com alho e Nabo — 18 g", "Couve — 12 g / mais coentro ou alho"])
+    ("não converte lacuna ou coordenação ambígua em dois donos %s", async raw => {
+      const result = await compose(raw);
+      expect(result.ok).toBe(false);
+      if (!result.ok && result.reason === "unproven-material") expect(result.observations).toEqual([]);
+    });
 });

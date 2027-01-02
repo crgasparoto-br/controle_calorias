@@ -339,14 +339,15 @@ function detectQualifiers(name: string): FoodObservation["identityHints"]["quali
 
 const observationIdForPart = (sourceRef: string, index: number) => sourceRef.slice(0, 145) + ":obs:" + index;
 type AffectedMaterial = Pick<FoodObservation, "observationId" | "surfaceSpan">;
+type MaterialFact = ExplicitIngredientMeasure | ExplicitIngredientNegation | ExplicitIngredientAffirmation;
 type MaterialProjection = {
   governedTerminalMetricText?: GovernedTerminalMetricSelector;
   governedTerminalV2Matches?: Set<string>;
   neutralLiteralMetricText?: typeof NEUTRAL_LITERAL_METRIC_TEXT;
   neutralWritten?: Map<string, NeutralWrittenAffectedMeasure>;
   terminalUnbound?: Map<string, TerminalUnboundMeasure>;
-  terminalClauseBatch?: { scopes: Span[]; compose?: true; syntheticTranscript?: true };
-  facts: Map<string, ExplicitIngredientMeasure | ExplicitIngredientNegation | ExplicitIngredientAffirmation | null>;
+  terminalClauseBatch?: { scopes: Span[]; compose?: true; syntheticTranscript?: true; natural?: true };
+  facts: Map<string, readonly MaterialFact[] | null>;
   proveUnmeasuredAffirmation?: true;
   withheld: Map<number, AffectedMaterial>;
   lateVetoes?: Map<number, AffectedMaterial>;
@@ -759,10 +760,19 @@ export async function comprehendFoodLanguage(
   const mode = material?.pendingIncrementMode;
   // The R4-only terminal rule may consume an exact nominal role from the
   // same pinned, owner-scoped snapshot. No lexical rewrite or fallback list.
+  const naturalComposition = material?.terminalClauseBatch?.compose === true &&
+    (request.modality === textModality || material.terminalClauseBatch.syntheticTranscript === true) &&
+    !request.rawText.includes(";") && !request.rawText.includes("\r") && !request.rawText.includes("\n");
   const terminalMode = mode?.retainWrittenMeasure ? {
     ...mode,
     proveTerminalNominal: (observedLiteral: string) =>
       hasGovernedNominalRole(entries, observedLiteral, request.ownerUserId, now),
+    ...(naturalComposition ? { proveNaturalNominal: (literal: string) =>
+      exactConstituentRole(entries, literal, request.ownerUserId, now) !== null,
+      hasNaturalLexicalEntry: (literal: string) => {
+        const key = foldFoodSurface(literal);
+        return entries.some(entry => foldFoodSurface(entry.term) === key || foldFoodSurface(entry.normalizedTerm) === key);
+      } } : {}),
   } : mode;
   // Reuse precisely the same governed whole-term precedence and protected
   // snapshot for the new verbal numeral syntax in both splitter and reader.
@@ -783,7 +793,21 @@ export async function comprehendFoodLanguage(
   if (material?.terminalClauseBatch) {
     // The actual splitter must have retained every complete hard clause.
     // Never reparse a detached prefix or join a soft split into an owner.
-    if (!isCompleteHardSemicolonPartition(request.rawText, parsedParts) ||
+    if (naturalComposition) {
+      const naturalPartition = parsedParts.length >= 2 && syntax?.length === parsedParts.length &&
+        syntax.every(part => part.natural !== undefined);
+      const fullHeld = parsedParts.length === 1 && syntax?.[0]?.withheldScope?.start === parsedParts[0].start &&
+        syntax[0].withheldScope?.end === parsedParts[0].end;
+      if (!naturalPartition && !fullHeld) return [];
+      if (hasCrossClauseLexicalRole(request.rawText, parsedParts, entries, request.ownerUserId, now)) {
+        const held = trimSpan(request.rawText, 0, request.rawText.length);
+        if (!held || !syntax) return [];
+        parsedParts.splice(0, parsedParts.length, held);
+        syntax.splice(0, syntax.length, { measure: null, negation: null, materialOperator: true,
+          continuation: false, withheldScope: { start: held.start, end: held.end } });
+      }
+      material.terminalClauseBatch.natural = true;
+    } else if (!isCompleteHardSemicolonPartition(request.rawText, parsedParts) ||
         hasCrossClauseLexicalRole(request.rawText, parsedParts, entries, request.ownerUserId, now)) return [];
     material.terminalClauseBatch.scopes = parsedParts.map(({ start, end }) => ({ start, end }));
   }
@@ -808,6 +832,56 @@ export async function comprehendFoodLanguage(
     }
     let observation = buildObservation(request, part, i, units, material !== undefined,
       undefined, undefined, undefined, spokenContext);
+    const natural = segmentSyntax?.natural;
+    if (material?.terminalClauseBatch?.natural && natural) {
+      if ("increment" in natural) {
+        const cue = natural.increment;
+        material.facts.set(observation.observationId, null);
+        if (cue.ingredient && exactConstituentRole(entries, cue.ingredient.text, request.ownerUserId, now) &&
+            !selectLexicon(entries, part.text, request.ownerUserId, now).selected &&
+            !selectLexicon(entries, part.text, request.ownerUserId, now).competing.length)
+          material.pendingIncrements?.set(observation.observationId, cue);
+        results.push(observation);
+        continue;
+      }
+      const { owner, constituents } = natural;
+      const role = exactConstituentRole(entries, owner.name.text, request.ownerUserId, now);
+      const exactPart = foodOnlySpan(request.rawText, owner.scope);
+      const terminal = owner.terminal ? { name: owner.terminal.prefix, measure: owner.terminal.measure } : undefined;
+      const candidate = buildObservation(request, owner.scope, i, units, true,
+        undefined, undefined, terminal, spokenContext);
+      const name = candidate.evidence.find(item => item.field === "identity.foodName");
+      const amount = candidate.evidence.find(item => item.field === "quantity.value");
+      const sameSlot = (item: FoodObservation["evidence"][number] | undefined, slot: Span, value: string | number) =>
+        item?.value === value && item.anchor.sourceRef === request.sourceRef && item.anchor.region === null &&
+        item.anchor.span?.start === slot.start && item.anchor.span.end === slot.end;
+      const metricProof = owner.amount
+        ? sameSlot(amount, owner.amount, owner.amount.value) && amount?.unit === owner.amount.unit &&
+          candidate.quantityHints.value === owner.amount.value && candidate.quantityHints.unit === owner.amount.unit
+        : !amount && candidate.quantityHints.value === null && candidate.quantityHints.unit === null;
+      const allRoles = constituents.every(fact =>
+        exactConstituentRole(entries, fact.ingredient.text, request.ownerUserId, now) !== null);
+      if (role && allRoles && metricProof && sameSlot(name, owner.name, owner.name.text) &&
+          exactPart.start === owner.scope.start && exactPart.end === owner.scope.end &&
+          candidate.identityHints.foodName !== null && !candidate.identityHints.qualifiers.length &&
+          !candidate.alternatives.length) {
+        observation = withLexicon({ ...candidate, surfaceSpan: anchor(request.sourceRef, { start: part.start, end: part.end }) },
+          role, entries, request.ownerUserId, now);
+        const facts: MaterialFact[] = constituents.map(fact => fact.negated
+          ? { owner: owner.scope, ingredient: fact.ingredient, operator: fact.operator }
+          : fact.measure
+            ? { owner: owner.scope, ingredient: fact.ingredient,
+                measureSpan: { start: fact.measure.start, end: fact.measure.end },
+                value: fact.measure.value, unit: fact.measure.unit }
+            : { owner: owner.scope, ingredient: fact.ingredient, operator: fact.operator, assertedPresent: true });
+        if (facts.length) material.facts.set(observation.observationId, facts);
+        results.push(validate(observation));
+      } else {
+        material.facts.set(observation.observationId, null);
+        results.push(observation);
+      }
+      continue;
+    }
     // Governed exact aliases (including personal confirmed aliases) take
     // precedence over a lossy morphological interpretation of their surface.
     let exactChoice = selectLexicon(
@@ -1027,8 +1101,8 @@ export async function comprehendFoodLanguage(
               candidate.identityHints.qualifiers.length === 0 && !candidate.alternatives.length) {
             observation = { ...candidate, surfaceSpan: observation.surfaceSpan };
             exactChoice = { selected: ownerRole, competing: [] };
-            material.facts.set(observation.observationId, { owner, ingredient: constituent,
-              measureSpan: { start: measure.start, end: measure.end }, value: measure.value, unit: measure.unit });
+            material.facts.set(observation.observationId, [{ owner, ingredient: constituent,
+              measureSpan: { start: measure.start, end: measure.end }, value: measure.value, unit: measure.unit }]);
           }
         } else if (descriptor && !qualifiers.length && !entries.some(conflict)) {
           material.facts.set(observation.observationId, null);
@@ -1089,7 +1163,7 @@ export async function comprehendFoodLanguage(
           if (owner.identityHints.foodName !== null && rolesProven) {
             observation = { ...owner, surfaceSpan: observation.surfaceSpan };
             conflictingUnitPending = conflictingOwnerName !== undefined;
-            material.facts.set(observation.observationId, constituent);
+            material.facts.set(observation.observationId, [constituent]);
           }
         }
       }
@@ -1351,7 +1425,7 @@ export async function diagnoseFoodMaterialClarificationEvidence(
     ? syntheticR4TranscriptReader(snapshot, lexicon, syntheticTranscript) : null;
   if (syntheticTranscript !== undefined && !admittedTranscriptReader)
     return { ok: false, reason: "unsupported-input" };
-  const terminalClauseBatch = terminalProfile === TERMINAL_METRIC_CLAUSE_BATCH || compose
+  const terminalClauseBatch: MaterialProjection["terminalClauseBatch"] = terminalProfile === TERMINAL_METRIC_CLAUSE_BATCH || compose
     ? { scopes: [] as Span[], ...(compose ? { compose: true } as const : {}),
       ...(syntheticTranscript !== undefined ? { syntheticTranscript: true } as const : {}) } : undefined;
   const governedTerminalV2Matches = governedTerminalMetricText === GOVERNED_TERMINAL_METRIC_TEXT_V2 || terminalClauseBatch
@@ -1375,7 +1449,7 @@ export async function diagnoseFoodMaterialClarificationEvidence(
         ? { terminalConstituentMetric: TERMINAL_CONSTITUENT_METRIC } as const : {}) },
   });
   if (terminalClauseBatch) {
-    if (!("observations" in result) || terminalClauseBatch.scopes.length < 2 ||
+    if (!("observations" in result) || terminalClauseBatch.scopes.length < (terminalClauseBatch.natural ? 1 : 2) ||
         !compose && result.observations.some(row => !governedTerminalV2Matches?.has(row.observationId)))
       return { ok: false, reason: "unsupported-input" };
     const partition = [...result.observations, ...("affected" in result ? result.affected : [])];
@@ -1566,7 +1640,7 @@ async function collectFoodMaterialLanguage(
     neutralLiteralMetricText?: typeof NEUTRAL_LITERAL_METRIC_TEXT;
     neutralWritten?: Map<string, NeutralWrittenAffectedMeasure>;
     terminalUnbound?: Map<string, TerminalUnboundMeasure>;
-    terminalClauseBatch?: { scopes: Span[]; compose?: true; syntheticTranscript?: true };
+    terminalClauseBatch?: { scopes: Span[]; compose?: true; syntheticTranscript?: true; natural?: true };
   } = {},
 ): Promise<FoodMaterialLanguageResult> {
   const [textModality, transcriptModality] = FOOD_INPUT_TYPES;
@@ -1628,7 +1702,10 @@ async function collectFoodMaterialLanguage(
           confidence: request.transcriptionConfidence ?? null, verified: false, sourceId: null,
         };
         const claim: Extract<FoodMaterialObservation["materialClaims"][number], { kind: "increment" }> = {
-          kind: "increment", claimId, operatorEvidenceId, ingredient: null, target: null,
+          kind: "increment", claimId, operatorEvidenceId,
+          ingredient: increment.ingredient
+            ? { name: increment.ingredient.text, evidenceId: claimId + ":ingredient" } : null,
+          target: null,
           binding: { status: "unresolved", reason: "owner_unknown", candidateObservationIds: [] },
           unresolvedAmount: increment.measureSpan
             ? { value: increment.value, unit: increment.unit, evidenceId: amountId } : null,
@@ -1640,7 +1717,11 @@ async function collectFoodMaterialLanguage(
           evidence: [{
             ...evidence, evidenceId: operatorEvidenceId, field: "material.increment", value: increment.operator.text,
             unit: null, anchor: anchor(request.sourceRef, { start: increment.operator.start, end: increment.operator.end }),
-          }, ...(increment.measureSpan ? [{
+          }, ...(increment.ingredient ? [{
+            ...evidence, evidenceId: claimId + ":ingredient", field: "material.ingredient" as const,
+            value: increment.ingredient.text, unit: null, anchor: anchor(request.sourceRef,
+              { start: increment.ingredient.start, end: increment.ingredient.end }),
+          }] : []), ...(increment.measureSpan ? [{
             ...evidence, evidenceId: amountId, field: "material.amount", value: increment.value, unit: increment.unit,
             anchor: anchor(request.sourceRef, increment.measureSpan),
           }] : [])],
@@ -1654,10 +1735,9 @@ async function collectFoodMaterialLanguage(
     const candidate: FoodMaterialObservation = {
       ...observation, modality,
       schemaVersion: FOOD_MATERIAL_OBSERVATION_SCHEMA_VERSION, materialClaims: [],
+      evidence: [...observation.evidence],
     };
     if (!fact) return [candidate];
-    const claimId = observation.observationId + ":material";
-    const ingredientId = claimId + ":ingredient";
     const origin = modality === transcriptModality ? "transcription" : "text";
     const evidence = {
       origin, confidence: request.transcriptionConfidence ?? null, verified: false, sourceId: null,
@@ -1669,42 +1749,27 @@ async function collectFoodMaterialLanguage(
       ...evidence, evidenceId, field, value: source.text, unit: null,
       anchor: anchor(request.sourceRef, { start: source.start, end: source.end }),
     });
-    if ("assertedPresent" in fact) {
-      return [{
-        ...candidate,
-        materialClaims: [{
-          kind: "ingredient", claimId, binding,
-          ingredient: { name: fact.ingredient.text, evidenceId: ingredientId },
-          amount: null,
-        }],
-        evidence: [...observation.evidence, sourceEvidence("material.ingredient", ingredientId, fact.ingredient)],
-      }];
+    for (const [index, member] of fact.entries()) {
+      const claimId = observation.observationId + ":material" + (fact.length === 1 ? "" : ":" + index);
+      const ingredientId = claimId + ":ingredient";
+      const ingredient = { name: member.ingredient.text, evidenceId: ingredientId };
+      candidate.evidence.push(sourceEvidence("material.ingredient", ingredientId, member.ingredient));
+      if ("assertedPresent" in member) {
+        candidate.materialClaims.push({ kind: "ingredient", claimId, binding, ingredient, amount: null });
+      } else if ("operator" in member) {
+        const operatorEvidenceId = claimId + ":operator";
+        candidate.materialClaims.push({ kind: "negation", claimId, binding, ingredient, operatorEvidenceId });
+        candidate.evidence.push(sourceEvidence("material.negation", operatorEvidenceId, member.operator));
+      } else {
+        const amountId = claimId + ":amount";
+        candidate.materialClaims.push({ kind: "ingredient", claimId, binding, ingredient,
+          amount: { value: member.value, unit: member.unit, evidenceId: amountId } });
+        candidate.evidence.push({ ...evidence, evidenceId: amountId, field: "material.amount",
+          ingredientEvidenceId: ingredientId, value: member.value, unit: member.unit,
+          anchor: anchor(request.sourceRef, member.measureSpan) });
+      }
     }
-    if ("operator" in fact) {
-      const operatorEvidenceId = claimId + ":operator";
-      return [{
-        ...candidate,
-        materialClaims: [{
-          kind: "negation", claimId, binding,
-          ingredient: { name: fact.ingredient.text, evidenceId: ingredientId },
-          operatorEvidenceId,
-        }],
-        evidence: [...observation.evidence,
-          sourceEvidence("material.ingredient", ingredientId, fact.ingredient),
-          sourceEvidence("material.negation", operatorEvidenceId, fact.operator)],
-      }];
-    }
-    const amountId = claimId + ":amount";
-    return [{
-      ...candidate, materialClaims: [{
-        kind: "ingredient", claimId,
-        binding, ingredient: { name: fact.ingredient.text, evidenceId: ingredientId },
-        amount: { value: fact.value, unit: fact.unit, evidenceId: amountId },
-      }], evidence: [...observation.evidence, sourceEvidence("material.ingredient", ingredientId, fact.ingredient), {
-        ...evidence, evidenceId: amountId, field: "material.amount", ingredientEvidenceId: ingredientId,
-        value: fact.value, unit: fact.unit, anchor: anchor(request.sourceRef, fact.measureSpan),
-      }],
-    }];
+    return [candidate];
   });
   // Explicit alternatives are resolved only against the final ordinary
   // candidate partition, after all late vetoes. No partial candidate set.

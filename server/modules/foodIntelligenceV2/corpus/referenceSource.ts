@@ -68,8 +68,12 @@ export const CANONICAL_ADR_PATH =
 // All 121 numbered headings and full text of 20 sections in the unchanged
 // 172 reference declarations retain exact bytes. Only the forward
 // unnumbered §4 diagnostic subsection extends; no historic corpus credit.
+// #1341/#1298: natural R4 composition complement, 2027-01-02.
+// Previous edition: df964a1a7f8b633830eed7e01f896cc63eca6e6c74067e1c6d0516d947d24caa.
+// 121 headings and all 20 sections of 172 declarations retain exact bytes.
+// The forward unnumbered §4 diagnostic complement is not historic credit.
 export const CANONICAL_ADR_SHA256 =
-  "df964a1a7f8b633830eed7e01f896cc63eca6e6c74067e1c6d0516d947d24caa";
+  "983bf21c021136fe6033ce9dfbc02fd0f8f27db95b7da44270e520e0c1bf6f6a";
 
 export interface CanonicalReference {
   readonly path: string;

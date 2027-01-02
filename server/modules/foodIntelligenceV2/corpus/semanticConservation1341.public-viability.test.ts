@@ -825,3 +825,331 @@ it("proves explicit synthetic transcript material relations without changing int
   try{await publicConsolidatedR4Evidence(out,true);}
   finally{if(!parent)fs.rmSync(path.dirname(out),{recursive:true,force:true});}
 },120_000);
+
+
+/** Public, predeclared natural-scope controls. Never a prospective panel. */
+type NaturalClause = {
+  key:string; name:string; meaning:string; numeral?:string; value?:number; unit?:"g"|"ml";
+  ingredients?:{key:string; name:string; meaning:string}[]; negation?:{key:string; name:string; meaning:string};
+} | {key:string; pending:string};
+function authoredNaturalCase(id:string,semanticGroup:string,modality:"text"|"audio_transcript",clauses:NaturalClause[]){
+  const atoms:{id:string;sourceRef:string;span:{start:number;end:number};literal:string;role:string}[]=[];
+  const facts:Record<string,unknown>[]=[];let text="";
+  const append=(key:string,role:string,literal:string)=>{
+    const span={start:text.length,end:text.length+literal.length};text+=literal;
+    atoms.push({id:key,sourceRef:"c1b:"+id,span,literal,role});return span;
+  };
+  const discourse=(key:string,literal:string)=>{
+    const scope=append(key,"discourse",literal);
+    facts.push({id:key+"fact",kind:"discourse",scope,atom:key,reason:"original-punctuation"});
+  };
+  const sep=(key:string)=>append(key,"separator"," ");
+  for(const [i,clause] of clauses.entries()){
+    const k=clause.key;
+    if(i) discourse("gap"+i,("pending" in clause||"pending" in clauses[i-1])?". ":modality==="text"?" / ":", ");
+    const start=text.length;
+    if("pending" in clause){
+      append(k+"op","increment","mais");sep(k+"space");append(k+"literal","ingredient",clause.pending);
+      facts.push({id:k+"claim",kind:"increment",scope:{start,end:text.length},operator:k+"op",operand:k+"literal",
+        binding:{status:"unresolved",reason:"owner_unknown",alternatives:[]}});
+      continue;
+    }
+    append(k+"name","name",clause.name);
+    let measure:{start:number;end:number}|undefined;
+    if(clause.numeral!==undefined){
+      discourse(k+"attachment",modality==="text"?" — ":", ");
+      const from=append(k+"numeral","numeral",clause.numeral).start;
+      sep(k+"unitspace");
+      const end=append(k+"unit","unit",modality==="text"?clause.unit!:clause.unit==="ml"?"mililitros":"gramas").end;
+      measure={start:from,end};
+    }
+    const children:{id:string;kind:string;owner:string;ingredient:string;meaning:string;operator?:string}[]=[];
+    for(const [j,ingredient] of (clause.ingredients??[]).entries()){
+      sep(ingredient.key+"before");
+      const op=append(ingredient.key+"op","connector",j?"e":"com");
+      sep(ingredient.key+"after");append(ingredient.key+"name","ingredient",ingredient.name);
+      children.push({id:ingredient.key+"claim",kind:"ingredient",owner:k+"owner",
+        ingredient:ingredient.key+"name",meaning:ingredient.meaning});
+      facts.push({id:ingredient.key+"connector",kind:"connector",scope:op,atom:ingredient.key+"op",relation:ingredient.key+"claim"});
+    }
+    if(clause.negation){
+      const child=clause.negation;sep(child.key+"before");append(child.key+"op","negation","sem");
+      sep(child.key+"after");append(child.key+"name","ingredient",child.name);
+      children.push({id:child.key+"claim",kind:"negation",owner:k+"owner",ingredient:child.key+"name",
+        meaning:child.meaning,operator:child.key+"op"});
+    }
+    const scope={start,end:text.length};
+    facts.push({id:k+"owner",kind:"owner",scope,name:k+"name",nameKey:clause.meaning});
+    for(const child of children)facts.push({...child,scope});
+    if(measure)facts.push({id:k+"amount",kind:"quantity",scope:measure,target:{kind:"owner",id:k+"owner"},
+      status:"exact",alternatives:[],numeral:k+"numeral",unit:k+"unit",portion:null,measure,serving:measure,
+      value:clause.value,unitCode:clause.unit,reason:null});
+  }
+  return {input:{id,text,modality,split:"calibration" as const,semanticGroup},label:{id,atoms,facts}};
+}
+
+type NaturalPacket={ studyId:string; inputs:{id:string;text:string;modality:"text"|"audio_transcript"}[];
+  labels:unknown; lexicon:producer.GovernedLexiconEntry[]; lexicalAtUtc:string; lexiconRevision:string };
+async function captureNaturalR4Packet(outputDirectory:string,packet:NaturalPacket,sourceIdentity?:{reference:Buffer;authorReceipt:Buffer}){
+  const git=(...args:string[])=>execFileSync("git",args,{encoding:"utf8"}).trim();
+  const checkout=git("rev-parse","--show-toplevel"),head=git("rev-parse","HEAD"),tree=git("rev-parse","HEAD^{tree}");
+  if(process.env.VERIFICATION_HEAD_SHA)assert.equal(process.env.VERIFICATION_HEAD_SHA,head);
+  const hash=(b:Uint8Array)=>createHash("sha256").update(b).digest("hex"),json=(x:unknown)=>Buffer.from(JSON.stringify(x));
+  const {lexicalAtUtc:clock,lexiconRevision:revision,studyId}=packet;
+  const inputs=json(packet.inputs),labels=json(packet.labels),lexiconSnapshot=json(packet.lexicon);
+  const adrSha256=hash(fs.readFileSync(path.join(checkout,"docs/design-docs/adr-food-intelligence-resolver-v2.md")));
+  const lockfileSha256=hash(fs.readFileSync(path.join(checkout,"pnpm-lock.yaml")));
+  const syntheticTranscriptIds=packet.inputs.filter(row=>row.modality==="audio_transcript").map(row=>row.id);
+  const naturalCompositionIds=packet.inputs.map(row=>row.id);
+  const manifest=json({profile:G.genericReferenceProfileR4,schemaVersion:1,studyId,parserSha:head,comparatorSha:head,
+    adrSha256,lockfileSha256,lexiconRevision:revision,lexiconSha256:hash(lexiconSnapshot),inputsSha256:hash(inputs),
+    labelsSha256:hash(labels),caseCount:packet.inputs.length,lexicalAtUtc:clock,syntheticTranscriptIds,naturalCompositionIds});
+  const pins={manifest,inputs,lexiconSnapshot,pinnedManifestSha256:hash(manifest),parserCheckoutSha:head,
+    comparatorCheckoutSha:head,adrSha256,lockfileSha256,expectedLexicalAtUtc:clock};
+  fs.mkdirSync(outputDirectory);const files:{name:string;bytes:number;sha256:string}[]=[];
+  const save=(name:string,bytes:Buffer)=>{
+    const file=path.join(outputDirectory,name);fs.writeFileSync(file,bytes,{flag:"wx"});
+    assert.equal(hash(fs.readFileSync(file)),hash(bytes));files.push({name,bytes:bytes.length,sha256:hash(bytes)});
+  };
+  if(sourceIdentity){save("historical-reference.json",sourceIdentity.reference);save("historical-author-receipt.json",sourceIdentity.authorReceipt);}
+  for(const [name,bytes] of [["inputs",inputs],["labels",labels],["lexicon",lexiconSnapshot],["manifest",manifest]] as const)
+    save(name+".json",bytes);
+  const preflight=G.preflightGenericReferenceR4({...pins,labels}),projection=G.prepareGenericReferenceInputsR4(pins);
+  assert.deepEqual(projection.naturalCompositionIds,naturalCompositionIds);
+  assert.deepEqual(projection.syntheticTranscriptIds,syntheticTranscriptIds);
+  save("preflight.json",json(preflight));save("projection.json",json(projection));
+  const identity={purpose:"EXPOSED_PUBLIC_NATURAL_R4_REGRESSION",head,tree,studyId,
+    githubRunId:process.env.GITHUB_RUN_ID??null,githubRunAttempt:process.env.GITHUB_RUN_ATTEMPT??null,
+    githubJob:process.env.GITHUB_JOB??null,verifiedHead:process.env.VERIFICATION_HEAD_SHA??null};
+  if(process.env.C3_EVIDENCE_OUTPUT_DIR){
+    assert(identity.githubRunId&&identity.githubRunAttempt&&identity.githubJob);assert.equal(identity.verifiedHead,head);
+  }
+  const startedAt=new Date().toISOString(),runId=hash(json(identity)).slice(0,32);
+  const rows=[];
+  for(const {id,...input} of projection.inputs){
+    const request={...input,ownerUserId:null,locale:"pt-BR" as const,lexiconRevision:revision,now:new Date(clock)};
+    const reader=producer.createPinnedLinguisticReader(packet.lexicon,{ownerUserId:null,revision,lexicalAtUtc:clock});
+    const result=input.modality==="audio_transcript"
+      ? await producer.diagnoseFoodMaterialClarificationEvidence(request,reader,undefined,undefined,
+        producer.TERMINAL_MATERIAL_CLAUSE_COMPOSITION,Object.freeze({sourceRef:input.sourceRef,rawText:input.rawText,
+          modality:"audio_transcript",ownerUserId:null,lexiconRevision:revision,lexicalAtUtc:clock,
+          transcriptionConfidence:undefined,reader,lexiconSnapshotDigest:hash(lexiconSnapshot)}))
+      : await producer.diagnoseFoodMaterialClarificationEvidence(request,reader,undefined,undefined,
+        producer.TERMINAL_MATERIAL_CLAUSE_COMPOSITION);
+    rows.push({id,result});
+  }
+  const seal=(captured:unknown)=>{
+    const outputs=json(captured),receipt=json({profile:G.genericReferenceProfileR4,schemaVersion:1,studyId,runId,
+      parserSha:head,manifestSha256:hash(manifest),outputsSha256:hash(outputs),lexicalAtUtc:clock});
+    return {...pins,outputs,receipt,pinnedReceiptSha256:hash(receipt),expectedRunId:runId,readLabels:()=>labels};
+  };
+  const sealed=seal(rows);save("outputs.json",sealed.outputs);save("receipt.json",sealed.receipt);
+  save("capture-completion.json",json({identity,runId,startedAt,completedAt:new Date().toISOString(),
+    count:rows.length,outputsSha256:hash(sealed.outputs),receiptSha256:hash(sealed.receipt)}));
+  const report=G.compareGenericReferenceR4(sealed);save("report.json",json(report));
+  assert.equal(report.caseCount,packet.inputs.length);
+  assert.equal(git("rev-parse","HEAD"),head);assert.equal(git("rev-parse","HEAD^{tree}"),tree);
+  save("inventory.json",json({identity,files,authority:"PUBLIC_REGRESSION_NOT_PROSPECTIVE"}));
+  return {report,rows,seal,pins,manifest,labels,syntheticTranscriptIds,naturalCompositionIds,preflight};
+}
+
+function naturalPublicPacket(){
+  const id=(n:number)=>n.toString(16).padStart(32,"0");
+  const terms=["Couve","Nabo","Cenoura","alho","coentro"];
+  const lexicon=terms.map((term,i):producer.GovernedLexiconEntry=>({
+    id:500+i,term,normalizedTerm:term.toLowerCase(),kind:"alias_surface",targetType:"food_variant",
+    targetRef:"fixture:natural-regression-"+i,locale:"pt-BR",scope:"global",userId:null,source:"imported",
+    status:"verified",confidence:1,requiresClarification:false,current:true,validFrom:null,validTo:null,
+  }));
+  const cases:ReturnType<typeof authoredNaturalCase>[]=[];
+  const pairs:{id:string;left:string;right:string;relation:"preserve"|"change";aligned:[string|null,string|null][];
+    changed:number[];materialRelation:{slots:number[];relation:"preserve"|"change";changed:number[]}}[]=[];
+  const pair=(n:number,left:typeof cases[number],right:typeof cases[number],changes:string[])=>{
+    const l=new Map(left.label.facts.map(f=>[String(f.id),f])),r=new Map(right.label.facts.map(f=>[String(f.id),f]));
+    const aligned=[...new Set([...l.keys(),...r.keys()])].map(k=>[l.has(k)?k:null,r.has(k)?k:null] as [string|null,string|null]);
+    const slots=aligned.flatMap(([a,b],i)=>[a&&l.get(a),b&&r.get(b)].some(f=>f&&f.kind!=="discourse")?[i]:[]);
+    const changed=aligned.flatMap(([a,b],i)=>changes.includes(String(a??b))?[i]:[]);
+    const relation=changes.length?"change" as const:"preserve" as const;
+    pairs.push({id:id(n),left:left.input.id,right:right.input.id,relation,aligned,changed,
+      materialRelation:{slots,relation,changed}});
+  };
+  for(const [i,mode] of (["text","audio_transcript"] as const).entries()){
+    const n=7000+i*20;
+    const common={numeral:mode==="text"?"12,5":"doze vírgula cinco",value:12.5,unit:"g" as const};
+    const a={key:"a",name:"Couve",meaning:"couve",...common,
+      ingredients:[{key:"garlic",name:"alho",meaning:"alho"},{key:"herb",name:"coentro",meaning:"coentro"}]};
+    const b={key:"b",name:"Nabo",meaning:"nabo",...common};
+    const c={key:"c",name:"Cenoura",meaning:"cenoura",numeral:mode==="text"?"8":"oito",value:8,unit:"g" as const,
+      negation:{key:"neg",name:"alho",meaning:"alho"}};
+    const p={key:"p",pending:"coentro"};
+    const add=(num:number,clauses:NaturalClause[])=>{
+      const row=authoredNaturalCase(id(num),id(701),mode,clauses);cases.push(row);return row;
+    };
+    const first=add(n,[a,b,p,c]),reordered=add(n+1,[b,a,p,c]);
+    const changed=add(n+2,[{...a,ingredients:[a.ingredients[0]]},{...b,ingredients:[a.ingredients[1]]},p,c]);
+    pair(8000+i*20,first,reordered,[]);
+    pair(8001+i*20,first,changed,["herbclaim","herbconnector"]);
+  }
+  return {studyId:id(702),inputs:cases.map(c=>c.input),labels:{nonce:"7".repeat(64),rows:cases.map(c=>c.label),pairs},
+    lexicon,lexicalAtUtc:"2027-01-02T00:00:00.000Z",lexiconRevision:"public-natural-r4-regression"};
+}
+
+async function naturalPublicEvidence(out:string){
+  const packet=naturalPublicPacket();
+  const result=await captureNaturalR4Packet(out,packet);
+  const {report,rows,seal,pins}=result;
+  assert.equal(report.caseCount,6);assert.equal(report.extra,0);
+  assert.equal(report.totals.MISSING,0);assert.equal(report.totals.MISMATCH,0);
+  assert.equal(report.foodCompleteConditional,6);
+  assert.deepEqual(report.materialPairResults?.map(p=>p.status),Array(4).fill("PROVED_MATERIAL_RELATION_CONDITIONAL"));
+  assert.deepEqual(report.pairResults.map(p=>p.status),Array(4).fill("NOT_MEASURED"));
+  // Refute a re-sealed source-coherent but semantically incomplete pending
+  // claim, not a second producer call or a new expected reference.
+  const mutated=structuredClone(rows);
+  const first=mutated[0].result;
+  assert(!first.ok&&first.reason==="unproven-material");
+  const pending=first.affected.find(row=>row.pendingObservation)?.pendingObservation;
+  assert(pending);
+  const claim=pending.materialClaims[0];
+  assert(claim.kind==="increment"&&claim.ingredient);
+  const ingredientId=claim.ingredient.evidenceId;
+  claim.ingredient=null;pending.evidence=pending.evidence.filter(e=>e.evidenceId!==ingredientId);
+  const adverse=G.compareGenericReferenceR4(seal(mutated));
+  assert(adverse.totals.MISMATCH>0);
+  assert.equal(adverse.materialPairResults?.filter(p=>p.status==="NOT_MEASURED").length,2);
+  const bad=JSON.parse(result.manifest.toString());
+  bad.naturalCompositionIds=[...result.naturalCompositionIds,result.naturalCompositionIds[0]];
+  const manifest=Buffer.from(JSON.stringify(bad));
+  assert.throws(()=>G.preflightGenericReferenceR4({...pins,manifest,pinnedManifestSha256:createHash("sha256").update(manifest).digest("hex"),labels:result.labels}),
+    /natural-composition-selection/);
+  const hash=(b:Uint8Array)=>createHash("sha256").update(b).digest("hex");
+  const json=(x:unknown)=>Buffer.from(JSON.stringify(x));
+  const original=seal(rows);
+  const {naturalCompositionIds:_selection,...oldDialect}=JSON.parse(result.manifest.toString());
+  const historicalManifest=json(oldDialect);
+  const historicalReceipt=json({...JSON.parse(original.receipt.toString()),manifestSha256:hash(historicalManifest)});
+  assert.throws(()=>G.compareGenericReferenceR4({...original,manifest:historicalManifest,
+    pinnedManifestSha256:hash(historicalManifest),receipt:historicalReceipt,
+    pinnedReceiptSha256:hash(historicalReceipt)}),/r4-source-partition/);
+  // New source gate authenticates the exact rederived scopes, not just their
+  // order. Expand into one separator without changing any ingredient/metric.
+  const shifted=structuredClone(rows);
+  const owner=shifted[0].result;
+  assert("observations" in owner&&owner.observations.length>0);
+  const span=owner.observations[0].surfaceSpan.span;
+  assert(span);span.end++;
+  assert.throws(()=>G.compareGenericReferenceR4(seal(shifted)),/r4-natural-source-partition/);
+  // No older literal descriptor may be smuggled into a natural selection.
+  const forged=structuredClone(rows);
+  const pendingResult=forged[0].result;
+  assert(!pendingResult.ok&&pendingResult.reason==="unproven-material");
+  const affected=pendingResult.affected[0];
+  const pendingId=affected.observationId;
+  const raw=packet.inputs[0].text;
+  const descriptor={profile:"terminal_unbound_metric_v1",writtenNominal:null,
+    binding:{status:"unresolved",reason:"owner_unknown"},
+    measure:{literal:"12,5 g",value:12.5,unit:"g",anchor:{sourceRef:"c1b:"+packet.inputs[0].id,
+      region:null,span:{start:raw.indexOf("12,5 g"),end:raw.indexOf("12,5 g")+6}}}};
+  const altered=forged.map(row=>row.id===forged[0].id?{...row,result:{...pendingResult,
+    affected:pendingResult.affected.map(a=>a.observationId===pendingId?
+      {observationId:a.observationId,surfaceSpan:a.surfaceSpan,terminalUnboundMeasure:descriptor}:a)}}:row);
+  assert.throws(()=>G.compareGenericReferenceR4(seal(altered)),/r4-natural-affected-profile/);
+  for(const newline of ["\r","\n"]){
+    const alteredInputs=json(packet.inputs.map((row,i)=>i?row:{...row,text:row.text+newline}));
+    const changedManifest=json({...JSON.parse(result.manifest.toString()),inputsSha256:hash(alteredInputs)});
+    assert.throws(()=>G.prepareGenericReferenceInputsR4({...pins,inputs:alteredInputs,
+      manifest:changedManifest,pinnedManifestSha256:hash(changedManifest)}),/natural-composition-selection/);
+  }
+}
+
+it("conserves naturally separated R4 roles, coordinated ingredient links and named pending operands against public facts",async()=>{
+  const parent=process.env.C3_EVIDENCE_OUTPUT_DIR;
+  if(parent)fs.mkdirSync(parent,{recursive:true});
+  const out=parent?path.join(parent,"c1b-1341-public-natural-r4"):
+    path.join(fs.mkdtempSync(path.join(os.tmpdir(),"c1b-r4-natural-")),"evidence");
+  try{await naturalPublicEvidence(out);}
+  finally{if(!parent)fs.rmSync(path.dirname(out),{recursive:true,force:true});}
+},120_000);
+
+
+it("replays all exposed #1646 cases without changing its original authority or denominator",async()=>{
+  const parent=process.env.C3_EVIDENCE_OUTPUT_DIR;
+  if(parent)fs.mkdirSync(parent,{recursive:true});
+  const out=parent?path.join(parent,"c1b-1341-exposed-1646-natural-regression"):
+    path.join(fs.mkdtempSync(path.join(os.tmpdir(),"c1b-r4-exposed-1646-")),"evidence");
+  try{
+    const root=execFileSync("git",["rev-parse","--show-toplevel"],{encoding:"utf8"}).trim();
+    const prefix=path.join(root,"server/modules/foodIntelligenceV2/corpus/fixtures/semanticConservation1341.independent-r4.exposed.");
+    const reference=fs.readFileSync(prefix+"reference.json"),authorReceipt=fs.readFileSync(prefix+"receipt.json");
+    const hash=(b:Uint8Array)=>createHash("sha256").update(b).digest("hex");
+    assert.equal(hash(reference),"ca7e6e48e7838a158b4f5b8c7902e8332c8bb9afa50aaa7aa68d2fae85c768f2");
+    assert.equal(hash(authorReceipt),"5d6e73387e3f30a59ee7ea8b3e36b3f6d594548c289a9860dcea99da6eda4ff0");
+    const historical=JSON.parse(reference.toString("utf8")),receipt=JSON.parse(authorReceipt.toString("utf8"));
+    assert.equal(receipt.referenceSha256,hash(reference));assert.equal(receipt.studyId,historical.studyId);
+    assert.deepEqual(historical.auditPlan.denominators,{cases:24,families:4,facts:206,materialFacts:140,auxiliaryFacts:66,pairs:20});
+    const roles:producer.GovernedLexiconEntry[]=historical.lexicon.map((row:Omit<producer.GovernedLexiconEntry,"validFrom"|"validTo">&
+      {validFrom:string|null;validTo:string|null})=>({...row,validFrom:row.validFrom===null?null:new Date(row.validFrom),
+      validTo:row.validTo===null?null:new Date(row.validTo)}));
+    // Derived regression manifest ONLY; the original bytes/labels/roles are
+    // preserved, and this study id is deliberately not the historic run.
+    const packet:NaturalPacket={studyId:hash(Buffer.from("exposed-regression:"+historical.studyId)).slice(0,32),
+      inputs:historical.inputs,labels:historical.labels,lexicon:roles,lexicalAtUtc:historical.lexicalAtUtc,lexiconRevision:historical.lexiconRevision};
+    // Classify the independent original authority before capture, not the
+    // producer outcome. The historic snapshot lacks ingredient/operand roles.
+    const authorized=new Set(roles.map(row=>row.normalizedTerm));
+    const roleKey=(literal:string)=>literal.toLowerCase().normalize("NFD").replace(/\p{M}/gu,"");
+    const authorizedCases=new Set<string>();
+    for(const row of historical.labels.rows){
+      const atoms=new Map<string,{literal:string}>(row.atoms.map((atom:{id:string;literal:string}):[string,{literal:string}]=>[atom.id,atom]));
+      const names=row.facts.flatMap((fact:{kind:string;name?:string;ingredient?:string;operand?:string})=>
+        [fact.kind==="owner"?fact.name:fact.kind==="ingredient"||fact.kind==="negation"?fact.ingredient:fact.kind==="increment"?fact.operand:undefined]
+          .filter(Boolean));
+      if(names.every((name:string)=>authorized.has(roleKey(atoms.get(name)!.literal))))authorizedCases.add(row.id);
+    }
+    assert.equal(authorizedCases.size,12);
+    const {report,rows,seal}=await captureNaturalR4Packet(out,packet,{reference,authorReceipt});
+    assert.equal(rows.length,24);assert.equal(report.expected,206);
+    assert.equal(report.pairResults.length,20);assert.equal(report.materialPairResults?.length,20);
+    for(const captured of rows){
+      if(authorizedCases.has(captured.id)){
+        assert(captured.result.ok);
+        const trace=report.privateTrace?.cases.find(row=>row.caseId===captured.id);
+        assert(trace);
+        const label=historical.labels.rows.find((row:{id:string})=>row.id===captured.id);
+        assert(label);
+        for(const fact of label.facts.filter((f:{kind:string})=>f.kind==="owner")){
+          const atom=label.atoms.find((a:{id:string})=>a.id===fact.name);
+          const quantity=label.facts.find((f:{kind:string;target?:{id:string}})=>f.kind==="quantity"&&f.target?.id===fact.id);
+          const observed=captured.result.observations.filter(row=>row.evidence.some(e=>e.field==="identity.foodName"&&
+            e.origin!=="catalog"&&e.value===atom.literal&&JSON.stringify(e.anchor.span)===JSON.stringify(atom.span)));
+          assert.equal(observed.length,1);assert(quantity&&quantity.serving===null);
+          const [row]=observed;
+          assert.equal(row.quantityHints.value,quantity.value);assert.equal(row.quantityHints.unit,quantity.unitCode);
+          assert(row.evidence.some(e=>e.field==="quantity.value"&&e.value===quantity.value&&e.unit===quantity.unitCode&&
+            e.anchor.sourceRef===atom.sourceRef&&JSON.stringify(e.anchor.span)===JSON.stringify(quantity.measure)));
+          // Historical author intentionally left serving unspecified. Raw
+          // regression checks the written metric without granting comparator
+          // credit that requires that separately declared serving span.
+          assert.equal(trace.facts.find(f=>f.factId===fact.id)?.status,"UNSUPPORTED");
+          assert.equal(trace.facts.find(f=>f.factId===quantity.id)?.status,"UNSUPPORTED");
+        }
+      }else{
+        assert(!captured.result.ok&&captured.result.reason==="unproven-material");
+        assert.equal(captured.result.observations.length,0);
+        assert.equal(captured.result.affected.length,1);
+        assert(!captured.result.affected[0].pendingObservation&&!captured.result.affected[0].terminalUnboundMeasure);
+        const source=packet.inputs.find(row=>row.id===captured.id)!;
+        assert.deepEqual(captured.result.affected[0].surfaceSpan.span,{start:0,end:source.text.length});
+      }
+    }
+    // Explicit unresolved denominator: never turn the adverse first capture
+    // into a passing prospect or grant the missing lexical authority.
+    assert(report.totals.MISSING+report.totals.UNSUPPORTED>0);
+    const shortened=structuredClone(rows);
+    const denied=shortened.find(row=>!authorizedCases.has(row.id))!;
+    assert(!denied.result.ok&&denied.result.reason==="unproven-material");
+    const heldSpan=denied.result.affected[0].surfaceSpan.span;
+    assert(heldSpan);heldSpan.end--;
+    assert.throws(()=>G.compareGenericReferenceR4(seal(shortened)),/r4-natural-source-partition/);
+  }finally{if(!parent)fs.rmSync(path.dirname(out),{recursive:true,force:true});}
+},120_000);

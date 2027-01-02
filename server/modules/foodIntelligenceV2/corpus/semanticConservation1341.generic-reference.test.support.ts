@@ -6,7 +6,7 @@ import { parseFoodMaterialObservationBatch, parseFoodMaterialClarificationObserv
   type FoodMaterialObservation, type FoodMaterialClarificationObservation } from "../schemas";
 import { foodAnchorSchema } from "../schemaShared";
 import { parseTerminalUnboundMeasure, parseWrittenAffectedMeasure, type TerminalUnboundMeasure } from "../materialObservationSchemas";
-import { TERMINAL_CONSTITUENT_METRIC, isCompleteHardSemicolonPartition } from "../linguisticSurface";
+import { TERMINAL_CONSTITUENT_METRIC, isCompleteHardSemicolonPartition, splitFoodSurface, type MaterialSegmentSyntax } from "../linguisticSurface";
 import {
   individualMaterialProofPrimitives as h, type IndividualMaterialInput as Input, type IndividualMaterialSpan as Span,
   type MaterialProofInputs, type MaterialProofReference, type SealedMaterialProof,
@@ -28,7 +28,8 @@ const receiptSchemaV2=h.receiptSchema.extend({profile:z.literal(genericReference
 const manifestSchemaV3=h.manifestSchema.extend({profile:z.literal(genericReferenceProfileV3),lexicalAtUtc:h.lexicalUtc});
 const receiptSchemaV3=h.receiptSchema.extend({profile:z.literal(genericReferenceProfileV3),lexicalAtUtc:h.lexicalUtc});
 const manifestSchemaR4=h.manifestSchema.extend({profile:z.literal(genericReferenceProfileR4),lexicalAtUtc:h.lexicalUtc,
-  syntheticTranscriptIds:z.array(z.string().regex(/^[0-9a-f]{32}$/u)).min(1).max(200).optional()});
+  syntheticTranscriptIds:z.array(z.string().regex(/^[0-9a-f]{32}$/u)).min(1).max(200).optional(),
+  naturalCompositionIds:z.array(z.string().regex(/^[0-9a-f]{32}$/u)).min(1).max(200).optional()});
 const receiptSchemaR4=h.receiptSchema.extend({profile:z.literal(genericReferenceProfileR4),lexicalAtUtc:h.lexicalUtc});
 type Manifest=z.infer<typeof manifestSchema>|z.infer<typeof manifestSchemaV2>|z.infer<typeof manifestSchemaV3>|z.infer<typeof manifestSchemaR4>;
 const r4Affected=z.strictObject({observationId:z.string().min(1).max(200),surfaceSpan:foodAnchorSchema,
@@ -42,15 +43,22 @@ const r4ResultSchema=z.union([
 ]);
 const r4OutputsSchema=z.array(z.strictObject({id:z.string().regex(/^[0-9a-f]{32}$/u),result:r4ResultSchema})).max(200);
 type LexicalRoles=ReturnType<typeof h.lexicalRolesFor>;
-type R4RoleProof=(literal:string)=>boolean;
+type R4RoleProof=((literal:string)=>boolean)&{protectedTerms:string[];allTerms:Set<string>;naturalCompatible:boolean};
 function r4RoleProof(snapshot:Uint8Array,roles:LexicalRoles):R4RoleProof{
   const rows=h.decode(snapshot,z.array(h.lexicalRow.extend({term:z.string()})).max(5000),"r4-lexicon");
-  return literal=>{
+  const proves=(literal:string)=>{
     const key=h.spelling(literal);
     const role=h.uniqueNominalRole(key,roles);
     const matches=rows.filter(row=>h.spelling(row.normalizedTerm)===key||h.spelling(row.term)===key);
     return !!role&&matches.length===1&&matches[0].id===role.id&&rows.filter(row=>row.id===role.id).length===1;
   };
+  // Conservative authorial role proof: no weaker interpretation of unit or
+  // protection rows while reconstructing the natural partition.
+  return Object.assign(proves,{
+    protectedTerms:rows.filter(row=>row.kind==="protected_token").map(row=>row.normalizedTerm),
+    allTerms:new Set(rows.flatMap(row=>[h.spelling(row.normalizedTerm),h.spelling(row.term)])),
+    naturalCompatible:!rows.some(row=>row.kind==="unit_term"||row.kind==="portion_term"),
+  });
 }
 const localId=z.string().min(1).max(100);
 const bounded=z.string().min(1).max(limits.rawText);
@@ -256,16 +264,20 @@ function prepared(config:Pins,profile:Profile){
   const syntheticTranscriptIds=manifest.profile===genericReferenceProfileR4?manifest.syntheticTranscriptIds:undefined;
   if(syntheticTranscriptIds&&(new Set(syntheticTranscriptIds).size!==syntheticTranscriptIds.length||
       syntheticTranscriptIds.some(id=>inputs.get(id)?.modality!=="audio_transcript")))fail("synthetic-transcript-selection");
-  return {manifest,inputs,syntheticTranscriptIds};
+  const naturalCompositionIds=manifest.profile===genericReferenceProfileR4?manifest.naturalCompositionIds:undefined;
+  if(naturalCompositionIds&&(new Set(naturalCompositionIds).size!==naturalCompositionIds.length||
+      naturalCompositionIds.some(id=>!inputs.has(id)||/[;\r\n]/u.test(inputs.get(id)!.text)||
+        inputs.get(id)!.modality==="audio_transcript"&&!syntheticTranscriptIds?.includes(id))))fail("natural-composition-selection");
+  return {manifest,inputs,syntheticTranscriptIds,naturalCompositionIds};
 }
 export function prepareGenericReferenceInputs(config:Pins){return prepareGenericReferenceInputsFor(config,genericReferenceProfile);}
 export function prepareGenericReferenceInputsV2(config:Pins){return prepareGenericReferenceInputsFor(config,genericReferenceProfileV2);}
 export function prepareGenericReferenceInputsV3(config:Pins){return prepareGenericReferenceInputsFor(config,genericReferenceProfileV3);}
 export function prepareGenericReferenceInputsR4(config:Pins){return prepareGenericReferenceInputsFor(config,genericReferenceProfileR4);}
 function prepareGenericReferenceInputsFor(config:Pins,profile:Profile){
-  const {manifest,inputs,syntheticTranscriptIds}=prepared(config,profile);
+  const {manifest,inputs,syntheticTranscriptIds,naturalCompositionIds}=prepared(config,profile);
   return {lexiconRevision:manifest.lexiconRevision,inputs:[...inputs.values()].map(x=>({id:x.id,rawText:x.text,modality:x.modality,sourceRef:h.sourceRef(x)})),
-    ...(syntheticTranscriptIds?{syntheticTranscriptIds}:{})};
+    ...(syntheticTranscriptIds?{syntheticTranscriptIds}:{}),...(naturalCompositionIds?{naturalCompositionIds}:{})};
 }
 function semantic(row:PreparedRow,f:Fact,aligned:Map<string,number>,projection:"author"|"wire"){
   const ix=(id:string|null)=>id===null?null:aligned.get(id);
@@ -328,12 +340,13 @@ function materialSlot(row:PreparedRow,fact:Fact){
   if(materialFact(fact))return true;
   return fact.kind==="connector"&&materialFact(row.facts.get(fact.relation)!);
 }
-function materialProjectionCapable(row:PreparedRow,fact:Fact){
+function materialProjectionCapable(row:PreparedRow,fact:Fact,natural=false){
   if(fact.kind==="connector"){
     const related=row.facts.get(fact.relation);
-    return related?.kind==="ingredient"&&atomFor(row,fact.atom,"connector").literal.toLowerCase()==="com";
+    return related?.kind==="ingredient"&&["com",...(natural?["e"]:[])]
+      .includes(atomFor(row,fact.atom,"connector").literal.toLowerCase());
   }
-  if(fact.kind==="increment")return incrementCapable(row,fact,genericReferenceProfileR4);
+  if(fact.kind==="increment")return incrementCapable(row,fact,genericReferenceProfileR4,natural);
   return projectionCapable(fact);
 }
 function materialSemantic(row:PreparedRow,fact:Fact,aligned:Map<string,number>,projection:"author"|"wire"){
@@ -341,7 +354,7 @@ function materialSemantic(row:PreparedRow,fact:Fact,aligned:Map<string,number>,p
     atomFor(row,fact.atom,"connector").literal.toLowerCase()]:semantic(row,fact,aligned,projection);
 }
 type MaterialPairPlan={pair:R4Pair;comparable:boolean};
-function checkedMaterialPairs(pairs:R4Pair[],rows:Map<string,PreparedRow>):MaterialPairPlan[]{
+function checkedMaterialPairs(pairs:R4Pair[],rows:Map<string,PreparedRow>,naturalIds:readonly string[]=[]):MaterialPairPlan[]{
   return pairs.flatMap(pair=>{
     const plan=pair.materialRelation;if(!plan)return [];
     const left=rows.get(pair.left)!,right=rows.get(pair.right)!;
@@ -355,8 +368,8 @@ function checkedMaterialPairs(pairs:R4Pair[],rows:Map<string,PreparedRow>):Mater
     for(const [i,[l,r]] of pair.aligned.entries()){if(l!==null)a.set(l,i);if(r!==null)b.set(r,i);}
     const applicable=slots.every(i=>{
       const [l,r]=pair.aligned[i];
-      return (l===null||materialProjectionCapable(left,left.facts.get(l)!))&&
-        (r===null||materialProjectionCapable(right,right.facts.get(r)!));
+      return (l===null||materialProjectionCapable(left,left.facts.get(l)!,naturalIds.includes(pair.left)))&&
+        (r===null||materialProjectionCapable(right,right.facts.get(r)!,naturalIds.includes(pair.right)));
     });
     if(!applicable)return [{pair,comparable:false}];
     const changed=(projection:"author"|"wire")=>slots.filter(i=>{
@@ -375,7 +388,7 @@ function references(manifest:Manifest,inputs:Map<string,Input>,bytes:Uint8Array)
   const labels=h.index(data.rows,"labels",inputs);
   const rows=new Map([...inputs].map(([id,input])=>[id,checkReference(input,labels.get(id)!)]));
   const comparable=checkedPairs(data.pairs,rows);
-  const materialPairs=manifest.profile===genericReferenceProfileR4?checkedMaterialPairs(data.pairs,rows):[];
+  const materialPairs=manifest.profile===genericReferenceProfileR4?checkedMaterialPairs(data.pairs,rows,manifest.naturalCompositionIds):[];
   return {rows,pairs:data.pairs,comparable,materialPairs};
 }
 export function preflightGenericReference(config:Reference){return preflightGenericReferenceFor(config,genericReferenceProfile);}
@@ -413,7 +426,7 @@ export const genericWireCapabilities={
   },
 } as const;
 type CapturedResult=z.infer<typeof h.outputsSchema>[number]["result"]|z.infer<typeof h.ownerAlternativeOutputsSchema>[number]["result"];
-function capturedR4(input:Input,revision:string,result:z.infer<typeof r4ResultSchema>):Actual[]{
+function capturedR4(input:Input,revision:string,result:z.infer<typeof r4ResultSchema>,naturalSelected=false,roleProof?:R4RoleProof):Actual[]{
   if(!("observations" in result))return fail("r4-producer-technical-"+result.reason);
   const affected="affected" in result?result.affected:[];
   if(result.observations.length+affected.length>limits.observations)fail("occurrence-budget");
@@ -433,6 +446,8 @@ function capturedR4(input:Input,revision:string,result:z.infer<typeof r4ResultSc
     const child=a.pendingObservation===undefined?undefined:pending[childIndex++];
     if(a.pendingObservation!==undefined&&(!child||child.observationId!==a.observationId||!h.same(child.surfaceSpan.span,scope)||
       child.materialClaims.some(claim=>claim.binding.status!=="unresolved")))fail("pending-parent");
+    if(naturalSelected&&(a.terminalUnboundMeasure!==undefined||a.writtenMeasureForClarification!==undefined))
+      fail("r4-natural-affected-profile");
     const descriptors=[a.pendingObservation,a.terminalUnboundMeasure,a.writtenMeasureForClarification].filter(value=>value!==undefined);
     if(descriptors.length>1)fail("affected-evidence-conflict");
     let terminal:TerminalUnboundMeasure|undefined;
@@ -448,8 +463,22 @@ function capturedR4(input:Input,revision:string,result:z.infer<typeof r4ResultSc
   }
   if(pending.length!==childIndex)fail("pending-parent");
   const ordered=[...actual].sort((a,b)=>a.scope.start-b.scope.start);
-  if(!isCompleteHardSemicolonPartition(input.text,ordered.map(a=>({...a.scope,text:h.literal(input,a.scope)})))||
-    ordered.some((a,i)=>a.id!==h.sourceRef(input).slice(0,145)+":obs:"+i))fail("r4-source-partition");
+  const idsMatch=ordered.every((a,i)=>a.id===h.sourceRef(input).slice(0,145)+":obs:"+i);
+  if(naturalSelected){
+    const proof=naturalReference(input,roleProof);
+    if(proof){
+      if(!idsMatch||ordered.length!==proof.length||ordered.some((a,i)=>!h.same(a.scope,proof[i].part)))
+        fail("r4-natural-source-partition");
+      // Natural composition accepts no old affected descriptor (checked above).
+    }else{
+      const only=ordered[0];
+      if(!idsMatch||result.ok||ordinary.length||ordered.length!==1||affected.length!==1||
+        !only?.pending||only.row||only.terminal||affected[0].writtenMeasureForClarification!==undefined||
+        only.scope.start!==input.text.length-input.text.trimStart().length||
+        only.scope.end!==input.text.trimEnd().length)fail("r4-natural-source-partition");
+    }
+  }else if(!isCompleteHardSemicolonPartition(input.text,ordered.map(a=>({...a.scope,text:h.literal(input,a.scope)})))||
+    !idsMatch)fail("r4-source-partition");
   return actual;
 }
 function captured(input:Input,revision:string,result:CapturedResult,profile:Profile):Actual[]{
@@ -496,24 +525,25 @@ function explicitOwnerCapability(ref:PreparedRow,f:Increment,profile:Profile){
         sameRole(ref,owner.name).end<=f.scope.start;
     })&&exact(quantityFor(ref,f.id));
 }
-function incrementCapable(ref:PreparedRow,f:Increment,profile:Profile){
+function incrementCapable(ref:PreparedRow,f:Increment,profile:Profile,natural=false){
   const q=quantityFor(ref,f.id),b=f.binding;
   return explicitOwnerCapability(ref,f,profile)||
-    b.status==="unresolved"&&b.reason==="owner_unknown"&&!b.alternatives.length&&f.operand===null&&(!q||exact(q));
+    b.status==="unresolved"&&b.reason==="owner_unknown"&&!b.alternatives.length&&
+    (f.operand===null||profile===genericReferenceProfileR4&&natural&&!q)&&(!q||exact(q));
 }
-function proofCapable(ref:PreparedRow,f:Fact,profile:Profile):boolean{
+function proofCapable(ref:PreparedRow,f:Fact,profile:Profile,natural=false):boolean{
   switch(f.kind){
     case "owner":return ownerCapable(ref,f);
     case "ingredient":return ownerCapable(ref,factFor(ref,f.owner,"owner"))&&(exact(quantityFor(ref,f.id))||
       profile===genericReferenceProfileR4&&!quantityFor(ref,f.id));
     case "negation":return ownerCapable(ref,factFor(ref,f.owner,"owner"));
-    case "increment":return incrementCapable(ref,f,profile);
+    case "increment":return incrementCapable(ref,f,profile,natural);
     case "quantity":
       if(!exact(f))return false;
       if(f.target.id===null)return profile===genericReferenceProfileR4&&f.target.kind==="unassigned";
       if(f.target.kind==="owner")return ownerCapable(ref,factFor(ref,f.target.id,"owner"));
-      if(f.target.kind==="ingredient")return proofCapable(ref,factFor(ref,f.target.id,"ingredient"),profile);
-      if(f.target.kind==="increment")return incrementCapable(ref,factFor(ref,f.target.id,"increment"),profile);
+      if(f.target.kind==="ingredient")return proofCapable(ref,factFor(ref,f.target.id,"ingredient"),profile,natural);
+      if(f.target.kind==="increment")return incrementCapable(ref,factFor(ref,f.target.id,"increment"),profile,natural);
       return false;
     default:return false;
   }
@@ -532,13 +562,38 @@ function pinnedNominalDecoration(ref:PreparedRow,owner:Owner&{nameKey:string},ac
   if(!row||row.targetRef===null||actual.normalizationPath.some(step=>step.stage==="S2"&&step.confidence!==row.confidence))return undefined;
   return {entryId:row.id,variant:row.targetRef};
 }
+function naturalReference(input:Input,roleProof:R4RoleProof|undefined){
+  if(!roleProof?.naturalCompatible)return undefined;
+  const syntax:MaterialSegmentSyntax[]=[];
+  const parts=splitFoodSurface(input.text,[],roleProof.protectedTerms,syntax,{
+    allowUnquantified:true,retainWrittenMeasure:true,allowExplicitOwnerAlternatives:true,
+    terminalConstituentMetric:TERMINAL_CONSTITUENT_METRIC,proveNaturalNominal:roleProof,
+    hasNaturalLexicalEntry:literal=>roleProof.allTerms.has(h.spelling(literal)),
+  },true,{hasExactWholeRole:roleProof});
+  if(parts.length<2||syntax.length!==parts.length||syntax.some(part=>!part.natural))return undefined;
+  for(let i=0;i<parts.length-1;i++)for(let j=i+1;j<parts.length;j++)
+    if(roleProof.allTerms.has(h.spelling(input.text.slice(parts[i].start,parts[j].end))))return undefined;
+  return parts.map((part,i)=>({part,slots:syntax[i].natural!}));
+}
+type NaturalReference=ReturnType<typeof naturalReference>;
+function naturalAt(proof:NaturalReference,actual:ProofObservation){
+  return proof?.find(row=>h.same(row.part,actual.surfaceSpan.span!))?.slots;
+}
 function exactR4ConstituentReference(ref:PreparedRow,owner:Owner,f:Extract<Fact,{kind:"ingredient"}>,
-  amount:Qty|undefined,actual:ProofObservation){
+  amount:Qty|undefined,actual:ProofObservation,natural?:NaturalReference){
   const connectors=[...ref.facts.values()].filter((fact):fact is Extract<Fact,{kind:"connector"}>=>
     fact.kind==="connector"&&fact.relation===f.id);
   if(connectors.length!==1)return false;
   const name=sameRole(ref,owner.name),ingredient=sameRole(ref,f.ingredient);
   const operator=atomFor(ref,connectors[0].atom,"connector").span;
+  if(natural){
+    const slots=naturalAt(natural,actual);
+    if(!slots||!("owner" in slots)||!h.same(slots.owner.name,name))return false;
+    const claims=slots.constituents.filter(claim=>!claim.negated&&h.same(claim.ingredient,ingredient)&&h.same(claim.operator,operator));
+    return claims.length===1&&(amount===undefined?claims[0].measure===undefined:
+      exact(amount)&&!!claims[0].measure&&h.same(claims[0].measure,amount.measure)&&
+      claims[0].measure.value===amount.value&&claims[0].measure.unit===amount.unitCode);
+  }
   const gap=(left:Span,right:Span)=>left.end<right.start&&/^[ \t]+$/u.test(ref.input.text.slice(left.end,right.start));
   if(h.literal(ref.input,operator).toLowerCase()!=="com"||!gap(name,operator)||!gap(operator,ingredient))return false;
   if(!amount)return true;
@@ -551,7 +606,7 @@ function exactR4ConstituentReference(ref:PreparedRow,owner:Owner,f:Extract<Fact,
       anchor:{sourceRef:h.sourceRef(ref.input),region:null,span:amount.measure}}},
     ref.input.text,actual.surfaceSpan,TERMINAL_CONSTITUENT_METRIC);
 }
-function proveOwnerGroup(ref:PreparedRow,owner:Owner,actual:ProofObservation,put:RecordFinding,roles:LexicalRoles|undefined,profile:Profile,roleProof:R4RoleProof|undefined,syntheticTranscript:boolean){
+function proveOwnerGroup(ref:PreparedRow,owner:Owner,actual:ProofObservation,put:RecordFinding,roles:LexicalRoles|undefined,profile:Profile,roleProof:R4RoleProof|undefined,syntheticTranscript:boolean,natural?:NaturalReference){
   const {input}=ref,q=quantityFor(ref,owner.id);
   const local=[...ref.facts.values()].filter((f):f is Extract<Fact,{kind:"ingredient"|"negation"}>=>(f.kind==="ingredient"||f.kind==="negation")&&f.owner===owner.id);
   const linked=[owner,...(q?[q]:[]),...local,...local.flatMap(f=>{const amount=quantityFor(ref,f.id);return amount?[amount]:[];})];
@@ -565,6 +620,19 @@ function proveOwnerGroup(ref:PreparedRow,owner:Owner,actual:ProofObservation,put
   const observedNominal=actual.unresolvedReason===null||roles!==undefined&&actual.unresolvedReason==="unknown_surface";
   if(!observedNominal||!h.ownerProof(input,actual,gold)){mark("MISMATCH","owner-or-quantity-proof");return;}
   if(!scopeContains(owner.scope,actual)){mark("MISMATCH","owner-scope");return;}
+  if(natural){
+    const slots=naturalAt(natural,actual);
+    if(!slots||!("owner" in slots)||!h.same(slots.owner.name,sameRole(ref,owner.name))||
+      slots.constituents.length!==local.length||
+      (q?(!exact(q)||!slots.owner.amount||!h.same(slots.owner.amount,q.measure)||
+        slots.owner.amount.value!==q.value||slots.owner.amount.unit!==q.unitCode):!!slots.owner.amount)){
+      mark("MISMATCH","natural-owner-or-partition-proof");return;
+    }
+    if(local.filter(f=>f.kind==="negation").some(f=>!slots.constituents.some(claim=>claim.negated&&
+      h.same(claim.ingredient,sameRole(ref,f.ingredient))&&h.same(claim.operator,sameRole(ref,f.operator))))){
+      mark("MISMATCH","natural-negation-proof");return;
+    }
+  }
   const used=new Set<number>(),usedEvidence=new Set<string>();
   put(owner.id,"PROVED","anchored-owner");
   if(q)put(q.id,"PROVED","anchored-whole");
@@ -583,7 +651,7 @@ function proveOwnerGroup(ref:PreparedRow,owner:Owner,actual:ProofObservation,put
       const ownerRole=roleProof?.(ref.atoms.get(owner.name)!.literal);
       const ingredientRole=roleProof?.(ref.atoms.get(f.ingredient)!.literal);
       if(!ownerRole||!ingredientRole||(!unmeasured&&input.modality!=="text"&&!syntheticTranscript)||
-        !exactR4ConstituentReference(ref,owner,f,amount,actual)){
+        !exactR4ConstituentReference(ref,owner,f,amount,actual,natural)){
         put(f.id,"MISMATCH","constituent-role-or-modality");
         if(amount)put(amount.id,"MISMATCH","constituent-role-or-modality");
         continue;
@@ -618,20 +686,29 @@ function proveOwnerGroup(ref:PreparedRow,owner:Owner,actual:ProofObservation,put
     mark("MISMATCH","unreconciled-claim-or-evidence");
 }
 function proveIncrement(ref:PreparedRow,f:Increment,row:ProofObservation,put:RecordFinding,profile:Profile,
-  ownerIds:ReadonlyMap<string,Actual>){
+  ownerIds:ReadonlyMap<string,Actual>,natural?:NaturalReference){
   const q=quantityFor(ref,f.id);
   const mark=(status:Status,reason:string)=>{put(f.id,status,reason);if(q)put(q.id,status,reason);};
-  if(!incrementCapable(ref,f,profile)){
+  if(!incrementCapable(ref,f,profile,natural!==undefined)){
     mark("UNSUPPORTED","increment-binding-or-amount");return;
   }
   const [claim]=row.materialClaims,identity=row.identityHints;
+  const literal=f.operand===null?null:ref.atoms.get(f.operand)!;
+  const slots=naturalAt(natural,row);
+  const named=literal!==null&&!!slots&&"increment" in slots&&!!slots.increment.ingredient&&
+    h.same(slots.increment.ingredient,literal.span)&&h.same(slots.increment.operator,sameRole(ref,f.operator));
   if(row.materialClaims.length!==1||claim.kind!=="increment"||claim.binding.status!=="unresolved"||
-    claim.ingredient!==null||claim.target!==null||
+    (literal===null?claim.ingredient!==null:!named||claim.ingredient?.name!==literal.literal||
+      !h.proof(ref.input,row.evidence.find(e=>e.evidenceId===claim.ingredient?.evidenceId),
+        "material.ingredient",literal.span,literal.literal))||claim.target!==null||
     row.normalizedInput!==null||identity.foodName!==null||identity.brand!==null||identity.variant!==null||identity.barcode!==null||
     identity.preparation.length||identity.qualifiers.length||!h.absentQuantity(row.quantityHints)||row.quantityHints.servingText!==null||
     row.alternatives.length||row.normalizationPath.length||row.interpreterVersion!==null||row.unresolvedReason!=="unknown_surface"||
-    row.evidence.length!==(q?2:1)||!h.provesFact(ref.input,row,{kind:"pending-increment",scope:f.scope,operator:sameRole(ref,f.operator),
-      amount:exact(q)?{value:q.value,unit:q.unitCode,measure:q.measure}:null})){
+    row.evidence.length!==(literal?2:q?2:1)||(literal
+      ? claim.unresolvedAmount!==null||!h.proof(ref.input,row.evidence.find(e=>e.evidenceId===claim.operatorEvidenceId),
+          "material.increment",sameRole(ref,f.operator),ref.atoms.get(f.operator)!.literal)
+      : !h.provesFact(ref.input,row,{kind:"pending-increment",scope:f.scope,operator:sameRole(ref,f.operator),
+          amount:exact(q)?{value:q.value,unit:q.unitCode,measure:q.measure}:null}))){
     mark("MISMATCH","pending-authority");return;
   }
   if(explicitOwnerCapability(ref,f,profile)&&f.binding.status==="unresolved"){
@@ -650,9 +727,10 @@ function proveIncrement(ref:PreparedRow,f:Increment,row:ProofObservation,put:Rec
   mark("PROVED_PENDING","exact-owner-unknown"); 
 }
 function compareCase(ref:PreparedRow,actual:Actual[],roles:LexicalRoles|undefined,profile:Profile,roleProof?:R4RoleProof,
-  syntheticTranscript=false){
+  syntheticTranscript=false,naturalSelected=false){
+  const natural=naturalSelected?naturalReference(ref.input,roleProof):undefined;
   const findings=new Map<string,Finding>([...ref.facts.values()].map(f=>[f.id,finding("UNSUPPORTED","not-proven-by-wire-class")]));
-  const capable=new Set([...ref.facts.values()].filter(f=>proofCapable(ref,f,profile)).map(f=>f.id));
+  const capable=new Set([...ref.facts.values()].filter(f=>proofCapable(ref,f,profile,naturalSelected)).map(f=>f.id));
   const put:RecordFinding=(id,status,reason)=>{findings.set(id,finding(capable.has(id)?status:"UNSUPPORTED",reason));};
   const used=new Set<number>(),ambiguous=new Set<number>();
   const considered=new Map<string,number[]>();
@@ -681,8 +759,9 @@ function compareCase(ref:PreparedRow,actual:Actual[],roles:LexicalRoles|undefine
     }
     const i=candidates[0],a=actual[i];used.add(i);
     if(!a.row){mark("MISSING","typed-evidence-absent");return;}
-    if(f.kind==="owner")proveOwnerGroup(ref,f,a.row,put,roles,profile,roleProof,syntheticTranscript);
-    else proveIncrement(ref,f,a.row,put,profile,ownerIds);
+    if(naturalSelected&&!natural){mark("MISMATCH","natural-partition-not-proved");return;}
+    if(f.kind==="owner")proveOwnerGroup(ref,f,a.row,put,roles,profile,roleProof,syntheticTranscript,natural);
+    else proveIncrement(ref,f,a.row,put,profile,ownerIds,natural);
   }
   const facts=[...ref.facts.values()];
   if(hasOwnerAlternatives(profile)){
@@ -736,7 +815,9 @@ function compareCase(ref:PreparedRow,actual:Actual[],roles:LexicalRoles|undefine
   const integralEvidenceComplete=foodComplete&&facts.every(f=>proved(findings.get(f.id)!));
   return {findings,extra,foodComplete,integralEvidenceComplete,considered,used,ambiguous};
 }
-function materialMemberProved(ref:PreparedRow,result:ReturnType<typeof compareCase>,actual:Actual[],ids:string[]){
+function materialMemberProved(ref:PreparedRow,result:ReturnType<typeof compareCase>,actual:Actual[],ids:string[],roleProof?:R4RoleProof,naturalSelected=false){
+  const natural=naturalSelected?naturalReference(ref.input,roleProof):undefined;
+  if(naturalSelected&&!natural)return false;
   if(result.extra!==0||result.ambiguous.size||[...result.findings.values()].some(f=>f.status==="MISSING"||f.status==="MISMATCH"))return false;
   return ids.every(id=>{
     const fact=ref.facts.get(id)!;
@@ -747,7 +828,7 @@ function materialMemberProved(ref:PreparedRow,result:ReturnType<typeof compareCa
       // This proves the declared local relation from the bound claim and
       // original source; not a separate connector evidence field on the wire.
       return !!captured.row&&!captured.pending&&exactR4ConstituentReference(ref,owner,related,
-        quantityFor(ref,related.id),captured.row);
+        quantityFor(ref,related.id),captured.row,natural);
     }
     const pending=fact.kind==="increment"||fact.kind==="quantity"&&
       (fact.target.kind==="increment"||fact.target.kind==="unassigned");
@@ -770,7 +851,8 @@ function privateCaseTrace(ref:PreparedRow,actual:Actual[],result:ReturnType<type
       case "ingredient":return literalEvidence(row,"material.ingredient",f.ingredient);
       case "negation":return [...literalEvidence(row,"material.negation",f.operator),
         ...literalEvidence(row,"material.ingredient",f.ingredient)];
-      case "increment":return literalEvidence(row,"material.increment",f.operator);
+      case "increment":return [...literalEvidence(row,"material.increment",f.operator),
+        ...(f.operand===null?[]:literalEvidence(row,"material.ingredient",f.operand))];
       default:return [];
     }
   }
@@ -825,27 +907,30 @@ export function summarizeGenericReferenceV3(report:ReturnType<typeof compareGene
     totals,strata,reasons,extra,foodCompleteConditional,integralEvidenceCompleteConditional,completeCases,operationalEffects,pairStatuses};
 }
 function compareGenericReferenceFor<P extends Profile>(config:Sealed,profile:P){
-  const {manifest,inputs,syntheticTranscriptIds}=prepared(config,profile);
+  const {manifest,inputs,syntheticTranscriptIds,naturalCompositionIds}=prepared(config,profile);
   if(manifest.comparatorSha!==config.comparatorCheckoutSha)fail("comparator-checkout");
   const receipt=profile===genericReferenceProfile?h.verifyReceiptBytes(config,manifest,receiptSchema):
     profile===genericReferenceProfileV2?h.verifyReceiptBytes(config,manifest,receiptSchemaV2):
     profile===genericReferenceProfileV3?h.verifyReceiptBytes(config,manifest,receiptSchemaV3):
     h.verifyReceiptBytes(config,manifest,receiptSchemaR4);
   if(receipt.lexicalAtUtc!==manifest.lexicalAtUtc)fail("receipt-clock");
+  const selectedNaturalRoles=profile===genericReferenceProfileR4&&naturalCompositionIds
+    ? h.lexicalRolesFor(config.lexiconSnapshot):undefined;
+  const selectedNaturalProof=selectedNaturalRoles?r4RoleProof(config.lexiconSnapshot,selectedNaturalRoles):undefined;
   const captures=profile===genericReferenceProfileR4?(()=>{
     const outputs=h.index(h.decode(config.outputs,r4OutputsSchema,"outputs"),"outputs",inputs);
-    return new Map([...inputs].map(([id,input])=>[id,capturedR4(input,manifest.lexiconRevision,outputs.get(id)!.result)]));
+    return new Map([...inputs].map(([id,input])=>[id,capturedR4(input,manifest.lexiconRevision,outputs.get(id)!.result,naturalCompositionIds?.includes(id)===true,selectedNaturalProof)]));
   })():(()=>{
     const outputRows:{id:string;result:CapturedResult}[]=profile===genericReferenceProfileV3?
       h.decode(config.outputs,h.ownerAlternativeOutputsSchema,"outputs"):h.decode(config.outputs,h.outputsSchema,"outputs");
     const outputs=h.index(outputRows,"outputs",inputs);
     return new Map([...inputs].map(([id,input])=>[id,captured(input,manifest.lexiconRevision,outputs.get(id)!.result,profile)]));
   })();
-  const roles=profile!==genericReferenceProfile?h.lexicalRolesFor(config.lexiconSnapshot):undefined;
+  const roles=selectedNaturalRoles??(profile!==genericReferenceProfile?h.lexicalRolesFor(config.lexiconSnapshot):undefined);
   const {rows,pairs,comparable,materialPairs}=references(manifest,inputs,config.readLabels());
-  const roleProof=profile===genericReferenceProfileR4&&roles?r4RoleProof(config.lexiconSnapshot,roles):undefined;
+  const roleProof=selectedNaturalProof??(profile===genericReferenceProfileR4&&roles?r4RoleProof(config.lexiconSnapshot,roles):undefined);
   const results=new Map([...rows].map(([id,row])=>[id,compareCase(row,captures.get(id)!,roles,profile,roleProof,
-    syntheticTranscriptIds?.includes(id)===true)]));
+    syntheticTranscriptIds?.includes(id)===true,naturalCompositionIds?.includes(id)===true)]));
   const totals:Record<Status,number>={PROVED:0,PROVED_PENDING:0,MISSING:0,MISMATCH:0,UNSUPPORTED:0};
   const strata:Record<string,Record<Status,number>>={},reasons:Record<string,number>={};
   let expected=0,foodExpected=0,foodCompleteConditional=0,integralEvidenceCompleteConditional=0,extra=0;
@@ -867,8 +952,8 @@ function compareGenericReferenceFor<P extends Profile>(config:Sealed,profile:P){
     const slots=pair.materialRelation!.slots;
     const leftIds=slots.flatMap(i=>pair.aligned[i][0]===null?[]:[pair.aligned[i][0]!]);
     const rightIds=slots.flatMap(i=>pair.aligned[i][1]===null?[]:[pair.aligned[i][1]!]);
-    const proved=comparable&&materialMemberProved(rows.get(pair.left)!,results.get(pair.left)!,captures.get(pair.left)!,leftIds)&&
-      materialMemberProved(rows.get(pair.right)!,results.get(pair.right)!,captures.get(pair.right)!,rightIds);
+    const proved=comparable&&materialMemberProved(rows.get(pair.left)!,results.get(pair.left)!,captures.get(pair.left)!,leftIds,roleProof,naturalCompositionIds?.includes(pair.left)===true)&&
+      materialMemberProved(rows.get(pair.right)!,results.get(pair.right)!,captures.get(pair.right)!,rightIds,roleProof,naturalCompositionIds?.includes(pair.right)===true);
     return {id:pair.id,relation:pair.materialRelation!.relation,slots:slots.length,
       status:proved?"PROVED_MATERIAL_RELATION_CONDITIONAL":"NOT_MEASURED",
       scope:"material-relation-subprojection-only"} as const;

@@ -366,6 +366,47 @@ tem denominador e status separados. A referência antiga não é reaberta,
 não recebe nova classificação retroativa, e nenhum resultado público
 substitui a prova prospectiva independente, AC3/AC5 ou autorização de V2.
 
+
+**Complemento autorizado pelo proprietário, 02/01/2027, somente correção
+inativa e testes.** A composição diagnóstica R4 pode conservar fronteiras
+naturais na mesma segmentação original, sem alterar o recorte histórico de
+ponto e vírgula, os perfis anteriores ou o wire. Uma pontuação candidata
+não estabelece independência: provar a partição completa e inequivocamente
+delimitada por testemunhos de papéis nominais únicos e aplicáveis e pela
+mesma leitura quantitativa física exata. Vírgula junto à medida do mesmo
+nome e travessão local conservam o literal e os spans, sem reformatar;
+vírgula decimal, fração, numeral verbal, abreviação, expressão protegida,
+coordenação, continuação, nome composto e fronteira ambígua não podem
+produzir outro dono por mera separação. Sem partição comprovada, reter o
+escopo bruto afetado sem observações ou claims inventados. Manter a
+precedência e os vetos dos recortes de fronteira dura. A extensão de
+transcrição continua exclusivamente sintética e sob contexto explícito
+pinado, sem alegar ASR ou autoridade externa.
+
+No mesmo claim/coleção R4, uma coordenação local afirmativa pode reter mais
+de um ingrediente para o mesmo dono quando todos os nomes e operadores
+originais são comprovados separadamente sob o mesmo snapshot; não copiar
+a medida do dono para ingrediente nem gastar uma ocorrência duas vezes.
+Se houver papel concorrente, escopo incompatível, unidade ambígua ou
+qualificador independente, não fabricar a associação. Um incremento
+nominal literal isolado e inequívoco pode conservar operador e ingrediente
+ancorados em pendência tipada existente, com
+`binding.status=unresolved`, `target=null` e
+`unresolvedAmount=null`, sem atribuir dono, grama, operação ou proposta.
+Papel lexical comprova apenas a superfície, não uma variante nutricional.
+A validação canônica da coleção e das fontes permanece obrigatória.
+
+O comparador R4 revalida os slots e a partição da fonte integral, além das
+provas de ocorrência e vínculos existentes. O manifesto de teste já
+versionado permite seleção explícita `naturalCompositionIds` antes da
+captura, única e vinculada aos inputs/recibo; a ausência mantém os relatórios
+anteriores. Referências históricas, incluindo o prospecto adverso exposto,
+permanecem imutáveis; falta de papel autorado não é suprida após captura.
+Resultados de regressão pública não são prospectivos nem autorização para
+R5/R6, aquisição real, C2, persistência, efeito ou ativação. Uma nova prova
+independente exige candidato congelado e autorização de execução vigente,
+sem ajuste do gabarito ou seleção por saída.
+
 ### 4.1. Camada de Compreensão Linguística
 
 A entrada do sistema é linguagem humana: texto digitado, transcrição de áudio, OCR de rótulo, legenda de imagem. A mesma intenção alimentar chega em formas muito diferentes — acento ausente, abreviação, gíria, regionalismo, erro de digitação, erro de transcrição, ordem variável, plural/singular, vírgula ou ponto decimal, numerais escritos, apelido pessoal.
