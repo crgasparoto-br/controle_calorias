@@ -17,6 +17,7 @@ import {
 } from "./schemas";
 
 import { parseNeutralWrittenAffectedMeasure, parseWrittenAffectedMeasure, parseTerminalUnboundMeasure } from "./materialObservationSchemas";
+import { isCompleteHardSemicolonPartition } from "./linguisticSurface";
 
 const request = (rawText: string): LinguisticRequest => ({
   rawText, sourceRef: "fixture:clarification-lcl", modality: "text",
@@ -430,6 +431,24 @@ describe("terminal metric occurrence without established owner, only the new exp
 });
 
 describe("complete hard clauses in the inactive R4 terminal diagnostic", () => {
+  it.each([
+    [";", true], [" \t;\t ", true], [";\n", false], ["\r;", false],
+    [";\u00a0", false], ["\u2028;", false], [";;", false], ["", false],
+    [",", false], [" e ", false], [". ", false],
+  ] as const)("admits precisely the single hard gap %j (%s)", (gap, expected) => {
+    const left = "🍊", right = "Pera 125 g";
+    const raw = " " + left + gap + right + " ";
+    const end = 1 + left.length;
+    const start = end + gap.length;
+    const parts = [{ start: 1, end, text: left }, { start, end: start + right.length, text: right }];
+    expect(isCompleteHardSemicolonPartition(raw, parts)).toBe(expected);
+    if (expected) {
+      expect(isCompleteHardSemicolonPartition(raw, [{ ...parts[0], start: 0 }, parts[1]])).toBe(false);
+      expect(isCompleteHardSemicolonPartition(raw, [parts[0], { ...parts[1], end: raw.length }])).toBe(false);
+    }
+  });
+
+
   const role = (term: string, id: number, userId = 7): GovernedLexiconEntry => ({
     id, term, normalizedTerm: term.toLowerCase(), kind: "alias_surface",
     targetType: "food_variant", targetRef: "fixture:variant-" + id, locale: "pt-BR",

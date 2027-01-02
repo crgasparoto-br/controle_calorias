@@ -6,7 +6,7 @@
 import { z } from "zod";
 import { DEFAULT_FOOD_LOCALE, FOOD_CONTRACT_LIMITS, FOOD_INPUT_TYPES, FOOD_MATERIAL_CLARIFICATION_OBSERVATION_SCHEMA_VERSION, FOOD_MATERIAL_OBSERVATION_SCHEMA_VERSION, FOOD_LEXICAL_MATERIAL_OBSERVATION_SCHEMA_VERSION } from "./contracts";
 import { foodQualifierSchema } from "./schemaShared";
-import { foldFoodSurface, readQuantity, recognizedUnit, splitFoodSurface, trimSpan, readTerminalMetricSlots, readNeutralTerminalMetricSlots, readTerminalUnboundMetricSlots } from "./linguisticSurface";
+import { foldFoodSurface, readQuantity, recognizedUnit, splitFoodSurface, trimSpan, readTerminalMetricSlots, readNeutralTerminalMetricSlots, readTerminalUnboundMetricSlots, isCompleteHardSemicolonPartition } from "./linguisticSurface";
 import type { ExplicitIngredientAffirmation, ExplicitIngredientMeasure, ExplicitIngredientNegation, PendingIncrementCue, PendingIncrementMode, FoodQuantitySourceSpans, GovernedUnitAlias, MaterialSegmentSyntax, Segment, Span, SpokenMetricContext } from "./linguisticSurface";
 export { foldFoodSurface, splitFoodSurface } from "./linguisticSurface";
 import {
@@ -716,11 +716,7 @@ export async function comprehendFoodLanguage(
   if (material?.terminalClauseBatch) {
     // The actual splitter must have retained every complete hard clause.
     // Never reparse a detached prefix or join a soft split into an owner.
-    const first = parsedParts[0], last = parsedParts.at(-1);
-    if (parsedParts.length < 2 || first.start !== request.rawText.length - request.rawText.trimStart().length ||
-        last?.end !== request.rawText.trimEnd().length ||
-        parsedParts.some((part, i) => /[;\r\n]/u.test(part.text) ||
-          i > 0 && !/^[ \t]*;[ \t]*$/u.test(request.rawText.slice(parsedParts[i - 1].end, part.start))) ||
+    if (!isCompleteHardSemicolonPartition(request.rawText, parsedParts) ||
         hasCrossClauseLexicalRole(request.rawText, parsedParts, entries, request.ownerUserId, now)) return [];
     material.terminalClauseBatch.scopes = parsedParts.map(({ start, end }) => ({ start, end }));
   }
