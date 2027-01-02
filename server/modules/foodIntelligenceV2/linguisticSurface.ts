@@ -832,6 +832,31 @@ export function readNeutralTerminalMetricSlots(source: string) {
 }
 
 
+/** A structural partition of the original source: only one hard semicolon
+ * between complete clauses, with optional horizontal ASCII spacing. This
+ * validates the existing splitter result, without interpreting any word. */
+export function isCompleteHardSemicolonPartition(raw: string, parts: readonly Segment[]): boolean {
+  const SEMICOLON = 0x3b, SPACE = 0x20, HT = 0x09, LF = 0x0a, CR = 0x0d;
+  const first = parts[0], last = parts.at(-1);
+  if (parts.length < 2 || first.start !== raw.length - raw.trimStart().length ||
+      last?.end !== raw.trimEnd().length) return false;
+  for (const [i, part] of parts.entries()) {
+    for (let offset = 0; offset < part.text.length; offset++) {
+      const code = part.text.charCodeAt(offset);
+      if (code === SEMICOLON || code === LF || code === CR) return false;
+    }
+    if (i === 0) continue;
+    let separators = 0;
+    for (let offset = parts[i - 1].end; offset < part.start; offset++) {
+      const code = raw.charCodeAt(offset);
+      if (code === SEMICOLON) separators++;
+      else if (code !== SPACE && code !== HT) return false;
+    }
+    if (separators !== 1) return false;
+  }
+  return true;
+}
+
 /** Terminal physical occurrence, not a nominal or a food/ingredient binding.
  * Require the entire semicolon-bounded source clause, never a soft-split
  * fragment or a period-separated sentence. The last punctuation mark is

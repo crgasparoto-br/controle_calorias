@@ -5,6 +5,8 @@ import {
   diagnoseNeutralLiteralMeasure,
   NEUTRAL_LITERAL_METRIC_TEXT,
   TERMINAL_UNBOUND_METRIC,
+  TERMINAL_METRIC_CLAUSE_BATCH,
+  GOVERNED_TERMINAL_METRIC_TEXT_V2,
   diagnoseFoodMaterialUnquantifiedIncrements,
   type GovernedLexiconEntry,
   type LinguisticRequest,
@@ -15,6 +17,7 @@ import {
 } from "./schemas";
 
 import { parseNeutralWrittenAffectedMeasure, parseWrittenAffectedMeasure, parseTerminalUnboundMeasure } from "./materialObservationSchemas";
+import { isCompleteHardSemicolonPartition } from "./linguisticSurface";
 
 const request = (rawText: string): LinguisticRequest => ({
   rawText, sourceRef: "fixture:clarification-lcl", modality: "text",
@@ -424,5 +427,170 @@ describe("terminal metric occurrence without established owner, only the new exp
         targetType: "canonical_term" as const, targetRef: "ml" },
     ]) expect(JSON.stringify(await select("Nabo 5 g.", "text", [candidate])))
       .not.toContain("terminal_unbound_metric_v1");
+  });
+});
+
+describe("complete hard clauses in the inactive R4 terminal diagnostic", () => {
+  it.each([
+    [";", true], [" \t;\t ", true], [";\n", false], ["\r;", false],
+    [";\u00a0", false], ["\u2028;", false], [";;", false], ["", false],
+    [",", false], [" e ", false], [". ", false],
+  ] as const)("admits precisely the single hard gap %j (%s)", (gap, expected) => {
+    const left = "🍊", right = "Pera 125 g";
+    const raw = " " + left + gap + right + " ";
+    const end = 1 + left.length;
+    const start = end + gap.length;
+    const parts = [{ start: 1, end, text: left }, { start, end: start + right.length, text: right }];
+    expect(isCompleteHardSemicolonPartition(raw, parts)).toBe(expected);
+    if (expected) {
+      expect(isCompleteHardSemicolonPartition(raw, [{ ...parts[0], start: 0 }, parts[1]])).toBe(false);
+      expect(isCompleteHardSemicolonPartition(raw, [parts[0], { ...parts[1], end: raw.length }])).toBe(false);
+    }
+  });
+
+
+  const role = (term: string, id: number, userId = 7): GovernedLexiconEntry => ({
+    id, term, normalizedTerm: term.toLowerCase(), kind: "alias_surface",
+    targetType: "food_variant", targetRef: "fixture:variant-" + id, locale: "pt-BR",
+    scope: "user", userId, source: "user_confirmed", status: "active",
+    confidence: 1, requiresClarification: false, current: true,
+    validFrom: new Date("2026-11-26T00:00:00Z"), validTo: null,
+  });
+  const roles = [role("Pera", 71), role("Manga", 72)];
+  const select = (raw: string, entries = roles, modality: LinguisticRequest["modality"] = "text") =>
+    diagnoseFoodMaterialClarificationEvidence({ ...request(raw), ownerUserId: 7, modality },
+      lexicon(entries), undefined, undefined, TERMINAL_METRIC_CLAUSE_BATCH);
+
+  it.each([
+    ["Pera 125 g; Manga 40 ml", [["Pera", 125, "g", 71, 0, 10, 5, 10], ["Manga", 40, "ml", 72, 12, 23, 18, 23]]],
+    ["Manga 40 ml; Pera 125 g", [["Manga", 40, "ml", 72, 0, 11, 6, 11], ["Pera", 125, "g", 71, 13, 23, 18, 23]]],
+    ["Pera 125 g; Pera 125 g", [["Pera", 125, "g", 71, 0, 10, 5, 10], ["Pera", 125, "g", 71, 12, 22, 17, 22]]],
+  ] as const)("retains distinct governed clauses without resolving opaque variants: %s", async (raw, expected) => {
+    const result = await select(raw);
+    if (!result.ok) throw Error("expected complete R4 partition");
+    expect(result.observations).toHaveLength(2);
+    expect(new Set(result.observations.map(row => row.observationId)).size).toBe(2);
+    for (const [index, [name, value, unit, id, start, end, amountStart, amountEnd]] of expected.entries()) {
+      const row = result.observations[index];
+      expect(row).toMatchObject({ schemaVersion: 4, rawInput: raw,
+        surfaceSpan: { sourceRef: request(raw).sourceRef, region: null, span: { start, end } },
+        quantityHints: { value, unit }, identityHints: { variant: null }, materialClaims: [],
+        unresolvedReason: "unknown_surface", clarificationEvidence: null });
+      expect(row.evidence.find(item => item.origin === "text" && item.field === "identity.foodName"))
+        .toMatchObject({ value: name, verified: false, anchor: { region: null, span: { start, end: start + name.length } } });
+      expect(row.evidence.find(item => item.field === "quantity.value"))
+        .toMatchObject({ value, unit, verified: false, anchor: { region: null, span: { start: amountStart, end: amountEnd } } });
+      expect(row.normalizationPath.filter(step => step.stage === "S2").map(step => step.lexiconEntryId)).toEqual([id]);
+      expect(row.alternatives).toHaveLength(1);
+      expect(row.alternatives[0]).toMatchObject({ hypothesisId: "lex-" + id,
+        identityHints: { variant: "fixture:variant-" + id }, quantityHints: { value, unit } });
+    }
+    expect(parseFoodMaterialClarificationObservationBatch(result.observations).ok).toBe(true);
+    const old = await diagnoseFoodMaterialClarificationEvidence(
+      { ...request(raw), ownerUserId: 7 }, lexicon(roles), GOVERNED_TERMINAL_METRIC_TEXT_V2);
+    expect(old).toEqual({ ok: false, reason: "unsupported-input" });
+  });
+
+  it("conserves a known clause and distinct unknown literal without selecting its owner", async () => {
+    const raw = "Pera 125 g; Nabo 5 g.";
+    const result = await select(raw);
+    if (result.ok || result.reason !== "unproven-material") throw Error("expected mixed diagnostic partition");
+    expect(result.observations).toHaveLength(1);
+    expect(result.affected).toHaveLength(1);
+    expect(result.observations[0].surfaceSpan.span).toEqual({ start: 0, end: 10 });
+    expect(result.observations[0].quantityHints).toMatchObject({ value: 125, unit: "g" });
+    const [unknown] = result.affected;
+    expect(unknown.surfaceSpan.span).toEqual({ start: 12, end: 21 });
+    expect(unknown.observationId).not.toBe(result.observations[0].observationId);
+    expect(unknown.pendingObservation).toBeUndefined();
+    expect(unknown.terminalUnboundMeasure).toEqual({
+      profile: "terminal_unbound_metric_v1", writtenNominal: null,
+      binding: { status: "unresolved", reason: "owner_unknown" },
+      measure: { literal: "5 g", value: 5, unit: "g",
+        anchor: { sourceRef: request(raw).sourceRef, region: null, span: { start: 17, end: 20 } } },
+    });
+    expect(parseTerminalUnboundMeasure(unknown.terminalUnboundMeasure, raw, unknown.surfaceSpan))
+      .toEqual(unknown.terminalUnboundMeasure);
+  });
+
+  it.each([
+    { entries: [role("Pera", 71, 8)] },
+    { entries: [{ ...role("Pera", 71), status: "revoked" as const }] },
+    { entries: [{ ...role("Pera", 71), validTo: new Date("2026-11-26T00:00:00Z") }] },
+    { entries: [role("Pera", 71), role("Pera", 73)] },
+    { entries: [{ ...role("Pera", 71), kind: "protected_token" as const }] },
+  ])("withholds conflicting or unauthorized lexical role without a measure claim (%#)", async ({ entries }) => {
+    const raw = "Pera 125 g; Nabo 5 g";
+    const result = await select(raw, entries);
+    if (result.ok || result.reason !== "unproven-material") throw Error("expected affected-only partition");
+    expect(result.observations).toEqual([]);
+    expect(result.affected).toHaveLength(2);
+    expect(result.affected[0].surfaceSpan.span).toEqual({ start: 0, end: 10 });
+    expect(result.affected[0].terminalUnboundMeasure).toBeUndefined();
+    expect(result.affected[0].pendingObservation).toBeUndefined();
+    expect(result.affected[1].terminalUnboundMeasure?.measure).toMatchObject({ literal: "5 g", value: 5, unit: "g" });
+  });
+
+  it.each(["Pera 125 g, Manga 40 ml", "Pera 125 g e Manga 40 ml",
+    "Pera 125 g. Manga 40 ml", "Pera 125 g;; Manga 40 ml"])("refuses a non-complete hard partition: %s", async raw => {
+    expect(await select(raw)).toEqual({ ok: false, reason: "unsupported-input" });
+  });
+
+  it.each(["alias_surface", "protected_token"] as const)(
+    "does not split an applicable %s spanning adjacent complete hard clauses", async kind => {
+      const spanning = { ...role("Pera 125 g; Manga 40 ml", 73), kind };
+      for (const raw of ["Pera 125 g; Manga 40 ml", "Nabo 5 g; Pera 125 g; Manga 40 ml",
+        "Pera 125 g; Manga 40 ml; Nabo 5 g"]) {
+        expect(await select(raw, [...roles, spanning])).toEqual({ ok: false, reason: "unsupported-input" });
+      }
+      // A foreign lexical assertion cannot veto independently authorized
+      // current-owner roles on the same text.
+      const allowed = await select("Pera 125 g; Manga 40 ml", [...roles, { ...spanning, userId: 8 }]);
+      if (!allowed.ok) throw Error("expected holder-scoped partition");
+      expect(allowed.observations).toHaveLength(2);
+    });
+
+  it("withholds two distinct roles claiming the same applicable lexical ID", async () => {
+    const raw = "Pera 125 g; Manga 40 ml; Nabo 5 g";
+    const collision = [role("Pera", 71), { ...role("Manga", 71), targetRef: "fixture:other-variant" }];
+    const result = await select(raw, collision);
+    if (result.ok || result.reason !== "unproven-material") throw Error("expected affected-only partition");
+    expect(result.observations).toEqual([]);
+    expect(result.affected.map(item => item.surfaceSpan.span)).toEqual([
+      { start: 0, end: 10 }, { start: 12, end: 23 }, { start: 25, end: 33 },
+    ]);
+    for (const item of result.affected.slice(0, 2)) {
+      expect(item.pendingObservation).toBeUndefined();
+      expect(item.terminalUnboundMeasure).toBeUndefined();
+    }
+    expect(result.affected[2].terminalUnboundMeasure?.measure).toMatchObject({
+      literal: "5 g", value: 5, unit: "g", anchor: { span: { start: 30, end: 33 } },
+    });
+  });
+
+  it("keeps UTF-16 offsets after an unrelated complete clause and loads one pinned snapshot", async () => {
+    const raw = "🍊; Pera 125 g";
+    let loads = 0;
+    const result = await diagnoseFoodMaterialClarificationEvidence(
+      { ...request(raw), ownerUserId: 7 }, { load: async () => { loads++; return roles; } },
+      undefined, undefined, TERMINAL_METRIC_CLAUSE_BATCH);
+    if (result.ok || result.reason !== "unproven-material") throw Error("expected mixed diagnostic partition");
+    expect(loads).toBe(1);
+    expect(result.affected).toHaveLength(1);
+    expect(result.affected[0].surfaceSpan.span).toEqual({ start: 0, end: 2 });
+    expect(result.affected[0].terminalUnboundMeasure).toBeUndefined();
+    expect(result.observations).toHaveLength(1);
+    expect(result.observations[0].surfaceSpan.span).toEqual({ start: 4, end: 14 });
+    expect(result.observations[0].evidence.find(item => item.field === "quantity.value"))
+      .toMatchObject({ value: 125, unit: "g", anchor: { span: { start: 9, end: 14 } } });
+  });
+
+  it("does not extend the governed text owner proof to a transcript", async () => {
+    const result = await select("Pera 125 g; Nabo 5 g", roles, "audio_transcript");
+    if (result.ok || result.reason !== "unproven-material") throw Error("expected affected-only transcript");
+    expect(result.observations).toEqual([]);
+    expect(result.affected).toHaveLength(2);
+    expect(result.affected[0].terminalUnboundMeasure).toBeUndefined();
+    expect(result.affected[1].terminalUnboundMeasure?.measure).toMatchObject({ literal: "5 g", value: 5, unit: "g" });
   });
 });
