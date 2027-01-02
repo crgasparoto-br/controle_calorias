@@ -13,7 +13,7 @@ import {
   parseFoodMaterialClarificationObservationBatch, parseFoodMaterialObservationBatch, parseFoodObservation,
   type FoodClarificationEvidence, type FoodMaterialClarificationObservation, type FoodMaterialObservation, type FoodObservation,
 } from "./schemas";
-import { materialClarificationObservationSchema, parseWrittenAffectedMeasure, type WrittenAffectedMeasure, parseNeutralWrittenAffectedMeasure, type NeutralWrittenAffectedMeasure, parseTerminalUnboundMeasure, type TerminalUnboundMeasure } from "./materialObservationSchemas";
+import { materialClarificationObservationSchema, parseWrittenAffectedMeasure, type WrittenAffectedMeasure, parseNeutralWrittenAffectedMeasure, type NeutralWrittenAffectedMeasure, parseTerminalUnboundMeasure, type TerminalUnboundMeasure, ingredientClaimKind, boundStatus } from "./materialObservationSchemas";
 import { isLinguisticLexiconEntryValidAt } from "./linguisticLexiconValidity";
 import { lexicalSourceEvidenceField, lexicalCatalogEvidenceField, type FoodLexicalMaterialObservation } from "./materialLexicalSchemas";
 
@@ -278,7 +278,7 @@ type MaterialProjection = {
   neutralLiteralMetricText?: typeof NEUTRAL_LITERAL_METRIC_TEXT;
   neutralWritten?: Map<string, NeutralWrittenAffectedMeasure>;
   terminalUnbound?: Map<string, TerminalUnboundMeasure>;
-  terminalClauseBatch?: { scopes: Span[] };
+  terminalClauseBatch?: { scopes: Span[]; compose?: true };
   facts: Map<string, ExplicitIngredientMeasure | ExplicitIngredientNegation | ExplicitIngredientAffirmation | null>;
   proveUnmeasuredAffirmation?: true;
   withheld: Map<number, AffectedMaterial>;
@@ -880,7 +880,7 @@ export async function comprehendFoodLanguage(
     // The selected LCL diagnostic retains an exact physical occurrence in
     // an independently hard-bounded clause, without guessing a nominal.
     // The existing material splitter and pinned lexicon still own conflicts.
-    if (material?.terminalUnbound && !constituentProfile && segmentSyntax &&
+    if (material?.terminalUnbound && (!constituentProfile || material.terminalClauseBatch?.compose) && segmentSyntax &&
         !segmentSyntax.materialOperator && !segmentSyntax.continuation &&
         !segmentSyntax.withheldScope && !segmentSyntax.possibleLateVetoScope &&
         !segmentSyntax.measure && !segmentSyntax.negation && !segmentSyntax.affirmation &&
@@ -953,7 +953,16 @@ export async function comprehendFoodLanguage(
     // is affected-only in this diagnostic. A literal descriptor, if any,
     // was independently validated above. Do not let a later material
     // operator or an ordinary guessed name reinterpret this disposition.
-    if (material?.terminalClauseBatch && !material.governedTerminalV2Matches?.has(observation.observationId)) {
+    // The composite permits only the existing bound prefix ingredient to
+    // survive as an ordinary measured fact. Let other potentially proven
+    // prior shapes reach their original validation; the final scope check
+    // refuses the entire diagnostic if they cannot be conserved here.
+    const retainPrior = material?.terminalClauseBatch?.compose && !material.facts.has(observation.observationId) &&
+      (segmentSyntax?.measure || segmentSyntax?.negation || segmentSyntax?.affirmation ||
+       segmentSyntax?.pendingIncrement || observation.quantityHints.value !== null || exactChoice.selected ||
+       exactChoice.competing.length > 0 || observation.alternatives.length > 0);
+    if (material?.terminalClauseBatch && !retainPrior &&
+        !material.governedTerminalV2Matches?.has(observation.observationId)) {
       material.facts.set(observation.observationId, null);
       results.push(observation);
       continue;
@@ -1208,6 +1217,8 @@ export const NEUTRAL_LITERAL_METRIC_TEXT = Symbol("neutral-literal-metric-text")
 export const TERMINAL_UNBOUND_METRIC = Symbol("terminal-unbound-metric");
 /** Explicit diagnostic only: complete independent hard clauses, no R6 reader. */
 export const TERMINAL_METRIC_CLAUSE_BATCH = Symbol("terminal-metric-clause-batch");
+/** One diagnostic composition of the prior exact per-clause proofs, no native reader. */
+export const TERMINAL_MATERIAL_CLAUSE_COMPOSITION = Symbol("terminal-material-clause-composition-v1");
 /** Pure selector for the existing canonical affirmation production. A native
  * operation-selection proof, not this symbol, authorizes its consumption. */
 export const BOUND_UNMEASURED_AFFIRMATION = Symbol("bound-unmeasured-affirmation");
@@ -1221,7 +1232,7 @@ export function diagnoseFoodMaterialClarificationEvidence(
 export function diagnoseFoodMaterialClarificationEvidence(
   request: LinguisticRequest, lexicon: LinguisticLexiconStore,
   governedTerminalMetricText: undefined, boundUnmeasuredAffirmation: undefined,
-  terminalProfile: typeof TERMINAL_UNBOUND_METRIC | typeof TERMINAL_METRIC_CLAUSE_BATCH | typeof TERMINAL_CONSTITUENT_METRIC,
+  terminalProfile: typeof TERMINAL_UNBOUND_METRIC | typeof TERMINAL_METRIC_CLAUSE_BATCH | typeof TERMINAL_CONSTITUENT_METRIC | typeof TERMINAL_MATERIAL_CLAUSE_COMPOSITION,
 ): Promise<TerminalUnboundLanguageResult>;
 export function diagnoseFoodMaterialClarificationEvidence(
   request: LinguisticRequest, lexicon: LinguisticLexiconStore,
@@ -1232,17 +1243,19 @@ export async function diagnoseFoodMaterialClarificationEvidence(
   request: LinguisticRequest, lexicon: LinguisticLexiconStore,
   governedTerminalMetricText?: GovernedTerminalMetricSelector,
   boundUnmeasuredAffirmation?: typeof BOUND_UNMEASURED_AFFIRMATION,
-  terminalProfile?: typeof NEUTRAL_LITERAL_METRIC_TEXT | typeof TERMINAL_UNBOUND_METRIC | typeof TERMINAL_METRIC_CLAUSE_BATCH | typeof TERMINAL_CONSTITUENT_METRIC,
+  terminalProfile?: typeof NEUTRAL_LITERAL_METRIC_TEXT | typeof TERMINAL_UNBOUND_METRIC | typeof TERMINAL_METRIC_CLAUSE_BATCH | typeof TERMINAL_CONSTITUENT_METRIC | typeof TERMINAL_MATERIAL_CLAUSE_COMPOSITION,
 ): Promise<FoodMaterialClarificationLanguageResult | NeutralFoodMaterialClarificationLanguageResult | TerminalUnboundLanguageResult> {
   if (!(request.now instanceof Date) || !Number.isFinite(request.now.getTime()) ||
       terminalProfile !== undefined && (terminalProfile !== NEUTRAL_LITERAL_METRIC_TEXT &&
         terminalProfile !== TERMINAL_UNBOUND_METRIC && terminalProfile !== TERMINAL_METRIC_CLAUSE_BATCH &&
-        terminalProfile !== TERMINAL_CONSTITUENT_METRIC ||
+        terminalProfile !== TERMINAL_CONSTITUENT_METRIC && terminalProfile !== TERMINAL_MATERIAL_CLAUSE_COMPOSITION ||
         governedTerminalMetricText !== undefined || boundUnmeasuredAffirmation !== undefined)) {
     return { ok: false, reason: "unsupported-input" };
   }
   const snapshot = { ...request, now: new Date(request.now.getTime()) };
-  const terminalClauseBatch = terminalProfile === TERMINAL_METRIC_CLAUSE_BATCH ? { scopes: [] as Span[] } : undefined;
+  const compose = terminalProfile === TERMINAL_MATERIAL_CLAUSE_COMPOSITION;
+  const terminalClauseBatch = terminalProfile === TERMINAL_METRIC_CLAUSE_BATCH || compose
+    ? { scopes: [] as Span[], ...(compose ? { compose: true } as const : {}) } : undefined;
   const governedTerminalV2Matches = governedTerminalMetricText === GOVERNED_TERMINAL_METRIC_TEXT_V2 || terminalClauseBatch
     ? new Set<string>() : undefined;
   if (governedTerminalV2Matches && boundUnmeasuredAffirmation !== undefined)
@@ -1260,11 +1273,16 @@ export async function diagnoseFoodMaterialClarificationEvidence(
     neutralLiteralMetricText, neutralWritten, terminalUnbound, terminalClauseBatch,
     proveUnmeasuredAffirmation: boundUnmeasuredAffirmation === BOUND_UNMEASURED_AFFIRMATION ? true : undefined,
     pendingIncrementMode: { allowUnquantified: true, retainWrittenMeasure: true, allowExplicitOwnerAlternatives: true,
-      ...(terminalProfile === TERMINAL_CONSTITUENT_METRIC ? { terminalConstituentMetric: TERMINAL_CONSTITUENT_METRIC } as const : {}) },
+      ...(terminalProfile === TERMINAL_CONSTITUENT_METRIC || compose
+        ? { terminalConstituentMetric: TERMINAL_CONSTITUENT_METRIC } as const : {}) },
   });
   if (terminalClauseBatch) {
     if (!("observations" in result) || terminalClauseBatch.scopes.length < 2 ||
-        result.observations.some(row => !governedTerminalV2Matches?.has(row.observationId)))
+        compose && pending.size !== 0 ||
+        result.observations.some(row => !governedTerminalV2Matches?.has(row.observationId) &&
+          !(compose && row.materialClaims.length === 1 && row.materialClaims.every(claim =>
+            claim.kind === ingredientClaimKind.value && claim.amount !== null &&
+            claim.binding.status === boundStatus.value && claim.binding.ownerObservationId === row.observationId))))
       return { ok: false, reason: "unsupported-input" };
     const partition = [...result.observations, ...("affected" in result ? result.affected : [])];
     if (partition.length !== terminalClauseBatch.scopes.length ||
@@ -1454,7 +1472,7 @@ async function collectFoodMaterialLanguage(
     neutralLiteralMetricText?: typeof NEUTRAL_LITERAL_METRIC_TEXT;
     neutralWritten?: Map<string, NeutralWrittenAffectedMeasure>;
     terminalUnbound?: Map<string, TerminalUnboundMeasure>;
-    terminalClauseBatch?: { scopes: Span[] };
+    terminalClauseBatch?: { scopes: Span[]; compose?: true };
   } = {},
 ): Promise<FoodMaterialLanguageResult> {
   const [textModality, transcriptModality] = FOOD_INPUT_TYPES;
